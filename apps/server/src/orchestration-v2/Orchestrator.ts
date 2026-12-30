@@ -1940,21 +1940,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const resolvePreTurnQuotaSwitch = Effect.fn("Orchestrator.resolvePreTurnQuotaSwitch")(
     function* (input: {
-      readonly projection: Pick<
-        OrchestrationV2ThreadProjection,
-        "thread" | "providerSessions" | "providerThreads"
-      >;
+      readonly projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
+        Partial<Pick<OrchestrationV2ThreadProjection, "providerSessions" | "providerThreads">>;
       readonly activeProviderThread: OrchestrationV2ProviderThread | undefined;
       readonly modelSelection: ModelSelection;
       readonly freshContext: boolean;
     }) {
-      if (Option.isNone(quotaRoutingOption)) return null;
+      if (Option.isNone(quotaRoutingOption)) return { status: "stay" as const };
       const quotaRouting = quotaRoutingOption.value;
       if (
         typeof quotaRouting.isInstanceHealthyForModel !== "function" ||
         typeof quotaRouting.selectForModel !== "function"
       ) {
-        return null;
+        return { status: "stay" as const };
       }
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
       const { remoteWorkspace, disallowedDrivers } = yield* resolveWorkspaceQuotaContext(
@@ -1975,7 +1973,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           disallowedDrivers,
         )
       ) {
-        return null;
+        return { status: "stay" as const };
       }
       const healthy = yield* Effect.suspend(() =>
         quotaRouting.isInstanceHealthyForModel({
@@ -1988,78 +1986,119 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           settings,
         }),
       ).pipe(Effect.catchDefect(() => Effect.succeed(true)));
-      if (healthy) return null;
+      if (healthy) return { status: "stay" as const };
 
-      const routed = yield* Effect.suspend(() =>
-        quotaRouting.selectForModel({
-          model: input.modelSelection.model,
-          ...(sourceDriver === undefined ? {} : { sourceDriver }),
-          sourceOptions: input.modelSelection.options,
-          projectId: input.projection.thread.projectId,
-          runtimeMode: input.projection.thread.runtimeMode,
-          remoteWorkspace,
-          disallowedDrivers,
-          allowBalanceRelay: settings.modelOrchestration.enabled,
-          excludeInstanceIds: new Set([input.modelSelection.instanceId]),
-          excludeSameAccountAsInstanceId: input.modelSelection.instanceId,
-          settings,
-        }),
-      ).pipe(Effect.catchDefect(() => Effect.succeedNone));
-      if (Option.isNone(routed)) return null;
-      const target = routed.value.modelSelection;
-      if (target.instanceId === input.modelSelection.instanceId) return null;
-
-      if (input.activeProviderThread !== undefined && !input.freshContext) {
-        const targetCapabilities = yield* providerAdapters.get(target.instanceId).pipe(
-          Effect.flatMap((adapter) => adapter.getCapabilities()),
-          Effect.option,
-        );
-        if (
-          Option.isNone(targetCapabilities) ||
-          !targetCapabilities.value.context.canConsumeHandoffSummaries ||
-          !targetCapabilities.value.context.acceptsSyntheticUserContext
-        ) {
-          return null;
+      const excludedInstances = new Set<ProviderInstanceId>([input.modelSelection.instanceId]);
+      const maxCandidateAttempts = 8;
+      for (let attempt = 0; attempt < maxCandidateAttempts; attempt += 1) {
+        const routed = yield* Effect.suspend(() =>
+          quotaRouting.selectForModel({
+            model: input.modelSelection.model,
+            ...(sourceDriver === undefined ? {} : { sourceDriver }),
+            sourceOptions: input.modelSelection.options,
+            projectId: input.projection.thread.projectId,
+            runtimeMode: input.projection.thread.runtimeMode,
+            remoteWorkspace,
+            disallowedDrivers,
+            allowBalanceRelay: settings.modelOrchestration.enabled,
+            excludeInstanceIds: excludedInstances,
+            excludeSameAccountAsInstanceId: input.modelSelection.instanceId,
+            settings,
+          }),
+        ).pipe(Effect.catchDefect(() => Effect.succeedNone));
+        if (Option.isNone(routed)) {
+          return {
+            status: "all_exhausted" as const,
+            reason: "All eligible accounts for this model are currently exhausted or cooling down.",
+          };
         }
-        const planResult = yield* providerSwitchService
-          .plan({
-            projection: {
-              ...input.projection,
-              thread: {
-                ...input.projection.thread,
-                modelSelection: {
-                  ...input.projection.thread.modelSelection,
-                  instanceId: input.activeProviderThread.providerInstanceId,
-                },
-              },
-            },
-            targetModelSelection: target,
-          })
-          .pipe(Effect.option);
-        if (Option.isNone(planResult)) return null;
-        for (const session of input.projection.providerSessions) {
+        const target = routed.value.modelSelection;
+        const reservationId = routed.value.reservationId;
+        const releaseReservation = Effect.suspend(() =>
+          reservationId !== undefined &&
+          typeof quotaRouting.releasePendingTurnReservation === "function"
+            ? quotaRouting.releasePendingTurnReservation(reservationId)
+            : Effect.void,
+        ).pipe(Effect.catchDefect(() => Effect.void));
+        if (target.instanceId === input.modelSelection.instanceId) {
+          yield* releaseReservation;
+          return {
+            status: "all_exhausted" as const,
+            reason: "All eligible accounts for this model are currently exhausted or cooling down.",
+          };
+        }
+        excludedInstances.add(target.instanceId);
+
+        if (input.activeProviderThread !== undefined && !input.freshContext) {
+          const targetCapabilities = yield* providerAdapters.get(target.instanceId).pipe(
+            Effect.flatMap((adapter) => adapter.getCapabilities()),
+            Effect.option,
+          );
           if (
-            !planResult.value.releaseProviderSessionIds.includes(session.id) ||
-            session.status === "stopped" ||
-            session.status === "error"
+            Option.isNone(targetCapabilities) ||
+            !targetCapabilities.value.context.canConsumeHandoffSummaries ||
+            !targetCapabilities.value.context.acceptsSyntheticUserContext
           ) {
+            yield* releaseReservation;
             continue;
           }
-          if (yield* sessionHasBackgroundWork(session, input.projection.providerThreads)) {
-            return null;
+          const planResult = yield* providerSwitchService
+            .plan({
+              projection: {
+                ...input.projection,
+                providerSessions: input.projection.providerSessions ?? [],
+                providerThreads: input.projection.providerThreads ?? [],
+                thread: {
+                  ...input.projection.thread,
+                  modelSelection: {
+                    ...input.projection.thread.modelSelection,
+                    instanceId: input.activeProviderThread.providerInstanceId,
+                  },
+                },
+              },
+              targetModelSelection: target,
+            })
+            .pipe(Effect.option);
+          if (Option.isNone(planResult)) {
+            yield* releaseReservation;
+            continue;
+          }
+          let blockedByBackgroundWork = false;
+          for (const session of input.projection.providerSessions ?? []) {
+            if (
+              !planResult.value.releaseProviderSessionIds.includes(session.id) ||
+              session.status === "stopped" ||
+              session.status === "error"
+            ) {
+              continue;
+            }
+            if (yield* sessionHasBackgroundWork(session, input.projection.providerThreads ?? [])) {
+              blockedByBackgroundWork = true;
+              break;
+            }
+          }
+          if (blockedByBackgroundWork) {
+            yield* releaseReservation;
+            continue;
           }
         }
+        yield* Effect.logInfo("quota-routing.pre-turn-switch", {
+          threadId: input.projection.thread.id,
+          fromInstanceId: input.modelSelection.instanceId,
+          toInstanceId: target.instanceId,
+          model: target.model,
+          reason: "exhausted_pre_turn_switch",
+        });
+        return {
+          status: "switched" as const,
+          modelSelection: target,
+          reason: "exhausted_pre_turn_switch" as const,
+          ...(reservationId === undefined ? {} : { reservationId }),
+        };
       }
-      yield* Effect.logInfo("quota-routing.pre-turn-switch", {
-        threadId: input.projection.thread.id,
-        fromInstanceId: input.modelSelection.instanceId,
-        toInstanceId: target.instanceId,
-        model: target.model,
-        reason: "exhausted_pre_turn_switch",
-      });
       return {
-        modelSelection: target,
-        reason: "exhausted_pre_turn_switch" as const,
+        status: "all_exhausted" as const,
+        reason: "All eligible accounts for this model are currently exhausted or cooling down.",
       };
     },
   );
@@ -3066,8 +3105,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           modelSelection,
           freshContext: queuedFreshContext,
         });
-        if (preTurnSwitch !== null) {
+        if (preTurnSwitch.status === "switched") {
           modelSelection = preTurnSwitch.modelSelection;
+        } else if (preTurnSwitch.status === "all_exhausted") {
+          // Keep the queued run pending instead of firing into a confirmed exhausted/cooling account.
+          return;
         }
       }
       const queuedRun = {
@@ -6719,7 +6761,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return { ...thread, runtimeMode: command.runtimeMode, updatedAt: now };
         case "thread.interaction-mode.set":
           return { ...thread, interactionMode: command.interactionMode, updatedAt: now };
-        case "thread.model-selection.set":
+        case "thread.model-selection.set": {
+          const cas = command as {
+            readonly expectedModelSelection?: ModelSelection | undefined;
+            readonly expectedLatestRunId?: RunId | undefined;
+          };
+          if (
+            cas.expectedModelSelection !== undefined &&
+            !modelSelectionsEqual(thread.modelSelection, cas.expectedModelSelection)
+          ) {
+            return thread;
+          }
+          return {
+            ...thread,
+            providerInstanceId: command.modelSelection.instanceId,
+            modelSelection: command.modelSelection,
+            updatedAt: now,
+          };
+        }
         case "provider.switch":
           return {
             ...thread,
@@ -9353,17 +9412,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
-      yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
+      let effectiveSteerModelSelection =
+        delegatedCompletion === undefined && notification === undefined
+          ? modelSelection
+          : (projection.runs.find((run) => run.id === dispatchMode.targetRunId)?.modelSelection ??
+            modelSelection);
+      if (
+        dispatchMode.type === "restart_active" &&
+        !isNativeMaintenanceCommand(command) &&
+        command.idleCompaction === undefined &&
+        command.quotaFailoverOfRunId === undefined &&
+        goalCommand === null
+      ) {
+        const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
+          projection,
+          activeProviderThread: undefined,
+          modelSelection: effectiveSteerModelSelection,
+          freshContext,
+        });
+        if (preTurnSwitch.status === "switched") {
+          effectiveSteerModelSelection = preTurnSwitch.modelSelection;
+        }
+      }
+      yield* ensureGoalCommandSupported(command, command, effectiveSteerModelSelection.instanceId);
       yield* dispatchSteerIntoRun({
         command,
         events,
         effects,
         projection,
-        modelSelection:
-          delegatedCompletion === undefined && notification === undefined
-            ? modelSelection
-            : (projection.runs.find((run) => run.id === dispatchMode.targetRunId)?.modelSelection ??
-              modelSelection),
+        modelSelection: effectiveSteerModelSelection,
         delegatedCompletion,
         ...(notification === undefined ? {} : { notification }),
         targetRunId: dispatchMode.targetRunId,
@@ -9843,7 +9920,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       !isNativeMaintenanceCommand(command) &&
       command.idleCompaction === undefined &&
-      command.restartContinuationOfRunId === undefined &&
       command.quotaFailoverOfRunId === undefined &&
       goalCommand === null
     ) {
@@ -9853,7 +9929,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         modelSelection,
         freshContext,
       });
-      if (preTurnSwitch !== null) {
+      if (preTurnSwitch.status === "switched") {
         modelSelection = preTurnSwitch.modelSelection;
         if (
           activeProviderThread !== undefined &&
@@ -14863,8 +14939,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const now = yield* DateTime.now;
+      const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
+        projection,
+        activeProviderThread: state.providerThread,
+        modelSelection: state.run.modelSelection,
+        freshContext: state.run.freshContext === true,
+      });
+      const effectiveModelSelection =
+        preTurnSwitch.status === "switched"
+          ? preTurnSwitch.modelSelection
+          : state.run.modelSelection;
       const resolvedRuntimePolicy = yield* runtimePolicy
-        .resolve({ thread: projection.thread, modelSelection: state.run.modelSelection })
+        .resolve({ thread: projection.thread, modelSelection: effectiveModelSelection })
         .pipe(mapDispatchError(command));
       const checkpointScope = yield* checkpointService
         .prepareRootRunScope({
@@ -18993,10 +19079,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         }
         const nextRun = selectedRun ?? queuedRunsInDeliveryOrder(projection)[0];
-        const nextInstanceId =
+        let nextModelSelection =
           nextRun === undefined
-            ? projection.thread.providerInstanceId
-            : queuedRunModelSelection(projection, nextRun).instanceId;
+            ? projection.thread.modelSelection
+            : queuedRunModelSelection(projection, nextRun);
+        if (nextRun !== undefined) {
+          const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
+            projection,
+            activeProviderThread: undefined,
+            modelSelection: nextModelSelection,
+            freshContext: nextRun.freshContext === true,
+          });
+          if (preTurnSwitch.status === "switched") {
+            nextModelSelection = preTurnSwitch.modelSelection;
+            if (
+              preTurnSwitch.reservationId !== undefined &&
+              Option.isSome(quotaRoutingOption) &&
+              typeof quotaRoutingOption.value.releasePendingTurnReservation === "function"
+            ) {
+              yield* quotaRoutingOption.value
+                .releasePendingTurnReservation(preTurnSwitch.reservationId)
+                .pipe(Effect.catchDefect(() => Effect.void));
+            }
+          }
+        }
+        const nextInstanceId = nextModelSelection.instanceId;
         // A manual start only honors a usage limit on the latest executed run.
         const latest = latestExecutedRun(runs);
         if (latest?.status === "failed" && latest.providerInstanceId === nextInstanceId) {

@@ -526,7 +526,9 @@ export const layer = Layer.effectDiscard(
           commandId: switchCommandId,
           threadId,
           modelSelection: chosenWarmSelection,
-        })
+          expectedModelSelection: completedRun.modelSelection,
+          expectedLatestRunId: completedRun.id,
+        } as Parameters<typeof orchestrator.dispatch>[0])
         .pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("quota-failover.warm-boundary-switch-failed", {
@@ -599,12 +601,11 @@ export const layer = Layer.effectDiscard(
           threadId,
           projection.thread,
         );
-        const autoResumeEnabled =
-          resolveProjectAutoResumeLimitedThreads(
-            settings,
-            projection.thread.projectId,
-            serverSettings.managedPolicy,
-          ) || settings.modelOrchestration.enabled;
+        const autoResumeEnabled = resolveProjectAutoResumeLimitedThreads(
+          settings,
+          projection.thread.projectId,
+          serverSettings.managedPolicy,
+        );
         const sameModelAccountFailover = yield* callQuotaMethod(
           () =>
             typeof quotaRouting.hasSameModelMultiAccountPool === "function"
@@ -643,8 +644,25 @@ export const layer = Layer.effectDiscard(
           turnItems: projection.turnItems,
         }).turnItems;
 
-        // 1. Burst 429 (Retry-After <= 60s, not a 5h/7d window): wait in place to preserve Prompt Cache.
+        // 1. Burst 429 (Retry-After <= 60s, not a 5h/7d window): record a short cooldown for new
+        // allocations so other threads don't pile onto the 429 account, while retrying in place up to
+        // MAX_BURST_RETRIES_PER_RUN; once exhausted, fall through to sibling failover if available.
         if (classification.kind === "burst_rate_limit") {
+          const burstCooldownUntilIso = DateTime.formatIso(
+            DateTime.makeUnsafe(nowMs + classification.retryAfterMs),
+          );
+          yield* callQuotaMethod(
+            () =>
+              quotaRouting.recordFailure({
+                instanceId: failedRun.providerInstanceId,
+                model: failedRun.modelSelection.model,
+                resetAt: burstCooldownUntilIso,
+                failedAtMs: nowMs,
+                startedAtMs,
+                failureKind: "quota",
+              }),
+            undefined,
+          );
           const canAttempt =
             shouldAttemptQuotaFailover({
               failedRun,
@@ -662,41 +680,43 @@ export const layer = Layer.effectDiscard(
             burstRetryCountByRootRun.get(rootRunId) ?? 0,
             burstLineage.sameAccountBurstRetries,
           );
-          if (!canAttempt || burstRetries >= MAX_BURST_RETRIES_PER_RUN) return;
-          const nextBurstRetry = Math.max(
-            incrementBoundedCounter(burstRetryCountByRootRun, rootRunId),
-            burstRetries + 1,
-          );
-          const jitterMs = computeNaturalFailoverJitterMs(threadId, failedRun.id, 100, 500);
-          yield* Effect.sleep(`${classification.retryAfterMs + jitterMs} millis`);
-          const latestProjection = yield* canStillResumeAfterSleep();
-          if (latestProjection === null) return;
-          const id = `burst-retry:${threadId}:${failedRun.id}:${nextBurstRetry}`;
-          yield* orchestrator
-            .dispatch({
-              type: "message.dispatch",
-              commandId: CommandId.make(id),
-              messageId: MessageId.make(id),
-              threadId,
-              ...(failedRun.taskRole === undefined ? {} : { taskRole: failedRun.taskRole }),
-              ...(failure.class === "usage_limit" ? { quotaFailoverOfRunId: failedRun.id } : {}),
-              modelSelection: failedRun.modelSelection,
-              text: "Rate limit lifted; continue the current turn.",
-              attachments: [],
-              dispatchMode: { type: "start_immediately" },
-              createdBy: "agent",
-              creationSource: "server",
-            })
-            .pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("quota-failover.burst-retry-failed", {
-                  threadId,
-                  runId: failedRun.id,
-                  cause,
-                }),
-              ),
+          if (!canAttempt) return;
+          if (burstRetries < MAX_BURST_RETRIES_PER_RUN) {
+            const nextBurstRetry = Math.max(
+              incrementBoundedCounter(burstRetryCountByRootRun, rootRunId),
+              burstRetries + 1,
             );
-          return;
+            const jitterMs = computeNaturalFailoverJitterMs(threadId, failedRun.id, 100, 500);
+            yield* Effect.sleep(`${classification.retryAfterMs + jitterMs} millis`);
+            const latestProjection = yield* canStillResumeAfterSleep();
+            if (latestProjection === null) return;
+            const id = `burst-retry:${threadId}:${failedRun.id}:${nextBurstRetry}`;
+            yield* orchestrator
+              .dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(id),
+                messageId: MessageId.make(id),
+                threadId,
+                ...(failedRun.taskRole === undefined ? {} : { taskRole: failedRun.taskRole }),
+                ...(failure.class === "usage_limit" ? { quotaFailoverOfRunId: failedRun.id } : {}),
+                modelSelection: failedRun.modelSelection,
+                text: "Rate limit lifted; continue the current turn.",
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "agent",
+                creationSource: "server",
+              })
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("quota-failover.burst-retry-failed", {
+                    threadId,
+                    runId: failedRun.id,
+                    cause,
+                  }),
+                ),
+              );
+            return;
+          }
         }
 
         // 2. Transient 5xx / 529 / timeout: feed half-open circuit breaker; retry in place while closed, failover when open.
@@ -789,7 +809,8 @@ export const layer = Layer.effectDiscard(
             resetAt: failure.class === "usage_limit" ? (failure.resetAt ?? null) : null,
             failedAtMs,
             startedAtMs,
-            accountWide: classification.accountWide,
+            accountWide:
+              classification.kind === "hard_quota_limit" ? classification.accountWide : false,
             failureKind: "quota",
           });
         }

@@ -105,6 +105,10 @@ type QuotaRoutingTier = 1 | 2 | 3 | 4;
 interface ProviderAccountIdentity {
   readonly key: string;
   readonly kind: "single" | "pool";
+  readonly confidence?: "confirmed" | "unconfirmed" | undefined;
+  readonly email?: string | undefined;
+  readonly workspaceId?: string | undefined;
+  readonly fingerprint?: string | undefined;
 }
 
 interface CooldownEntry {
@@ -141,8 +145,10 @@ interface CircuitBreakerEntry {
 }
 
 interface PendingTurnReservation {
+  readonly reservationId: string;
   readonly instanceId: ProviderInstanceId;
   readonly accountKey: string;
+  readonly runId?: string | undefined;
   readonly expiresAtMs: number;
 }
 
@@ -179,6 +185,7 @@ interface QuotaRouteSelection {
   readonly tier: QuotaRoutingTier;
   readonly accountIdentity: ProviderAccountIdentity;
   readonly reason: string;
+  readonly reservationId?: string | undefined;
 }
 
 interface QuotaCooldownStatus {
@@ -486,6 +493,27 @@ export function translateModelOptionsForTarget(input: {
   return result.size > 0 ? [...result.values()] : undefined;
 }
 
+function isProviderAuthReadyForAutoRouting(provider: ServerProvider): boolean {
+  if (provider.auth.status === "unauthenticated") return false;
+  if (provider.auth.status === "unknown" && provider.status !== "ready") return false;
+  return true;
+}
+
+function areProviderAccountIdentitiesSame(
+  a: ProviderAccountIdentity,
+  b: ProviderAccountIdentity,
+): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.key === b.key) return true;
+  if (a.kind !== "single") return false;
+  if (a.fingerprint && b.fingerprint && a.fingerprint === b.fingerprint) return true;
+  if (a.email && b.email && a.email === b.email) {
+    if (a.workspaceId && b.workspaceId && a.workspaceId !== b.workspaceId) return false;
+    return true;
+  }
+  return false;
+}
+
 export function resolveProviderAccountIdentity(
   provider: ServerProvider,
   sources: ReadonlyArray<UsageLimitSourceSnapshot>,
@@ -497,20 +525,28 @@ export function resolveProviderAccountIdentity(
     return {
       key: `cpa-pool:${provider.linkedUsageSourceId ?? endpoint ?? provider.instanceId}`,
       kind: "pool",
+      confidence: "confirmed",
     };
   }
-  const email = provider.auth.email?.trim().toLowerCase();
+  const email = provider.auth.email?.trim().toLowerCase() || undefined;
+  const workspaceId = provider.auth.workspaceId?.trim() || undefined;
+  const fingerprint = provider.usageLimits?.credentialFingerprint?.trim() || undefined;
   if (email) {
     return {
-      key: `${provider.driver}:email:${email}:${provider.auth.workspaceId?.trim() ?? ""}`,
+      key: `${provider.driver}:email:${email}:${workspaceId ?? ""}`,
       kind: "single",
+      confidence: "confirmed",
+      email,
+      ...(workspaceId ? { workspaceId } : {}),
+      ...(fingerprint ? { fingerprint } : {}),
     };
   }
-  const fingerprint = provider.usageLimits?.credentialFingerprint?.trim();
   if (fingerprint) {
     return {
       key: `${provider.driver}:fp:${fingerprint}`,
       kind: "single",
+      confidence: "confirmed",
+      fingerprint,
     };
   }
   const profileId = provider.auth.profileId?.trim();
@@ -518,6 +554,8 @@ export function resolveProviderAccountIdentity(
     return {
       key: `${provider.driver}:profile:${profileId}`,
       kind: "single",
+      // Antigravity profileId is session-scoped; without email or fingerprint it cannot confirm a distinct Google account.
+      confidence: provider.driver === "antigravity" ? "unconfirmed" : "confirmed",
     };
   }
   const effectiveHome =
@@ -526,11 +564,13 @@ export function resolveProviderAccountIdentity(
     return {
       key: `${provider.driver}:home:${effectiveHome}`,
       kind: "single",
+      confidence: provider.driver === "antigravity" ? "unconfirmed" : "confirmed",
     };
   }
   return {
     key: `instance:${provider.instanceId}`,
     kind: "single",
+    confidence: provider.driver === "antigravity" ? "unconfirmed" : "confirmed",
   };
 }
 
@@ -1720,7 +1760,7 @@ export function rankQuotaCandidates(input: {
       !isProviderAvailable(provider) ||
       provider.status === "error" ||
       provider.status === "disabled" ||
-      provider.auth.status === "unauthenticated" ||
+      !isProviderAuthReadyForAutoRouting(provider) ||
       !input.orchestrationCapableInstanceIds.has(provider.instanceId) ||
       !resolveProjectProviderInstanceEnabled(
         input.settings,
@@ -1926,7 +1966,7 @@ export function rankQuotaCandidates(input: {
     );
 }
 
-export function countEnabledSameModelAccounts(input: {
+function countEnabledSameModelAccounts(input: {
   readonly model: string;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly sources: ReadonlyArray<UsageLimitSourceSnapshot>;
@@ -1940,7 +1980,7 @@ export function countEnabledSameModelAccounts(input: {
   readonly allowBalanceRelay?: boolean | undefined;
 }): number {
   const allowBalanceRelay = input.allowBalanceRelay ?? false;
-  const distinctKeys = new Set<string>();
+  const distinctIdentities: Array<ProviderAccountIdentity> = [];
   for (const provider of input.providers) {
     if (input.driverKind !== undefined && provider.driver !== input.driverKind) continue;
     if (input.remoteWorkspace === true && !REMOTE_SUPPORTED_DRIVERS.has(provider.driver)) continue;
@@ -1950,7 +1990,7 @@ export function countEnabledSameModelAccounts(input: {
       !isProviderAvailable(provider) ||
       provider.status === "error" ||
       provider.status === "disabled" ||
-      provider.auth.status === "unauthenticated" ||
+      !isProviderAuthReadyForAutoRouting(provider) ||
       !input.orchestrationCapableInstanceIds.has(provider.instanceId) ||
       !resolveProjectProviderInstanceEnabled(
         input.settings,
@@ -1987,9 +2027,22 @@ export function countEnabledSameModelAccounts(input: {
         : undefined;
     if (!resolveProviderModelForCanonical(provider, input.model, customModels)) continue;
     const identity = resolveProviderAccountIdentity(provider, input.sources);
-    distinctKeys.add(identity.kind === "single" ? identity.key : `instance:${provider.instanceId}`);
+    if (identity.confidence === "unconfirmed") continue;
+    if (
+      identity.kind === "single"
+        ? !distinctIdentities.some((existing) =>
+            areProviderAccountIdentitiesSame(existing, identity),
+          )
+        : !distinctIdentities.some((existing) => existing.key === `instance:${provider.instanceId}`)
+    ) {
+      distinctIdentities.push(
+        identity.kind === "single"
+          ? identity
+          : { key: `instance:${provider.instanceId}`, kind: "pool", confidence: "confirmed" },
+      );
+    }
   }
-  return distinctKeys.size;
+  return distinctIdentities.length;
 }
 
 export class QuotaRoutingService extends Context.Service<
@@ -2038,11 +2091,13 @@ export class QuotaRoutingService extends Context.Service<
     readonly registerActiveTurn: (input: {
       readonly instanceId: ProviderInstanceId;
       readonly runId: string;
+      readonly reservationId?: string | undefined;
     }) => Effect.Effect<void>;
     readonly releaseActiveTurn: (input: {
       readonly instanceId: ProviderInstanceId;
       readonly runId: string;
     }) => Effect.Effect<void>;
+    readonly releasePendingTurnReservation: (reservationId: string) => Effect.Effect<void>;
     readonly getActiveTurnCount: (instanceId: ProviderInstanceId) => Effect.Effect<number>;
     readonly clearCooldown: (input: ClearCooldownInput) => Effect.Effect<void>;
     readonly getCooldownStatus: (
@@ -2265,15 +2320,30 @@ const make = Effect.gen(function* () {
     return { activeTurnCounts: countsByInstance, activeTurnCountsByAccount: countsByAccount };
   });
 
+  let reservationSeq = 0;
   const reservePendingTurn = (instanceId: ProviderInstanceId, accountKey: string, nowMs: number) =>
-    Ref.update(pendingReservationsRef, (current) => [
-      ...current.filter((reservation) => reservation.expiresAtMs > nowMs),
-      {
-        instanceId,
-        accountKey,
-        expiresAtMs: nowMs + PENDING_TURN_RESERVATION_TTL_MS,
-      },
-    ]);
+    Ref.modify(pendingReservationsRef, (current) => {
+      const reservationId = `res:${++reservationSeq}:${nowMs}`;
+      return [
+        reservationId,
+        [
+          ...current.filter((reservation) => reservation.expiresAtMs > nowMs),
+          {
+            reservationId,
+            instanceId,
+            accountKey,
+            expiresAtMs: nowMs + PENDING_TURN_RESERVATION_TTL_MS,
+          },
+        ],
+      ] as const;
+    });
+
+  const releasePendingTurnReservation: QuotaRoutingService["Service"]["releasePendingTurnReservation"] =
+    Effect.fn("QuotaRoutingService.releasePendingTurnReservation")(function* (reservationId) {
+      yield* Ref.update(pendingReservationsRef, (current) =>
+        current.filter((reservation) => reservation.reservationId !== reservationId),
+      );
+    });
 
   const claimHalfOpenProbeIfNeeded = (
     instanceId: ProviderInstanceId,
@@ -2681,6 +2751,16 @@ const make = Effect.gen(function* () {
         if (excludedIdentity.kind === "single") {
           const merged = new Set(effectiveExcludeAccountKeys);
           merged.add(excludedIdentity.key);
+          for (const candidate of ctx.providers) {
+            const candidateIdentity = resolveProviderAccountIdentity(candidate, ctx.sources);
+            if (
+              candidateIdentity.kind === "single" &&
+              (areProviderAccountIdentitiesSame(excludedIdentity, candidateIdentity) ||
+                candidateIdentity.confidence === "unconfirmed")
+            ) {
+              merged.add(candidateIdentity.key);
+            }
+          }
           effectiveExcludeAccountKeys = merged;
         }
       }
@@ -2723,12 +2803,17 @@ const make = Effect.gen(function* () {
                 winner.accountIdentity,
                 nowMs,
               );
+        let reservationId: string | undefined;
         if (
           input.reserveConcurrency !== false &&
           winner.accountIdentity.kind === "single" &&
           winner.billingKind !== "balance_relay"
         ) {
-          yield* reservePendingTurn(winner.provider.instanceId, winner.accountIdentity.key, nowMs);
+          reservationId = yield* reservePendingTurn(
+            winner.provider.instanceId,
+            winner.accountIdentity.key,
+            nowMs,
+          );
         }
         if (input.balanceAccounts !== false) {
           yield* recordAssignment(winner.provider.instanceId, input.balanceScopeKey, nowMs);
@@ -2748,6 +2833,7 @@ const make = Effect.gen(function* () {
             tier: winner.tier,
             accountIdentity: winner.accountIdentity,
             reason: winner.reason,
+            ...(reservationId === undefined ? {} : { reservationId }),
           }),
           candidateCount: ranked.length,
           claimedProbe,
@@ -3113,13 +3199,25 @@ const make = Effect.gen(function* () {
   const isInstanceHealthyForModel: QuotaRoutingService["Service"]["isInstanceHealthyForModel"] =
     Effect.fn("QuotaRoutingService.isInstanceHealthyForModel")(function* (input) {
       const ctx = yield* loadContext(input);
+      const matchingProviders = ctx.providers.filter((p) => p.instanceId === input.instanceId);
+      if (matchingProviders.length === 0) {
+        return true;
+      }
       const evidence = yield* observeProviders(ctx.providers, ctx.sources, ctx.observedAtMs);
       const cooldowns = yield* Ref.get(cooldownsRef);
       const circuits = yield* Ref.get(circuitsRef);
+      if (matchingProviders.every((p) => p.auth.status === "unknown")) {
+        const hasActiveCooldown = [...cooldowns.values()].some(
+          (entry) => entry.cooldownUntilMs > ctx.nowMs && entry.instanceId === input.instanceId,
+        );
+        if (!hasActiveCooldown) {
+          return true;
+        }
+      }
       const activeTurns = yield* snapshotActiveTurnCounts(ctx.providers, ctx.sources, ctx.nowMs);
       const candidates = rankQuotaCandidates({
         model: input.model,
-        providers: ctx.providers.filter((p) => p.instanceId === input.instanceId),
+        providers: matchingProviders,
         allProviders: ctx.providers,
         observedWorkspaces: evidence.byInstance,
         sources: ctx.sources,
@@ -3136,6 +3234,8 @@ const make = Effect.gen(function* () {
           ? {}
           : { disallowedDrivers: input.disallowedDrivers }),
         ...(input.maxAgeMs === undefined ? {} : { maxAgeMs: input.maxAgeMs }),
+        // Separate quota health from temporary concurrency saturation so healthy bound threads wait for capacity.
+        maxConcurrentTurnsPerAccount: 0,
         allowBalanceRelay: true,
       });
       return candidates.length > 0;
@@ -4552,16 +4652,21 @@ const make = Effect.gen(function* () {
       return next;
     });
 
-    // Consume one pending slot from selectForModel/selectForChain so running turns are not double-counted.
+    // Consume the exact bound reservation if provided, otherwise fall back to one matching pending slot.
     yield* Ref.update(pendingReservationsRef, (current) => {
       let consumed = false;
       const next: Array<PendingTurnReservation> = [];
+      const targetReservationId = input.reservationId;
       for (const reservation of current) {
         if (reservation.expiresAtMs <= nowMs) continue;
         if (
           !consumed &&
-          (reservation.instanceId === input.instanceId ||
-            (accountKey !== undefined && reservation.accountKey === accountKey))
+          (targetReservationId !== undefined
+            ? reservation.reservationId === targetReservationId
+            : reservation.runId === input.runId ||
+              (reservation.runId === undefined &&
+                (reservation.instanceId === input.instanceId ||
+                  (accountKey !== undefined && reservation.accountKey === accountKey))))
         ) {
           consumed = true;
           continue;
@@ -4626,6 +4731,7 @@ const make = Effect.gen(function* () {
     getCircuitState,
     registerActiveTurn,
     releaseActiveTurn,
+    releasePendingTurnReservation,
     getActiveTurnCount,
     clearCooldown,
     getCooldownStatus,

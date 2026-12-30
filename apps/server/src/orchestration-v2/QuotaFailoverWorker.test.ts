@@ -229,6 +229,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
                   } as never),
               }),
               ServerSettings.layerTest({
+                autoResumeLimitedThreads: true,
                 modelOrchestration: {
                   enabled: true,
                   autoAdaptEffort: true,
@@ -611,6 +612,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             list: () => Effect.succeed([aPro]),
           }),
           ServerSettings.layerTest({
+            autoResumeLimitedThreads: true,
             modelOrchestration: {
               enabled: true,
               autoAdaptEffort: true,
@@ -1147,6 +1149,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
                   ) as never,
               }),
               ServerSettings.layerTest({
+                autoResumeLimitedThreads: true,
                 modelOrchestration: {
                   enabled: true,
                   autoAdaptEffort: true,
@@ -1184,7 +1187,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             assert.include(first.text, "Structured Handoff Checkpoint:");
           }
 
-          // After another 15s, Thread A retries on the SAME account (aPro) without recording a quota cooldown.
+          // After another 15s, Thread A retries on the SAME account (aPro) after recording a short 429 cooldown.
           yield* TestClock.adjust("15 seconds");
           const second = yield* Queue.take(dispatched);
           assert.equal(second.type, "message.dispatch");
@@ -1193,7 +1196,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             assert.equal(second.modelSelection?.instanceId, aPro);
             assert.include(second.text, "Rate limit lifted");
           }
-          assert.equal(yield* Ref.get(recordFailureCalls), 1);
+          assert.equal(yield* Ref.get(recordFailureCalls), 2);
         }).pipe(Effect.provide(layer));
       }),
   );
