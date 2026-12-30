@@ -2914,28 +2914,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.thread.worktreePath === null;
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
       const queuedDriver = resolveProviderInstanceDriver(settings, queuedRun.providerInstanceId);
-      const queuedBindings = Option.isSome(serverConfig)
-        ? yield* RemoteBinding.loadBindings().pipe(
-            Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
-            Effect.provideService(Path.Path, path),
-            Effect.option,
-          )
-        : Option.some<Readonly<Record<string, unknown>>>({});
-      const queuedBindingDisallowed = Option.isSome(queuedBindings)
-        ? RemoteBinding.extractBindingDisallowedProviders(
-            queuedBindings.value,
-            projection.thread.projectId,
-          )
-        : undefined;
-      const driverDisallowedForProject =
-        Option.isNone(queuedBindings) ||
-        isProviderDriverDisallowedForProject(
-          settings,
-          projection.thread.projectId,
-          queuedDriver,
-          queuedBindingDisallowed,
-        );
+      const driverDisallowedForProject = isProviderDriverDisallowedForProject(
+        settings,
+        projection.thread.projectId,
+        queuedDriver,
+      );
       const projectOverride =
         settings.projectSettingsOverrides[projection.thread.projectId]?.providerInstances?.[
           queuedRun.providerInstanceId
