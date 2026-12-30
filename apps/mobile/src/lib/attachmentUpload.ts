@@ -35,6 +35,7 @@ import {
   type DraftComposerImageAttachment,
 } from "./composerImages";
 import { imageMimeType } from "@t3tools/shared/image";
+import { neutralUploadAttachmentName } from "./neutralAttachmentName";
 import { uuidv4 } from "./uuid";
 import {
   attachmentUploadError,
@@ -149,14 +150,22 @@ function supportedImageWireMimeType(
 function uploadedReference(
   attachment: DraftComposerAttachment,
   id: string,
+  index = 1,
 ): ChatImageAttachment | ChatFileAttachment {
+  const isImage = isComposerImageAttachment(attachment);
+  const mimeType = composerAttachmentWireMimeType(attachment);
   const fields = {
     id,
-    name: attachment.name,
-    mimeType: composerAttachmentWireMimeType(attachment),
+    name: neutralUploadAttachmentName({
+      kind: isImage ? "image" : "file",
+      mimeType,
+      originalName: attachment.name,
+      index,
+    }),
+    mimeType,
     sizeBytes: attachment.sizeBytes,
   };
-  return isComposerImageAttachment(attachment)
+  return isImage
     ? { type: "image", ...fields }
     : {
         type: "file",
@@ -165,20 +174,46 @@ function uploadedReference(
       };
 }
 
-function attachmentUploadInput(attachment: DraftComposerAttachment) {
-  const fields = { name: attachment.name, sizeBytes: attachment.sizeBytes };
-  return isComposerImageAttachment(attachment)
-    ? { ...fields, mimeType: supportedImageWireMimeType(attachment) }
-    : { type: "file" as const, ...fields, mimeType: attachment.mimeType };
+function attachmentUploadInput(attachment: DraftComposerAttachment, index = 1) {
+  if (isComposerImageAttachment(attachment)) {
+    const mimeType = supportedImageWireMimeType(attachment);
+    return {
+      name: neutralUploadAttachmentName({
+        kind: "image",
+        mimeType,
+        originalName: attachment.name,
+        index,
+      }),
+      sizeBytes: attachment.sizeBytes,
+      mimeType,
+    };
+  }
+  return {
+    type: "file" as const,
+    name: neutralUploadAttachmentName({
+      kind: "file",
+      mimeType: attachment.mimeType,
+      originalName: attachment.name,
+      index,
+    }),
+    sizeBytes: attachment.sizeBytes,
+    mimeType: attachment.mimeType,
+  };
 }
 
 async function toUploadChatImageAttachments(
   attachments: ReadonlyArray<DraftComposerImageAttachment>,
+  startIndex = 1,
 ): Promise<ReadonlyArray<UploadChatImageAttachment>> {
   return Promise.all(
-    attachments.map(async (attachment) => ({
+    attachments.map(async (attachment, offset) => ({
       type: attachment.type,
-      name: attachment.name,
+      name: neutralUploadAttachmentName({
+        kind: "image",
+        mimeType: attachment.mimeType,
+        originalName: attachment.name,
+        index: startIndex + offset,
+      }),
       mimeType: attachment.mimeType,
       sizeBytes: attachment.sizeBytes,
       dataUrl: await composerImageAttachmentDataUrl(attachment),
@@ -395,13 +430,14 @@ export const prepareTurnAttachments = Effect.fn("prepareTurnAttachments")(functi
   ) => Effect.Effect<"persisted" | "abandon">;
 }) {
   const { environmentId } = input;
-  const inlineImages = (attachments: ReadonlyArray<DraftComposerAttachment>) =>
+  const inlineImages = (attachments: ReadonlyArray<DraftComposerAttachment>, startIndex = 1) =>
     Effect.tryPromise({
       try: () =>
         toUploadChatImageAttachments(
           attachments.filter(
             (attachment): attachment is DraftComposerImageAttachment => attachment.type === "image",
           ),
+          startIndex,
         ),
       catch: attachmentUploadError,
     });
@@ -422,14 +458,18 @@ export const prepareTurnAttachments = Effect.fn("prepareTurnAttachments")(functi
   });
   const uploadedAttachments: UploadedMobileAttachment[] = [];
   const pendingAttachmentIds: string[] = [];
+  let imageIndex = 0;
+  let fileIndex = 0;
   for (const attachment of input.attachments) {
+    const isImage = isComposerImageAttachment(attachment);
+    const ordinal = isImage ? ++imageIndex : ++fileIndex;
     if (attachment.type === "image" && !input.supportsImageUploads) {
-      uploadedAttachments.push(...(yield* inlineImages([attachment])));
+      uploadedAttachments.push(...(yield* inlineImages([attachment], ordinal)));
       continue;
     }
     const uploadedId = yield* input.uploadAttachment(attachment);
     pendingAttachmentIds.push(uploadedId);
-    uploadedAttachments.push(uploadedReference(attachment, uploadedId));
+    uploadedAttachments.push(uploadedReference(attachment, uploadedId, ordinal));
   }
 
   const draftAttachments = withUploadedMobileAttachmentReferences({

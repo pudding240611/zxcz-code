@@ -1072,4 +1072,25 @@ mod tests {
         drop(conn);
         server.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn ws_handshake_omits_accept_language_and_locale_headers() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(req.starts_with("get /ws http/1.1"));
+            assert!(!req.contains("accept-language:"), "unexpected Accept-Language header: {req}");
+            assert!(!req.contains("x-timezone:"), "unexpected timezone header: {req}");
+            assert!(!req.contains("x-locale:"), "unexpected locale header: {req}");
+        });
+
+        let _ = RpcConnection::connect(ConnectConfig::new(format!("ws://{addr}/ws"))).await;
+        server.await.unwrap();
+    }
 }

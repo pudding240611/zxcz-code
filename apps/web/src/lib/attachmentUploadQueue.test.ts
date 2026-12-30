@@ -320,7 +320,7 @@ describe("attachmentUploadQueue", () => {
     expect(mocks.executeAtomQuery).toHaveBeenCalledTimes(1);
     expect(
       getUploadedAttachments({ environmentId: firstEnvironment, images: [file] }),
-    ).toMatchObject([{ id: "pending-environment-1-expired-saved-file.pdf" }]);
+    ).toMatchObject([{ id: "pending-environment-1-file-01.pdf", name: "file-01.pdf" }]);
   });
 
   it.each([false, true])(
@@ -378,7 +378,7 @@ describe("attachmentUploadQueue", () => {
     await refresh;
     expect(readAttachmentUpload(image.id)).toMatchObject({
       status: "ready",
-      attachmentId: "pending-environment-1-operate-only.png",
+      attachmentId: "pending-environment-1-image-01.png",
     });
     expect(mocks.executeAtomQuery).not.toHaveBeenCalled();
   });
@@ -513,7 +513,7 @@ describe("attachmentUploadQueue", () => {
     const request = TestXmlHttpRequest.requests[0]!;
     expect(request.method).toBe("POST");
     expect(request.url).toBe(
-      "https://environment.test/api/attachments/upload/pending-environment-1-image-1.png",
+      "https://environment.test/api/attachments/upload/pending-environment-1-image-01.png",
     );
     request.progress(1, 3);
     expect(readAttachmentUpload(image.id)).toMatchObject({ status: "uploading", progress: 1 / 3 });
@@ -525,8 +525,8 @@ describe("attachmentUploadQueue", () => {
     expect(getUploadedAttachments({ environmentId: firstEnvironment, images: [image] })).toEqual([
       {
         type: "image",
-        id: "pending-environment-1-image-1.png",
-        name: "image-1.png",
+        id: "pending-environment-1-image-01.png",
+        name: "image-01.png",
         mimeType: "image/png",
         sizeBytes: 3,
         source: {
@@ -545,7 +545,7 @@ describe("attachmentUploadQueue", () => {
       mocks.removeUpload,
       {
         environmentId: firstEnvironment,
-        input: { attachmentId: "pending-environment-1-image-1.png" },
+        input: { attachmentId: "pending-environment-1-image-01.png" },
       },
       expect.anything(),
     );
@@ -571,7 +571,7 @@ describe("attachmentUploadQueue", () => {
       expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.files).toMatchObject([
         {
           id: file.id,
-          uploadedAttachmentId: "pending-environment-1-background.pdf",
+          uploadedAttachmentId: "pending-environment-1-file-01.pdf",
           uploadEnvironmentId: firstEnvironment,
         },
       ]);
@@ -597,7 +597,7 @@ describe("attachmentUploadQueue", () => {
       expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.files).toMatchObject([
         {
           id: file.id,
-          uploadedAttachmentId: "pending-environment-1-restored.pdf",
+          uploadedAttachmentId: "pending-environment-1-file-01.pdf",
           uploadEnvironmentId: firstEnvironment,
         },
       ]);
@@ -663,7 +663,7 @@ describe("attachmentUploadQueue", () => {
       expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.files).toMatchObject([
         {
           id: replacement.id,
-          uploadedAttachmentId: "pending-environment-1-expired.pdf",
+          uploadedAttachmentId: "pending-environment-1-file-01.pdf",
           uploadEnvironmentId: firstEnvironment,
         },
       ]);
@@ -869,7 +869,8 @@ describe("attachmentUploadQueue", () => {
         await settled;
 
         moveDraftTo(firstEnvironment);
-        const attachmentId = `pending-environment-1-${image.name}`;
+        const neutralName = image.type === "image" ? "image-01.png" : "file-01.pdf";
+        const attachmentId = `pending-environment-1-${neutralName}`;
         expect(readAttachmentUpload(image.id)).toMatchObject({
           status: "ready",
           environmentId: firstEnvironment,

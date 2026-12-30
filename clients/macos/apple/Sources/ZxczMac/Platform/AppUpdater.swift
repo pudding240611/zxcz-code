@@ -413,17 +413,30 @@ final class AppUpdater {
         let notes: String?
     }
 
+    /// Ephemeral session with neutral headers so macOS does not attach the system Accept-Language.
+    private static func makeNeutralSession(delegate: URLSessionDelegate? = nil) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpAdditionalHeaders = [
+            "Accept-Language": "*",
+            "User-Agent": "zxczCode-macOS",
+        ]
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
     private static func fetchLatestMacRelease(repo: String, localVersion: String) async throws -> MacAppReleaseInfo? {
         guard isValidGitHubRepo(repo),
               let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=25"),
               isTrustedGitHubHttpsUrl(url) else {
             throw NSError(domain: "AppUpdater", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid GitHub API URL"])
         }
+        let session = makeNeutralSession()
+        defer { session.finishTasksAndInvalidate() }
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("zxczCode-macOS", forHTTPHeaderField: "User-Agent")
+        req.setValue("*", forHTTPHeaderField: "Accept-Language")
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw NSError(
                 domain: "AppUpdater",
@@ -469,7 +482,8 @@ final class AppUpdater {
         {
             var mReq = URLRequest(url: manifestUrl, timeoutInterval: 15)
             mReq.setValue("zxczCode-macOS", forHTTPHeaderField: "User-Agent")
-            if let (mData, mResp) = try? await URLSession.shared.data(for: mReq),
+            mReq.setValue("*", forHTTPHeaderField: "Accept-Language")
+            if let (mData, mResp) = try? await session.data(for: mReq),
                let http = mResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                let manifest = try? JSONDecoder().decode(MacLatestManifestDTO.self, from: mData),
                let dlUrl = URL(string: manifest.downloadUrl),
@@ -502,21 +516,26 @@ final class AppUpdater {
         var sha256: String?
         if let sumAsset = latest.assets.first(where: { $0.name == "SHA256SUMS" }),
            let sumUrl = URL(string: sumAsset.browser_download_url),
-           isTrustedGitHubHttpsUrl(sumUrl),
-           let (sumData, sumResp) = try? await URLSession.shared.data(from: sumUrl),
-           let sumHttp = sumResp as? HTTPURLResponse,
-           (200...299).contains(sumHttp.statusCode),
-           let sumText = String(data: sumData, encoding: .utf8)
+           isTrustedGitHubHttpsUrl(sumUrl)
         {
-            for line in sumText.split(whereSeparator: \.isNewline) {
-                let cols = line.split(whereSeparator: \.isWhitespace)
-                guard cols.count >= 2 else { continue }
-                let rawName = cols[1].hasPrefix("*") ? String(cols[1].dropFirst()) : String(cols[1])
-                if (rawName as NSString).lastPathComponent == zipAsset.name,
-                   let validHash = normalizedSha256(String(cols[0]))
-                {
-                    sha256 = validHash
-                    break
+            var sumReq = URLRequest(url: sumUrl, timeoutInterval: 15)
+            sumReq.setValue("zxczCode-macOS", forHTTPHeaderField: "User-Agent")
+            sumReq.setValue("*", forHTTPHeaderField: "Accept-Language")
+            if let (sumData, sumResp) = try? await session.data(for: sumReq),
+               let sumHttp = sumResp as? HTTPURLResponse,
+               (200...299).contains(sumHttp.statusCode),
+               let sumText = String(data: sumData, encoding: .utf8)
+            {
+                for line in sumText.split(whereSeparator: \.isNewline) {
+                    let cols = line.split(whereSeparator: \.isWhitespace)
+                    guard cols.count >= 2 else { continue }
+                    let rawName = cols[1].hasPrefix("*") ? String(cols[1].dropFirst()) : String(cols[1])
+                    if (rawName as NSString).lastPathComponent == zipAsset.name,
+                       let validHash = normalizedSha256(String(cols[0]))
+                    {
+                        sha256 = validHash
+                        break
+                    }
                 }
             }
         }
@@ -659,11 +678,12 @@ final class AppUpdater {
         onProgress: @escaping @Sendable (Int64, Int64) -> Void
     ) async throws -> URL {
         let delegate = DownloadDelegate(destination: destination, onProgress: onProgress)
-        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        let session = makeNeutralSession(delegate: delegate)
         defer { session.finishTasksAndInvalidate() }
 
         var req = URLRequest(url: url, timeoutInterval: 300)
         req.setValue("zxczCode-macOS", forHTTPHeaderField: "User-Agent")
+        req.setValue("*", forHTTPHeaderField: "Accept-Language")
         let task = session.downloadTask(with: req)
 
         return try await withTaskCancellationHandler {

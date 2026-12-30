@@ -672,11 +672,17 @@ extension ClientStore {
                     }
                 }
 
-                for file in fileOnly {
+                for (idx, file) in fileOnly.enumerated() {
+                    let neutralName = PendingImageAttachment.neutralUploadFileName(
+                        kind: .file,
+                        mimeType: file.mimeType,
+                        originalName: file.name,
+                        index: idx + 1
+                    )
                     let recordJson = try core.uploadChatAttachment(
                         environmentId: environmentId,
                         attachmentType: "file",
-                        name: file.name,
+                        name: neutralName,
                         mimeType: file.mimeType,
                         data: file.data
                     )
