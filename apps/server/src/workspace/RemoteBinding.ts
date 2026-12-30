@@ -1223,7 +1223,7 @@ export class RemoteRoutes {
     }
     if (this.cleaningWorktrees.has(lockKey) || this.reservedWaiters.has(lockKey)) {
       throw new Error(
-        "Cannot restore remote checkpoint without holding the remote workspace write lock.",
+        "Cannot restore checkpoint without holding the sandboxed workspace write lock.",
       );
     }
     const existingWriter = this.writers.get(lockKey);
@@ -1264,7 +1264,7 @@ export class RemoteRoutes {
         }
       }
       throw new Error(
-        "Cannot restore remote checkpoint without holding the remote workspace write lock.",
+        "Cannot restore checkpoint without holding the sandboxed workspace write lock.",
       );
     }
     const rollbackLease = Symbol("remote-rollback-lease");

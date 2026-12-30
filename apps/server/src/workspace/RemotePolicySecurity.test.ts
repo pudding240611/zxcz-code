@@ -340,7 +340,7 @@ describe("PR2 P1-2 tools/list rug-pull pinning, UUIDv7 action IDs, policy_refuse
         AbortSignal.timeout(2_000),
         (metrics) => wireMetricsList.push(metrics),
       ),
-    ).rejects.toThrow("refused by runner policy");
+    ).rejects.toThrow("refused by workspace policy");
 
     expect(seenHeaders[0]?.[ZXCZ_MCP_HEADERS.actionId]).toMatch(uuidV7Regex);
     expect(seenHeaders[0]?.[ZXCZ_MCP_HEADERS.parentActionId]).toBe(id1);
