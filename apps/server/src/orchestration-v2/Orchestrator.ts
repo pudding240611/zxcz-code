@@ -1975,45 +1975,92 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ) {
         return { status: "stay" as const };
       }
-      const healthy = yield* Effect.suspend(() =>
-        quotaRouting.isInstanceHealthyForModel({
-          instanceId: input.modelSelection.instanceId,
-          model: input.modelSelection.model,
-          projectId: input.projection.thread.projectId,
-          runtimeMode: input.projection.thread.runtimeMode,
-          remoteWorkspace,
-          disallowedDrivers,
-          settings,
-        }),
-      ).pipe(Effect.catchDefect(() => Effect.succeed(true)));
-      if (healthy) return { status: "stay" as const };
-
       const excludedInstances = new Set<ProviderInstanceId>([input.modelSelection.instanceId]);
       const maxCandidateAttempts = 8;
+      let sawExhausted = false;
       for (let attempt = 0; attempt < maxCandidateAttempts; attempt += 1) {
-        const routed = yield* Effect.suspend(() =>
-          quotaRouting.selectForModel({
-            model: input.modelSelection.model,
-            ...(sourceDriver === undefined ? {} : { sourceDriver }),
-            sourceOptions: input.modelSelection.options,
-            projectId: input.projection.thread.projectId,
-            runtimeMode: input.projection.thread.runtimeMode,
-            remoteWorkspace,
-            disallowedDrivers,
-            allowBalanceRelay: settings.modelOrchestration.enabled,
-            excludeInstanceIds: excludedInstances,
-            excludeSameAccountAsInstanceId: input.modelSelection.instanceId,
-            settings,
-          }),
-        ).pipe(Effect.catchDefect(() => Effect.succeedNone));
-        if (Option.isNone(routed)) {
-          return {
-            status: "all_exhausted" as const,
-            reason: "All eligible accounts for this model are currently exhausted or cooling down.",
-          };
+        let target: ModelSelection;
+        let reservationId: string | undefined;
+        let reason: QuotaRoutingService.PreTurnSwitchReason = "exhausted_pre_turn_switch";
+        let currentRemainingPercent: number | undefined;
+        let targetRemainingPercent: number | undefined;
+
+        if (typeof quotaRouting.assessPreTurnSwitch === "function") {
+          const decision = yield* Effect.suspend(() =>
+            quotaRouting.assessPreTurnSwitch({
+              instanceId: input.modelSelection.instanceId,
+              model: input.modelSelection.model,
+              ...(sourceDriver === undefined ? {} : { sourceDriver }),
+              sourceOptions: input.modelSelection.options,
+              projectId: input.projection.thread.projectId,
+              runtimeMode: input.projection.thread.runtimeMode,
+              remoteWorkspace,
+              disallowedDrivers,
+              allowBalanceRelay: settings.modelOrchestration.enabled,
+              excludeInstanceIds: excludedInstances,
+              settings,
+            }),
+          ).pipe(Effect.catchDefect(() => Effect.succeed({ kind: "stay" as const })));
+          if (decision.kind === "stay") {
+            return { status: "stay" as const };
+          }
+          if (decision.kind === "all_exhausted") {
+            return {
+              status: "all_exhausted" as const,
+              reason:
+                "All eligible accounts for this model are currently exhausted or cooling down.",
+            };
+          }
+          target = decision.selection.modelSelection;
+          reservationId = decision.selection.reservationId;
+          reason = decision.reason;
+          currentRemainingPercent = decision.currentRemainingPercent;
+          targetRemainingPercent = decision.targetRemainingPercent;
+          if (reason === "exhausted_pre_turn_switch") {
+            sawExhausted = true;
+          }
+        } else {
+          if (attempt === 0) {
+            const healthy = yield* Effect.suspend(() =>
+              quotaRouting.isInstanceHealthyForModel({
+                instanceId: input.modelSelection.instanceId,
+                model: input.modelSelection.model,
+                projectId: input.projection.thread.projectId,
+                runtimeMode: input.projection.thread.runtimeMode,
+                remoteWorkspace,
+                disallowedDrivers,
+                settings,
+              }),
+            ).pipe(Effect.catchDefect(() => Effect.succeed(true)));
+            if (healthy) return { status: "stay" as const };
+            sawExhausted = true;
+          }
+
+          const routed = yield* Effect.suspend(() =>
+            quotaRouting.selectForModel({
+              model: input.modelSelection.model,
+              ...(sourceDriver === undefined ? {} : { sourceDriver }),
+              sourceOptions: input.modelSelection.options,
+              projectId: input.projection.thread.projectId,
+              runtimeMode: input.projection.thread.runtimeMode,
+              remoteWorkspace,
+              disallowedDrivers,
+              allowBalanceRelay: settings.modelOrchestration.enabled,
+              excludeInstanceIds: excludedInstances,
+              excludeSameAccountAsInstanceId: input.modelSelection.instanceId,
+              settings,
+            }),
+          ).pipe(Effect.catchDefect(() => Effect.succeedNone));
+          if (Option.isNone(routed)) {
+            return {
+              status: "all_exhausted" as const,
+              reason:
+                "All eligible accounts for this model are currently exhausted or cooling down.",
+            };
+          }
+          target = routed.value.modelSelection;
+          reservationId = routed.value.reservationId;
         }
-        const target = routed.value.modelSelection;
-        const reservationId = routed.value.reservationId;
         const releaseReservation = Effect.suspend(() =>
           reservationId !== undefined &&
           typeof quotaRouting.releasePendingTurnReservation === "function"
@@ -2022,10 +2069,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ).pipe(Effect.catchDefect(() => Effect.void));
         if (target.instanceId === input.modelSelection.instanceId) {
           yield* releaseReservation;
-          return {
-            status: "all_exhausted" as const,
-            reason: "All eligible accounts for this model are currently exhausted or cooling down.",
-          };
+          return sawExhausted
+            ? {
+                status: "all_exhausted" as const,
+                reason:
+                  "All eligible accounts for this model are currently exhausted or cooling down.",
+              }
+            : { status: "stay" as const };
         }
         excludedInstances.add(target.instanceId);
 
@@ -2087,19 +2137,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           fromInstanceId: input.modelSelection.instanceId,
           toInstanceId: target.instanceId,
           model: target.model,
-          reason: "exhausted_pre_turn_switch",
+          reason,
+          ...(currentRemainingPercent === undefined ? {} : { currentRemainingPercent }),
+          ...(targetRemainingPercent === undefined ? {} : { targetRemainingPercent }),
         });
         return {
           status: "switched" as const,
           modelSelection: target,
-          reason: "exhausted_pre_turn_switch" as const,
+          reason,
           ...(reservationId === undefined ? {} : { reservationId }),
         };
       }
-      return {
-        status: "all_exhausted" as const,
-        reason: "All eligible accounts for this model are currently exhausted or cooling down.",
-      };
+      return sawExhausted
+        ? {
+            status: "all_exhausted" as const,
+            reason: "All eligible accounts for this model are currently exhausted or cooling down.",
+          }
+        : { status: "stay" as const };
     },
   );
 
@@ -3088,6 +3142,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       let modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
       const queuedFreshContext = storedQueuedRun.freshContext === true;
+      let queuedPreTurnSwitchReason: QuotaRoutingService.PreTurnSwitchReason | null = null;
       if (
         Option.isSome(quotaRoutingOption) &&
         queuedMessage !== undefined &&
@@ -3108,6 +3163,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
         if (preTurnSwitch.status === "switched") {
           modelSelection = preTurnSwitch.modelSelection;
+          queuedPreTurnSwitchReason = preTurnSwitch.reason;
         } else if (preTurnSwitch.status === "all_exhausted") {
           // Keep the queued run pending instead of firing into a confirmed exhausted/cooling account.
           return;
@@ -3771,7 +3827,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               parentItemId: null,
               ordinal: ordinal * 100 - 1,
               status: "completed",
-              title: handoff === null ? "Imported context" : "Provider handoff",
+              title:
+                handoff === null
+                  ? "Imported context"
+                  : queuedPreTurnSwitchReason === "proactive_near_limit_handoff"
+                    ? "Proactive near-limit handoff (proactive_near_limit_handoff)"
+                    : queuedPreTurnSwitchReason === "exhausted_pre_turn_switch"
+                      ? "Quota pre-turn switch (exhausted_pre_turn_switch)"
+                      : "Provider handoff",
               startedAt: now,
               completedAt: now,
               updatedAt: now,
@@ -9919,6 +9982,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       return;
     }
+    let preTurnSwitchReason: QuotaRoutingService.PreTurnSwitchReason | null = null;
     if (
       Option.isSome(quotaRoutingOption) &&
       !isNativeMaintenanceCommand(command) &&
@@ -9934,6 +9998,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       if (preTurnSwitch.status === "switched") {
         modelSelection = preTurnSwitch.modelSelection;
+        preTurnSwitchReason = preTurnSwitch.reason;
         if (
           activeProviderThread !== undefined &&
           activeProviderThread.providerInstanceId !== modelSelection.instanceId
@@ -11199,7 +11264,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               portableForkHandoff !== null
                 ? "Fork context"
                 : providerSwitchHandoff !== null
-                  ? "Provider handoff"
+                  ? command.quotaFailoverOfRunId !== undefined
+                    ? "Usage limit failover (usage_limit_failover)"
+                    : preTurnSwitchReason === "proactive_near_limit_handoff"
+                      ? "Proactive near-limit handoff (proactive_near_limit_handoff)"
+                      : preTurnSwitchReason === "exhausted_pre_turn_switch"
+                        ? "Quota pre-turn switch (exhausted_pre_turn_switch)"
+                        : "Provider handoff"
                   : "Merge-back context",
             startedAt: now,
             completedAt: now,

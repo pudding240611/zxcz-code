@@ -2045,6 +2045,41 @@ function countEnabledSameModelAccounts(input: {
   return distinctIdentities.length;
 }
 
+const PROACTIVE_NEAR_LIMIT_USED_PERCENT = 90;
+const PROACTIVE_NEAR_LIMIT_MIN_HEADROOM_GAIN_PERCENT = 20;
+
+export type PreTurnSwitchReason = "proactive_near_limit_handoff" | "exhausted_pre_turn_switch";
+
+export type PreTurnSwitchDecision =
+  | { readonly kind: "stay" }
+  | { readonly kind: "all_exhausted" }
+  | {
+      readonly kind: "switch";
+      readonly reason: PreTurnSwitchReason;
+      readonly selection: QuotaRouteSelection;
+      readonly currentRemainingPercent: number;
+      readonly targetRemainingPercent: number;
+    };
+
+export interface AssessPreTurnSwitchInput {
+  readonly instanceId: ProviderInstanceId;
+  readonly model: string;
+  readonly sourceDriver?: ProviderDriverKind | undefined;
+  readonly sourceOptions?: ModelSelection["options"] | undefined;
+  readonly projectId: ProjectId | null;
+  readonly runtimeMode?: RuntimeMode | undefined;
+  readonly remoteWorkspace?: boolean | undefined;
+  readonly disallowedDrivers?: ReadonlyArray<ProviderDriverKind> | undefined;
+  readonly allowBalanceRelay?: boolean | undefined;
+  readonly excludeInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
+  readonly maxAgeMs?: number | undefined;
+  readonly nowMs?: number | undefined;
+  readonly providers?: ReadonlyArray<ServerProvider> | undefined;
+  readonly sources?: ReadonlyArray<UsageLimitSourceSnapshot> | undefined;
+  readonly settings?: RoutingSettings | undefined;
+  readonly orchestrationCapableInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
+}
+
 export class QuotaRoutingService extends Context.Service<
   QuotaRoutingService,
   {
@@ -2055,6 +2090,9 @@ export class QuotaRoutingService extends Context.Service<
       input: SelectForChainInput,
     ) => Effect.Effect<Option.Option<QuotaRouteSelection>>;
     readonly isInstanceHealthyForModel: (input: IsInstanceHealthyInput) => Effect.Effect<boolean>;
+    readonly assessPreTurnSwitch: (
+      input: AssessPreTurnSwitchInput,
+    ) => Effect.Effect<PreTurnSwitchDecision>;
     readonly hasSameModelMultiAccountPool: (input: {
       readonly model: string;
       readonly projectId: ProjectId | null;
@@ -3240,6 +3278,201 @@ const make = Effect.gen(function* () {
       });
       return candidates.length > 0;
     });
+
+  const assessPreTurnSwitch: QuotaRoutingService["Service"]["assessPreTurnSwitch"] = Effect.fn(
+    "QuotaRoutingService.assessPreTurnSwitch",
+  )(function* (input) {
+    const ctx = yield* loadContext(input);
+    const matchingProviders = ctx.providers.filter((p) => p.instanceId === input.instanceId);
+    if (matchingProviders.length === 0) {
+      return { kind: "stay" as const };
+    }
+    const evidence = yield* observeProviders(ctx.providers, ctx.sources, ctx.observedAtMs);
+    const cooldowns = yield* Ref.get(cooldownsRef);
+    const circuits = yield* Ref.get(circuitsRef);
+    if (matchingProviders.every((p) => p.auth.status === "unknown")) {
+      const hasActiveCooldown = [...cooldowns.values()].some(
+        (entry) => entry.cooldownUntilMs > ctx.nowMs && entry.instanceId === input.instanceId,
+      );
+      if (!hasActiveCooldown) {
+        return { kind: "stay" as const };
+      }
+    }
+    const activeTurns = yield* snapshotActiveTurnCounts(ctx.providers, ctx.sources, ctx.nowMs);
+    const currentCandidates = rankQuotaCandidates({
+      model: input.model,
+      providers: matchingProviders,
+      allProviders: ctx.providers,
+      observedWorkspaces: evidence.byInstance,
+      sources: ctx.sources,
+      settings: ctx.settings,
+      orchestrationCapableInstanceIds: ctx.orchestrationCapableInstanceIds,
+      cooldowns,
+      circuits,
+      ...activeTurns,
+      nowMs: ctx.nowMs,
+      projectId: input.projectId,
+      ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
+      ...(input.remoteWorkspace === undefined ? {} : { remoteWorkspace: input.remoteWorkspace }),
+      ...(input.disallowedDrivers === undefined
+        ? {}
+        : { disallowedDrivers: input.disallowedDrivers }),
+      ...(input.maxAgeMs === undefined ? {} : { maxAgeMs: input.maxAgeMs }),
+      // Separate quota health from temporary concurrency saturation so healthy bound threads wait for capacity.
+      maxConcurrentTurnsPerAccount: 0,
+      allowBalanceRelay: true,
+    });
+
+    const baseExcludeIds = new Set<ProviderInstanceId>([
+      input.instanceId,
+      ...(input.excludeInstanceIds ?? []),
+    ]);
+
+    if (currentCandidates.length === 0) {
+      const routed = yield* selectForModel({
+        model: input.model,
+        ...(input.sourceDriver === undefined ? {} : { sourceDriver: input.sourceDriver }),
+        ...(input.sourceOptions === undefined ? {} : { sourceOptions: input.sourceOptions }),
+        projectId: input.projectId,
+        ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
+        ...(input.remoteWorkspace === undefined ? {} : { remoteWorkspace: input.remoteWorkspace }),
+        ...(input.disallowedDrivers === undefined
+          ? {}
+          : { disallowedDrivers: input.disallowedDrivers }),
+        ...(input.allowBalanceRelay === undefined
+          ? {}
+          : { allowBalanceRelay: input.allowBalanceRelay }),
+        ...(input.maxAgeMs === undefined ? {} : { maxAgeMs: input.maxAgeMs }),
+        ...(input.nowMs === undefined ? {} : { nowMs: input.nowMs }),
+        excludeInstanceIds: baseExcludeIds,
+        excludeSameAccountAsInstanceId: input.instanceId,
+        providers: ctx.providers,
+        sources: ctx.sources,
+        settings: ctx.settings,
+        orchestrationCapableInstanceIds: ctx.orchestrationCapableInstanceIds,
+      });
+      if (Option.isNone(routed) || routed.value.modelSelection.instanceId === input.instanceId) {
+        return { kind: "all_exhausted" as const };
+      }
+      const targetCandidate = rankQuotaCandidates({
+        model: input.model,
+        providers: ctx.providers.filter(
+          (p) => p.instanceId === routed.value.modelSelection.instanceId,
+        ),
+        allProviders: ctx.providers,
+        observedWorkspaces: evidence.byInstance,
+        sources: ctx.sources,
+        settings: ctx.settings,
+        orchestrationCapableInstanceIds: ctx.orchestrationCapableInstanceIds,
+        cooldowns,
+        circuits,
+        ...activeTurns,
+        nowMs: ctx.nowMs,
+        projectId: input.projectId,
+        allowBalanceRelay: true,
+      })[0];
+      return {
+        kind: "switch" as const,
+        reason: "exhausted_pre_turn_switch" as const,
+        selection: routed.value,
+        currentRemainingPercent: 0,
+        targetRemainingPercent: targetCandidate?.headroomPct ?? 100,
+      };
+    }
+
+    const currentRemainingPercent = currentCandidates[0]!.headroomPct;
+    const currentUsedPercent = 100 - currentRemainingPercent;
+    if (currentUsedPercent < PROACTIVE_NEAR_LIMIT_USED_PERCENT) {
+      return { kind: "stay" as const };
+    }
+
+    const currentProvider = ctx.providers.find((p) => p.instanceId === input.instanceId);
+    const excludeAccountKeys = new Set<string>();
+    if (currentProvider !== undefined) {
+      const identity = resolveProviderAccountIdentity(currentProvider, ctx.sources);
+      if (identity.kind === "single") {
+        excludeAccountKeys.add(identity.key);
+      }
+    }
+    const poolCandidates = rankQuotaCandidates({
+      model: input.model,
+      providers: ctx.providers,
+      allProviders: ctx.providers,
+      observedWorkspaces: evidence.byInstance,
+      sources: ctx.sources,
+      settings: ctx.settings,
+      orchestrationCapableInstanceIds: ctx.orchestrationCapableInstanceIds,
+      cooldowns,
+      circuits,
+      ...activeTurns,
+      nowMs: ctx.nowMs,
+      projectId: input.projectId,
+      ...(input.sourceDriver === undefined ? {} : { sourceDriver: input.sourceDriver }),
+      ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
+      ...(input.remoteWorkspace === undefined ? {} : { remoteWorkspace: input.remoteWorkspace }),
+      ...(input.disallowedDrivers === undefined
+        ? {}
+        : { disallowedDrivers: input.disallowedDrivers }),
+      ...(input.allowBalanceRelay === undefined
+        ? {}
+        : { allowBalanceRelay: input.allowBalanceRelay }),
+      ...(input.maxAgeMs === undefined ? {} : { maxAgeMs: input.maxAgeMs }),
+      excludeInstanceIds: baseExcludeIds,
+      ...(excludeAccountKeys.size === 0 ? {} : { excludeAccountKeys }),
+    });
+
+    const insufficientHeadroomIds = new Set<ProviderInstanceId>(baseExcludeIds);
+    let hasSufficientCandidate = false;
+    for (const candidate of poolCandidates) {
+      if (
+        candidate.headroomPct - currentRemainingPercent >=
+        PROACTIVE_NEAR_LIMIT_MIN_HEADROOM_GAIN_PERCENT
+      ) {
+        hasSufficientCandidate = true;
+      } else {
+        insufficientHeadroomIds.add(candidate.provider.instanceId);
+      }
+    }
+    if (!hasSufficientCandidate) {
+      return { kind: "stay" as const };
+    }
+
+    const routed = yield* selectForModel({
+      model: input.model,
+      ...(input.sourceDriver === undefined ? {} : { sourceDriver: input.sourceDriver }),
+      ...(input.sourceOptions === undefined ? {} : { sourceOptions: input.sourceOptions }),
+      projectId: input.projectId,
+      ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
+      ...(input.remoteWorkspace === undefined ? {} : { remoteWorkspace: input.remoteWorkspace }),
+      ...(input.disallowedDrivers === undefined
+        ? {}
+        : { disallowedDrivers: input.disallowedDrivers }),
+      ...(input.allowBalanceRelay === undefined
+        ? {}
+        : { allowBalanceRelay: input.allowBalanceRelay }),
+      ...(input.maxAgeMs === undefined ? {} : { maxAgeMs: input.maxAgeMs }),
+      ...(input.nowMs === undefined ? {} : { nowMs: input.nowMs }),
+      excludeInstanceIds: insufficientHeadroomIds,
+      excludeSameAccountAsInstanceId: input.instanceId,
+      providers: ctx.providers,
+      sources: ctx.sources,
+      settings: ctx.settings,
+      orchestrationCapableInstanceIds: ctx.orchestrationCapableInstanceIds,
+    });
+    if (Option.isNone(routed) || routed.value.modelSelection.instanceId === input.instanceId) {
+      return { kind: "stay" as const };
+    }
+    const targetCandidate = poolCandidates.find(
+      (c) => c.provider.instanceId === routed.value.modelSelection.instanceId,
+    );
+    return {
+      kind: "switch" as const,
+      reason: "proactive_near_limit_handoff" as const,
+      selection: routed.value,
+      currentRemainingPercent,
+      targetRemainingPercent: targetCandidate?.headroomPct ?? 100,
+    };
+  });
 
   const hasSameModelMultiAccountPool: QuotaRoutingService["Service"]["hasSameModelMultiAccountPool"] =
     Effect.fn("QuotaRoutingService.hasSameModelMultiAccountPool")(function* (input) {
@@ -4723,6 +4956,7 @@ const make = Effect.gen(function* () {
     selectForModel,
     selectForChain,
     isInstanceHealthyForModel,
+    assessPreTurnSwitch,
     hasSameModelMultiAccountPool,
     recordFailure,
     recordTransientFailure,

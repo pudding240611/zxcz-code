@@ -529,4 +529,145 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "proactively hands off at >=90% used with >=20% headroom gain and records visible reason without leaking credentials",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+        const claude1 = ProviderInstanceId.make("claudeAgent");
+        const claude2 = ProviderInstanceId.make("claudeAgent_2");
+        const projectId = ProjectId.make("project:proactive-handoff");
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          makeProvider({
+            id: "claudeAgent",
+            driver: claudeDriver,
+            model: "claude-opus-5-5",
+            email: "secret-primary@example.com",
+            usedPercent: 80,
+          }),
+          makeProvider({
+            id: "claudeAgent_2",
+            driver: claudeDriver,
+            model: "claude-opus-5-5",
+            email: "secret-backup@example.com",
+            usedPercent: 20,
+          }),
+        ]);
+
+        const layer = makeHarness({
+          providersRef,
+          adapters: [makeAdapter(claude1, claudeDriver), makeAdapter(claude2, claudeDriver)],
+          settings: {
+            providerInstances: {
+              [claude1]: { driver: claudeDriver, enabled: true },
+              [claude2]: { driver: claudeDriver, enabled: true },
+            },
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const threadId = ThreadId.make("thread:proactive-handoff");
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:proactive"),
+            threadId,
+            projectId,
+            title: "Proactive handoff thread",
+            modelSelection: { instanceId: claude1, model: "claude-opus-5-5" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          // Turn 1 at 80% used -> stays sticky on claude1.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("msg1:proactive"),
+            messageId: MessageId.make("msg1:proactive"),
+            threadId,
+            text: "First turn at 80%",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const p1 = yield* projections.getThreadRecords(threadId, ["runs"]);
+          assert.equal(p1.runs[0]!.providerInstanceId, claude1);
+          const t1 = DateTime.makeUnsafe(NOW_MS + 1_000);
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("evt:complete:proactive:1"),
+                type: "run.updated",
+                threadId,
+                runId: p1.runs[0]!.id,
+                providerInstanceId: claude1,
+                occurredAt: t1,
+                payload: { ...p1.runs[0]!, status: "completed", startedAt: t1, completedAt: t1 },
+              },
+            ],
+          });
+
+          // Primary reaches 92% used (8% left) while backup is at 20% used (80% left, +72% >= 20%).
+          yield* Ref.update(providersRef, (list) =>
+            list.map((p) =>
+              p.instanceId === claude1
+                ? {
+                    ...p,
+                    usageLimits: {
+                      checkedAt: NOW_ISO,
+                      windows: [
+                        {
+                          id: "five_hour",
+                          kind: "session",
+                          label: "5h",
+                          usedPercent: 92,
+                          resetsAt: RESET_ISO,
+                        },
+                      ],
+                    },
+                  }
+                : p,
+            ),
+          );
+
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("msg2:proactive"),
+            messageId: MessageId.make("msg2:proactive"),
+            threadId,
+            text: "Second turn at 92%",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          const p2 = yield* projections.getThreadRecords(threadId, [
+            "runs",
+            "contextHandoffs",
+            "turnItems",
+          ]);
+          const run2 = p2.runs.find((r) => r.ordinal === 2)!;
+          assert.equal(run2.providerInstanceId, claude2);
+          assert.isNotNull(run2.contextHandoffId);
+          const handoffItem = p2.turnItems.find(
+            (item) => item.type === "handoff" && item.runId === run2.id,
+          );
+          assert.isDefined(handoffItem);
+          assert.include(handoffItem!.title ?? "", "proactive_near_limit_handoff");
+          assert.notInclude(handoffItem!.title ?? "", "secret-primary@example.com");
+          assert.notInclude(handoffItem!.title ?? "", "secret-backup@example.com");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

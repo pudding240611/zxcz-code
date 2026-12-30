@@ -4297,4 +4297,124 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "assessPreTurnSwitch triggers proactive_near_limit_handoff at >=90% used with >=20% headroom gain and stays sticky otherwise",
+    () =>
+      Effect.gen(function* () {
+        const resetIso = DateTime.formatIso(DateTime.makeUnsafe(NOW + 5 * 3_600_000));
+        const makePoolLayer = (usedA: number, usedB: number) => {
+          const pA = makeProvider({
+            id: "claudeAgent",
+            driver: claudeDriver,
+            email: "acct-a@example.com",
+            models: [opusModel],
+            windows: [
+              {
+                id: "five_hour",
+                kind: "session",
+                label: "5h",
+                usedPercent: usedA,
+                resetsAt: resetIso,
+              },
+            ],
+          });
+          const pB = makeProvider({
+            id: "claudeAgent_2",
+            driver: claudeDriver,
+            email: "acct-b@example.com",
+            models: [opusModel],
+            windows: [
+              {
+                id: "five_hour",
+                kind: "session",
+                label: "5h",
+                usedPercent: usedB,
+                resetsAt: resetIso,
+              },
+            ],
+          });
+          return QuotaRoutingService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: Effect.succeed([pA, pB]),
+                }),
+                Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+                ServerSettings.layerTest({
+                  providerInstances: {
+                    [pA.instanceId]: { driver: claudeDriver, enabled: true },
+                    [pB.instanceId]: { driver: claudeDriver, enabled: true },
+                  },
+                }),
+                Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                  list: () => Effect.succeed([pA.instanceId, pB.instanceId]),
+                }),
+              ),
+            ),
+          );
+        };
+
+        // 1. 90% used (10% left) vs 60% used (40% left, +30% >= 20%) -> proactive handoff
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const decision = yield* router.assessPreTurnSwitch({
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+            sourceDriver: claudeDriver,
+            projectId: null,
+            nowMs: NOW,
+          });
+          assert.equal(decision.kind, "switch");
+          if (decision.kind === "switch") {
+            assert.equal(decision.reason, "proactive_near_limit_handoff");
+            assert.equal(
+              decision.selection.modelSelection.instanceId,
+              ProviderInstanceId.make("claudeAgent_2"),
+            );
+            assert.equal(decision.currentRemainingPercent, 10);
+            assert.equal(decision.targetRemainingPercent, 40);
+          }
+        }).pipe(Effect.provide(makePoolLayer(90, 60)));
+
+        // 2. 80% used (20% left) vs 0% used (100% left) -> stays sticky (< 90% threshold)
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const decision = yield* router.assessPreTurnSwitch({
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+            sourceDriver: claudeDriver,
+            projectId: null,
+            nowMs: NOW,
+          });
+          assert.equal(decision.kind, "stay");
+        }).pipe(Effect.provide(makePoolLayer(80, 0)));
+
+        // 3. 92% used (8% left) vs 80% used (20% left, +12% < 20% hysteresis) -> stays sticky
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const decision = yield* router.assessPreTurnSwitch({
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+            sourceDriver: claudeDriver,
+            projectId: null,
+            nowMs: NOW,
+          });
+          assert.equal(decision.kind, "stay");
+        }).pipe(Effect.provide(makePoolLayer(92, 80)));
+
+        // 4. Whole pool low headroom (95% vs 88%) -> does not blindly switch
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const decision = yield* router.assessPreTurnSwitch({
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+            sourceDriver: claudeDriver,
+            projectId: null,
+            nowMs: NOW,
+          });
+          assert.equal(decision.kind, "stay");
+        }).pipe(Effect.provide(makePoolLayer(95, 88)));
+      }),
+  );
 });
