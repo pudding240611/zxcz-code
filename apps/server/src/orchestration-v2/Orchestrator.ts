@@ -11469,47 +11469,51 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
-      const delegationSettings = yield* serverSettings.getSettings.pipe(Effect.result);
-      if (delegationSettings._tag === "Failure") {
-        return yield* new OrchestratorDispatchError({
-          commandId: command.commandId,
-          commandType: command.type,
-          cause: "Unable to verify project provider permissions for delegation.",
-        });
-      }
-      const delegationBindings = Option.isSome(serverConfig)
-        ? yield* RemoteBinding.loadBindings().pipe(
-            Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
-            Effect.provideService(Path.Path, path),
-            Effect.result,
-          )
-        : { _tag: "Success" as const, success: {} as Readonly<Record<string, unknown>> };
-      if (delegationBindings._tag === "Failure") {
-        return yield* new OrchestratorDispatchError({
-          commandId: command.commandId,
-          commandType: command.type,
-          cause: "Unable to load project workspace bindings to verify delegation permissions.",
-        });
-      }
-      const parentAdapter = yield* providerAdapters
-        .get(parentRun.providerInstanceId)
-        .pipe(Effect.option);
-      const parentDriver = Option.isSome(parentAdapter)
-        ? parentAdapter.value.driver
-        : resolveProviderInstanceDriver(delegationSettings.success, parentRun.providerInstanceId);
+      const delegationSettings = yield* serverSettings.getSettings.pipe(
+        Effect.mapError(
+          () =>
+            new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "Unable to verify project provider permissions for delegation.",
+            }),
+        ),
+      );
+      const delegationBindings =
+        isCrossProject || parentProjection.thread.remoteWorkspaceBound === true
+          ? Option.isSome(serverConfig)
+            ? yield* RemoteBinding.loadBindings().pipe(
+                Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+                Effect.mapError(
+                  () =>
+                    new OrchestratorDispatchError({
+                      commandId: command.commandId,
+                      commandType: command.type,
+                      cause:
+                        "Unable to load project workspace bindings to verify delegation permissions.",
+                    }),
+                ),
+              )
+            : ({} as Readonly<Record<string, unknown>>)
+          : ({} as Readonly<Record<string, unknown>>);
+      const parentDriver = resolveProviderInstanceDriver(
+        delegationSettings,
+        parentRun.providerInstanceId,
+      );
       const parentProjectDisallowed = resolveProjectDisallowedProviders(
-        delegationSettings.success,
+        delegationSettings,
         parentProjection.thread.projectId,
         RemoteBinding.extractBindingDisallowedProviders(
-          delegationBindings.success,
+          delegationBindings,
           parentProjection.thread.projectId,
         ),
       );
       const targetProjectDisallowed = resolveProjectDisallowedProviders(
-        delegationSettings.success,
+        delegationSettings,
         childProjectId,
-        RemoteBinding.extractBindingDisallowedProviders(delegationBindings.success, childProjectId),
+        RemoteBinding.extractBindingDisallowedProviders(delegationBindings, childProjectId),
       );
       const delegationIsolation = evaluateDelegationProviderIsolation({
         parentDriver,
