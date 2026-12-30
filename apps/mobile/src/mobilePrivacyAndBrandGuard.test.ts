@@ -1,8 +1,14 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
+
+import {
+  composerAttachmentFileReferenceKey,
+  resolveOwnedComposerAttachmentFileUri,
+} from "./lib/composerAttachmentFiles";
 
 const MOBILE_ROOT = NodePath.resolve(import.meta.dirname, "..");
+const LEGAL_ATTRIBUTION_PHRASE = "Unofficial fork of T3 Code, independently maintained by zxcz.";
 
 function walkFiles(dir: string, exts: ReadonlySet<string>, out: string[] = []): string[] {
   if (!NodeFS.existsSync(dir)) return out;
@@ -21,44 +27,105 @@ function walkFiles(dir: string, exts: ReadonlySet<string>, out: string[] = []): 
 }
 
 describe("mobile privacy, branding, and upgrade-safety static guards", () => {
-  it("forbids URLSession.shared in custom iOS Swift modules", () => {
-    const swiftFiles = walkFiles(NodePath.join(MOBILE_ROOT, "modules"), new Set([".swift"]));
+  it("forbids URLSession.shared and enforces ephemeral sessions, Safe Browsing opt-out, and local-only clipboard expiry", () => {
+    const modulesDir = NodePath.join(MOBILE_ROOT, "modules");
+    const swiftFiles = walkFiles(modulesDir, new Set([".swift"]));
     expect(swiftFiles.length).toBeGreaterThan(0);
-    const violations: string[] = [];
+
+    const sharedViolations: string[] = [];
+    let ephemeralCount = 0;
+    let hasEphemeralFetchSubscriber = false;
+    let hasSafeBrowsingDisabled = false;
+    let hasClipboardLocalOnly = false;
+    let hasClipboard300sExpiry = false;
+
     for (const file of swiftFiles) {
       const contents = NodeFS.readFileSync(file, "utf8");
       if (contents.includes("URLSession.shared")) {
-        violations.push(NodePath.relative(MOBILE_ROOT, file));
+        sharedViolations.push(NodePath.relative(MOBILE_ROOT, file));
+      }
+      const ephemeralMatches = contents.match(/\.ephemeral\b/g);
+      if (ephemeralMatches) {
+        ephemeralCount += ephemeralMatches.length;
+      }
+      if (/class\s+(?:Zxcz|T3)EphemeralFetchSubscriber\b/.test(contents)) {
+        hasEphemeralFetchSubscriber = true;
+      }
+      if (/isFraudulentWebsiteWarningEnabled\s*=\s*false/.test(contents)) {
+        hasSafeBrowsingDisabled = true;
+      }
+      if (contents.includes(".localOnly")) {
+        hasClipboardLocalOnly = true;
+      }
+      if (contents.includes(".expirationDate") && contents.includes("300")) {
+        hasClipboard300sExpiry = true;
       }
     }
-    expect(violations).toEqual([]);
+
+    expect(sharedViolations).toEqual([]);
+    expect(ephemeralCount).toBeGreaterThanOrEqual(5);
+    expect(hasEphemeralFetchSubscriber).toBe(true);
+    expect(hasSafeBrowsingDisabled).toBe(true);
+    expect(hasClipboardLocalOnly).toBe(true);
+    expect(hasClipboard300sExpiry).toBe(true);
   });
 
-  it("forbids reintroducing user-facing 'T3 Code' branding outside the legal attribution screen", () => {
+  it("forbids reintroducing user-facing 'T3 Code' branding outside the exact legal attribution phrase", () => {
     const srcFiles = walkFiles(NodePath.join(MOBILE_ROOT, "src"), new Set([".ts", ".tsx"]));
-    const allowedRelativePaths = new Set([
-      "src/features/settings/SettingsAboutRouteScreen.tsx",
-      "src/mobilePrivacyAndBrandGuard.test.ts",
-    ]);
+    const i18nFiles = walkFiles(
+      NodePath.join(MOBILE_ROOT, "src", "i18n", "translations"),
+      new Set([".json"]),
+    );
+    expect(i18nFiles.length).toBeGreaterThan(0);
+
     const violations: string[] = [];
-    for (const file of srcFiles) {
+    for (const file of [...srcFiles, ...i18nFiles]) {
       const rel = NodePath.relative(MOBILE_ROOT, file).replaceAll("\\", "/");
-      if (rel.endsWith(".test.ts") || rel.endsWith(".test.tsx") || allowedRelativePaths.has(rel)) {
+      if (rel.endsWith(".test.ts") || rel.endsWith(".test.tsx")) {
         continue;
       }
       const contents = NodeFS.readFileSync(file, "utf8");
-      if (/\bT3 Code\b/.test(contents)) {
+      const scrubbed = contents
+        .replaceAll(LEGAL_ATTRIBUTION_PHRASE, "")
+        // Allow localized translations of the single legal attribution notice in i18n catalogs.
+        .replace(/"1226247823c427ca":\s*"[^"]*"/g, "");
+      if (/\bT3 Code\b/.test(scrubbed)) {
         violations.push(rel);
       }
     }
     expect(violations).toEqual([]);
   });
 
-  it("preserves SideStore single App ID (de.zxcz.code) in app.config.ts", () => {
-    const appConfig = NodeFS.readFileSync(NodePath.join(MOBILE_ROOT, "app.config.ts"), "utf8");
-    expect(appConfig).toContain('iosBundleIdentifier: "de.zxcz.code"');
-    expect(appConfig).toContain('androidPackage: "de.zxcz.code"');
-    expect(appConfig).toContain('appName: "zxcz Code"');
+  it("evaluates app.config.ts under SideStore Personal Team mode and enforces single App ID without extensions or App Groups", async () => {
+    const originalEnv = { ...process.env };
+    try {
+      process.env.APP_VARIANT = "production";
+      process.env.ZXCZ_IOS_PERSONAL_TEAM = "1";
+      process.env.ZXCZ_IOS_PERSONAL_TEAM_BUNDLE_ID = "de.zxcz.code";
+      vi.resetModules();
+      const loaded = await import("../app.config.ts");
+      const config = loaded.default;
+
+      expect(config.name).toBe("zxcz Code");
+      expect(config.ios?.bundleIdentifier).toBe("de.zxcz.code");
+      expect(config.android?.package).toBe("de.zxcz.code");
+
+      const plugins = config.plugins ?? [];
+      const pluginNames = plugins.map((entry) => (Array.isArray(entry) ? entry[0] : entry));
+      expect(pluginNames).not.toContain("expo-widgets");
+
+      const sharingEntry = plugins.find(
+        (entry): entry is [string, { readonly ios?: { readonly enabled?: boolean } }] =>
+          Array.isArray(entry) && entry[0] === "expo-sharing",
+      );
+      expect(sharingEntry?.[1]?.ios?.enabled).toBe(false);
+
+      const entitlements = (config.ios?.entitlements ?? {}) as Record<string, unknown>;
+      expect(entitlements["com.apple.security.application-groups"]).toBeUndefined();
+    } finally {
+      process.env = originalEnv;
+      vi.resetModules();
+    }
   });
 
   it("preserves provider account email display and managed policy gating on mobile settings", () => {
@@ -70,7 +137,7 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
     expect(screen).toContain("isManagedDriverAllowed(");
   });
 
-  it("preserves legacy storage keys required for zero-data-loss upgrades", () => {
+  it("preserves legacy storage keys and resolves legacy attachment paths for zero-data-loss upgrades", () => {
     const db = NodeFS.readFileSync(
       NodePath.join(MOBILE_ROOT, "src/persistence/mobile-database.ts"),
       "utf8",
@@ -95,5 +162,18 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
     expect(prefs).toContain('LEGACY_PREFERENCES_KEY = "t3code.preferences"');
     expect(catalog).toContain('LEGACY_CONNECTION_CATALOG_KEY = "t3code.connection-catalog.v1"');
     expect(catalog).toContain('LEGACY_CONNECTIONS_KEY = "t3code.connections"');
+
+    // Behavioral check: legacy composer attachment URIs still rebase cleanly across iOS container moves.
+    const legacyUri =
+      "file:///var/mobile/Containers/Data/Application/11111111-1111-4111-8111-111111111111/Documents/t3-composer-attachments/33333333-3333-4333-8333-333333333333-note.pdf";
+    const newDocUri =
+      "file:///var/mobile/Containers/Data/Application/22222222-2222-4222-8222-222222222222/Documents/";
+    const resolved = resolveOwnedComposerAttachmentFileUri(legacyUri, newDocUri);
+    expect(resolved).toBe(
+      `${newDocUri}t3-composer-attachments/33333333-3333-4333-8333-333333333333-note.pdf`,
+    );
+    expect(composerAttachmentFileReferenceKey(legacyUri)).toBe(
+      composerAttachmentFileReferenceKey(resolved!),
+    );
   });
 });
