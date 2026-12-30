@@ -41,7 +41,9 @@ it("drops strict MCP mode, and only that, next to an administrator's managed-mcp
   assert.equal(options.env?.DISABLE_ERROR_REPORTING, "1");
   assert.equal(options.env?.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY, "1");
   assert.equal(options.env?.HOME, "/home/user");
-  assert.isUndefined(options.env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC);
+  assert.equal(options.env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, "1");
+  assert.equal(options.env?.DISABLE_AUTOUPDATER, "1");
+  assert.equal(options.env?.DISABLE_BUG_COMMAND, "1");
 });
 
 // A shell trampoline would not do: dash drops the exported function, and the launcher exits 127.
@@ -87,7 +89,9 @@ it.effect("keeps the probe subprocess alive while gateway model discovery can fi
       assert.equal(options?.env?.DISABLE_TELEMETRY, "1");
       assert.equal(options?.env?.DISABLE_ERROR_REPORTING, "1");
       assert.equal(options?.env?.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY, "1");
-      assert.isUndefined(options?.env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC);
+      assert.equal(options?.env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, "1");
+      assert.equal(options?.env?.DISABLE_AUTOUPDATER, "1");
+      assert.equal(options?.env?.DISABLE_BUG_COMMAND, "1");
       return {
         initializationResult: async () => ({
           account: { email: "dev@example.com", subscriptionType: "pro", tokenSource: "oauth" },
