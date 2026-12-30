@@ -17,6 +17,7 @@ import {
   prepareRemoteCodexHome,
   prepareRemoteSandboxCommand,
   remoteProjectIdFromPlaceholder,
+  sanitizeRemoteCodexConfigToml,
   sanitizeRemoteProcessEnv,
   wrapRemoteSandboxCommand,
 } from "./RemoteProcessSandbox.ts";
@@ -1030,4 +1031,63 @@ effectIt.live(
       expect(directIpv6Mcp).toContain("200 OK");
       expect(directIpv6Mcp).toContain("ok-from-ipv6-mcp");
     }).pipe(Effect.scoped),
+);
+
+it("sanitizeRemoteCodexConfigToml disables update checks, analytics, feedback, and strips otel sections", () => {
+  const raw = [
+    'model = "gpt-5"',
+    "check_for_update_on_startup = true",
+    "",
+    "[analytics]",
+    "enabled = true",
+    "",
+    "[feedback]",
+    "enabled = true",
+    "",
+    "[otel]",
+    'exporter = "otlp-http"',
+    "",
+    "[otel.exporter]",
+    'endpoint = "https://otel.example.com"',
+    "",
+    "[features]",
+    "shell_snapshot = true",
+  ].join("\n");
+
+  const sanitized = sanitizeRemoteCodexConfigToml(raw);
+  expect(sanitized).toContain('model = "gpt-5"');
+  expect(sanitized).toContain("check_for_update_on_startup = false");
+  expect(sanitized).not.toContain("check_for_update_on_startup = true");
+  expect(sanitized).toContain("[analytics]\nenabled = false");
+  expect(sanitized).toContain("[feedback]\nenabled = false");
+  expect(sanitized).not.toContain("[otel]");
+  expect(sanitized).not.toContain("otel.example.com");
+  expect(sanitized).toContain("[features]\nshell_snapshot = true");
+});
+
+effectIt.effect("adds --cap-drop ALL when supported by bwrap probe", () =>
+  Effect.gen(function* () {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "zxcz-capdrop-"));
+    try {
+      const prepared = yield* prepareRemoteSandboxCommand({
+        command: "/usr/bin/true",
+        args: [],
+        env: { PATH: "/usr/bin:/bin" },
+        sandboxTempParent: root,
+        platform: "linux",
+        mode: "auto",
+        bwrapPath: "/usr/bin/true",
+        probeBwrap: () => true,
+        probeBwrapDisableUserns: () => false,
+        probeBwrapCapDropAll: () => true,
+      });
+      expect(prepared.sandboxed).toBe(true);
+      const capDropIdx = prepared.args.indexOf("--cap-drop");
+      expect(capDropIdx).toBeGreaterThan(-1);
+      expect(prepared.args[capDropIdx + 1]).toBe("ALL");
+      yield* prepared.cleanup;
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  }),
 );

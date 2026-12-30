@@ -17,7 +17,9 @@ import {
   directRequestInitForOrigin,
   ignoreMacosTypeOfServiceEinval,
   installHttp1FetchDispatcher,
+  isBlockedTransitionalOrHostIp,
   isDirectInternalOrigin,
+  makeHttp1Dispatcher,
   trustSystemCertificates,
 } from "./outboundHttp.ts";
 
@@ -225,7 +227,7 @@ if (calls === 0) throw new Error("fetch did not call setTypeOfService");
 });
 
 describe("directRequestInitForOrigin", () => {
-  it("classifies loopback and internal IP origins as direct while keeping public origins proxied", () => {
+  it("classifies loopback and internal IP origins as direct when no proxy is active", () => {
     const expectsDispatcher = builtinFetchUsesHttp2(process.versions.undici);
     for (const internal of [
       "http://127.0.0.1:18420",
@@ -240,7 +242,11 @@ describe("directRequestInitForOrigin", () => {
       "http://[fe80::1]:18420",
     ]) {
       expect(isDirectInternalOrigin(internal), internal).toBe(true);
-      const init = directRequestInitForOrigin(internal, { redirect: "error" }) as RequestInit & {
+      const init = directRequestInitForOrigin(
+        internal,
+        { redirect: "error" },
+        {},
+      ) as RequestInit & {
         dispatcher?: unknown;
       };
       expect(init.redirect).toBe("error");
@@ -250,7 +256,11 @@ describe("directRequestInitForOrigin", () => {
     }
     for (const plaintextIp of ["http://203.0.113.10:18420", "http://[2001:db8::1]:18420"]) {
       expect(isDirectInternalOrigin(plaintextIp), plaintextIp).toBe(false);
-      const init = directRequestInitForOrigin(plaintextIp, { redirect: "error" }) as RequestInit & {
+      const init = directRequestInitForOrigin(
+        plaintextIp,
+        { redirect: "error" },
+        {},
+      ) as RequestInit & {
         dispatcher?: unknown;
       };
       expect(init.redirect).toBe("error");
@@ -265,11 +275,44 @@ describe("directRequestInitForOrigin", () => {
       "https://[2001:4860:4860::8888]:8443",
     ]) {
       expect(isDirectInternalOrigin(external), external).toBe(false);
-      const init = directRequestInitForOrigin(external, { redirect: "error" }) as RequestInit & {
+      const init = directRequestInitForOrigin(
+        external,
+        { redirect: "error" },
+        {},
+      ) as RequestInit & {
         dispatcher?: unknown;
       };
       expect(init.redirect).toBe("error");
       expect(init.dispatcher).toBeUndefined();
+    }
+  });
+
+  it("does not exempt public plaintext http:// IP origins when a proxy is active", () => {
+    const proxyEnv = {
+      HTTP_PROXY: "http://127.0.0.1:8080",
+      NO_PROXY: "internal.example,10.20.30.40:8080",
+    };
+    const publicPlaintext = directRequestInitForOrigin(
+      "http://203.0.113.10:18420",
+      { redirect: "error" },
+      proxyEnv,
+    ) as RequestInit & { dispatcher?: unknown };
+    expect(publicPlaintext.dispatcher).toBeUndefined();
+
+    const expectsDispatcher = builtinFetchUsesHttp2(process.versions.undici);
+    for (const allowed of [
+      "http://127.0.0.1:18420",
+      "http://localhost:18420",
+      "http://[::1]:18420",
+      "http://internal.example:8080",
+      "http://10.20.30.40:8080",
+    ]) {
+      const init = directRequestInitForOrigin(allowed, {}, proxyEnv) as RequestInit & {
+        dispatcher?: unknown;
+      };
+      if (expectsDispatcher) {
+        expect(init.dispatcher, allowed).toBeDefined();
+      }
     }
   });
 
@@ -293,4 +336,81 @@ describe("directRequestInitForOrigin", () => {
       expect(version).toBe("1.1");
     }),
   );
+});
+
+describe("ZXCZ_EGRESS_REQUIRE_PROXY fail-closed and transitional IP guards", () => {
+  it("throws fail-closed when ZXCZ_EGRESS_REQUIRE_PROXY=1 without a valid proxy URL", () => {
+    expect(() =>
+      makeHttp1Dispatcher(Undici, {}, undefined, { ZXCZ_EGRESS_REQUIRE_PROXY: "1" }),
+    ).toThrow(/ZXCZ_EGRESS_REQUIRE_PROXY/);
+    expect(() =>
+      makeHttp1Dispatcher(
+        Undici,
+        {},
+        {},
+        { ZXCZ_EGRESS_REQUIRE_PROXY: "true", HTTP_PROXY: "ftp://bad" },
+      ),
+    ).toThrow(/ZXCZ_EGRESS_REQUIRE_PROXY/);
+
+    const dispatcher = makeHttp1Dispatcher(Undici, {}, undefined, {
+      ZXCZ_EGRESS_REQUIRE_PROXY: "1",
+      HTTP_PROXY: "http://127.0.0.1:8080",
+    });
+    expect(dispatcher).toBeInstanceOf(Undici.EnvHttpProxyAgent);
+  });
+
+  it("blocks OCI IPv6 IMDS, NAT64, 6to4, Teredo, and non-loopback host interface IPs", () => {
+    const mockInterfaces = () => ({
+      lo: [
+        {
+          address: "127.0.0.1",
+          netmask: "255.0.0.0",
+          family: "IPv4" as const,
+          mac: "00:00:00:00:00:00",
+          internal: true,
+          cidr: "127.0.0.1/8",
+        },
+      ],
+      eth0: [
+        {
+          address: "198.51.100.42",
+          netmask: "255.255.255.0",
+          family: "IPv4" as const,
+          mac: "aa:bb:cc:dd:ee:ff",
+          internal: false,
+          cidr: "198.51.100.42/24",
+        },
+        {
+          address: "2001:db8:1::42",
+          netmask: "ffff:ffff:ffff::",
+          family: "IPv6" as const,
+          mac: "aa:bb:cc:dd:ee:ff",
+          internal: false,
+          cidr: "2001:db8:1::42/48",
+          scopeid: 0,
+        },
+      ],
+    });
+    for (const blocked of [
+      "fd00:c1::a9fe:a9fe",
+      "64:ff9b::169.254.169.254",
+      "64:ff9b:1::10.0.0.1",
+      "2002:a9fe:a9fe::1",
+      "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+      "198.51.100.42",
+      "2001:db8:1::42",
+      "::ffff:198.51.100.42",
+    ]) {
+      expect(
+        isBlockedTransitionalOrHostIp(blocked, { getNetworkInterfaces: mockInterfaces }),
+        blocked,
+      ).toBe(true);
+    }
+    expect(
+      isBlockedTransitionalOrHostIp("127.0.0.1", { getNetworkInterfaces: mockInterfaces }),
+    ).toBe(false);
+    expect(isBlockedTransitionalOrHostIp("8.8.8.8", { getNetworkInterfaces: mockInterfaces })).toBe(
+      false,
+    );
+  });
 });

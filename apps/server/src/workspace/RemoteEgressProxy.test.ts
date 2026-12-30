@@ -1306,4 +1306,133 @@ describe("RemoteEgressProxy HTTP/HTTPS/CONNECT placeholder substitution, pinned 
       await new Promise<void>((resolve) => tlsTarget.close(() => resolve()));
     }
   });
+
+  it("fails closed when requireUpstreamProxy is enabled without an upstream proxy", async () => {
+    const proxy = await startRemoteEgressProxy({
+      requireUpstreamProxy: true,
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
+    try {
+      const httpRes = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = NodeHttp.request(
+          {
+            host: "127.0.0.1",
+            port: proxy.port,
+            method: "GET",
+            path: "http://example.com/test",
+            headers: { host: "example.com" },
+          },
+          (res) => {
+            let body = "";
+            res.setEncoding("utf8");
+            res.on("data", (chunk) => {
+              body += chunk;
+            });
+            res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      expect(httpRes.status).toBe(403);
+      expect(httpRes.body).toContain("upstream-proxy-required");
+
+      const connectStatus = await new Promise<number>((resolve, reject) => {
+        const req = NodeHttp.request({
+          host: "127.0.0.1",
+          port: proxy.port,
+          method: "CONNECT",
+          path: "example.com:443",
+        });
+        req.on("connect", (res, socket) => {
+          socket.destroy();
+          resolve(res.statusCode ?? 0);
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      expect(connectStatus).toBe(403);
+    } finally {
+      await proxy.close();
+    }
+  });
+
+  it("supports strict Base64 Basic auth substitution and blocks revokedValues after rotation", async () => {
+    const receivedAuth: Array<string | undefined> = [];
+    const upstream = NodeHttp.createServer((req, res) => {
+      receivedAuth.push(req.headers.authorization);
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const upstreamPort = (upstream.address() as NodeNet.AddressInfo).port;
+    const placeholder = createCredentialPlaceholder("basic");
+
+    const proxy = await startRemoteEgressProxy({
+      allowedLoopbackPorts: [upstreamPort],
+      credentials: [
+        {
+          placeholder,
+          realValue: "secret-v1-token",
+          allowedHosts: ["127.0.0.1"],
+          allowedPorts: [upstreamPort],
+          placement: "authorization-basic",
+        },
+      ],
+    });
+    try {
+      const sendReq = (authHeader: string) =>
+        new Promise<{ status: number; body: string }>((resolve, reject) => {
+          const req = NodeHttp.request(
+            {
+              host: "127.0.0.1",
+              port: proxy.port,
+              method: "GET",
+              path: `http://127.0.0.1:${upstreamPort}/check`,
+              headers: {
+                host: `127.0.0.1:${upstreamPort}`,
+                authorization: authHeader,
+              },
+            },
+            (res) => {
+              let body = "";
+              res.setEncoding("utf8");
+              res.on("data", (chunk) => {
+                body += chunk;
+              });
+              res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+            },
+          );
+          req.on("error", reject);
+          req.end();
+        });
+
+      const validBasic = `Basic ${Buffer.from(`user:${placeholder}`, "utf8").toString("base64")}`;
+      const okRes = await sendReq(validBasic);
+      expect(okRes.status).toBe(200);
+      expect(receivedAuth[0]).toBe(
+        `Basic ${Buffer.from("user:secret-v1-token", "utf8").toString("base64")}`,
+      );
+
+      proxy.registerCredential(placeholder, {
+        realValue: "secret-v2-token",
+        allowedHosts: ["127.0.0.1"],
+        allowedPorts: [upstreamPort],
+        placement: "authorization-basic",
+      });
+
+      const leakedRawRes = await sendReq("Bearer secret-v1-token");
+      expect(leakedRawRes.status).toBe(403);
+      expect(leakedRawRes.body).toContain("revoked-credential-value-leak");
+
+      const leakedBasicRes = await sendReq(
+        `Basic ${Buffer.from("user:secret-v1-token", "utf8").toString("base64")}`,
+      );
+      expect(leakedBasicRes.status).toBe(403);
+      expect(leakedBasicRes.body).toContain("revoked-credential-value-leak");
+    } finally {
+      await proxy.close();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
+  });
 });

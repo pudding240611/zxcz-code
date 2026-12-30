@@ -618,7 +618,7 @@ it.effect(
         return { firstById, secondById, reboundHits: [...hits] };
       }).pipe(
         Effect.provide([
-          UsageLimitSources.makeHttpQuotaClientLayer(safeLookup),
+          UsageLimitSources.makeHttpQuotaClientLayer(safeLookup, { env: {} }),
           Layer.succeed(UsageLimitSources.HttpQuotaHostResolver, {
             lookup: () => Effect.succeed([{ address: "127.0.0.1" }]),
           }),
@@ -1632,4 +1632,42 @@ it.effect(
         ]),
       );
     }),
+);
+
+it.effect(
+  "routes HTTP quota client through HTTP_PROXY and fails closed when ZXCZ_EGRESS_REQUIRE_PROXY=1 without proxy",
+  () =>
+    Effect.gen(function* () {
+      const proxiedHits: Array<string> = [];
+      yield* HttpRouter.serve(
+        HttpRouter.add("GET", "/quota", (req) => {
+          proxiedHits.push(req.url);
+          return Effect.succeed(HttpServerResponse.jsonUnsafe({ accounts: [] }));
+        }),
+        { disableListenLog: true, disableLogger: true },
+      ).pipe(Layer.build);
+      const proxyPort = new URL(HttpServer.formatAddress((yield* HttpServer.HttpServer).address))
+        .port;
+
+      const proxiedClient = yield* UsageLimitSources.HttpQuotaClient.pipe(
+        Effect.provide(
+          UsageLimitSources.makeHttpQuotaClientLayer(undefined, {
+            env: { HTTP_PROXY: `http://127.0.0.1:${proxyPort}` },
+          }),
+        ),
+      );
+      const res = yield* proxiedClient.get("http://quota.example.test/quota");
+      expect(res.status).toBe(200);
+      expect(proxiedHits.length).toBeGreaterThan(0);
+
+      const failClosedClient = yield* UsageLimitSources.HttpQuotaClient.pipe(
+        Effect.provide(
+          UsageLimitSources.makeHttpQuotaClientLayer(undefined, {
+            env: { ZXCZ_EGRESS_REQUIRE_PROXY: "1" },
+          }),
+        ),
+      );
+      const err = yield* Effect.flip(failClosedClient.get("http://quota.example.test/quota"));
+      expect(err.reason._tag).toBe("TransportError");
+    }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
 );
