@@ -484,6 +484,19 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
   }),
 );
 
+// Canonical zxcz discovery endpoint; `/.well-known/t3/environment` remains mounted via
+// `EnvironmentHttpApi` for backwards compatibility with older clients.
+export const layerCanonicalEnvironmentDescriptorRoute = HttpRouter.add(
+  "GET",
+  "/.well-known/zxcz/environment",
+  Effect.fn("environment.metadata.canonicalDescriptor")(function* () {
+    const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+    yield* annotateEnvironmentRequest("descriptor");
+    const descriptor = yield* serverEnvironment.getDescriptor;
+    return HttpServerResponse.jsonUnsafe(descriptor);
+  }, traceRelayRequest),
+);
+
 // Answers only for a launch that was handed a readiness secret, so the desktop app can tell the
 // backend it started from any other listener at the same address.
 export const layerDesktopReadinessProofRoute = HttpRouter.add(

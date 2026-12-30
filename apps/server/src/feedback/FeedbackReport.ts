@@ -3,7 +3,7 @@ import {
   legacyT3ToolAlias,
   resolveLegacyT3ToolAlias,
   resolveT3McpToolId,
-} from "@t3tools/shared/t3McpToolPresentation";
+} from "@t3tools/shared/zxczMcpToolPresentation";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";

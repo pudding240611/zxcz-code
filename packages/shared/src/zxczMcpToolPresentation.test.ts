@@ -6,7 +6,7 @@ import {
   resolveT3McpToolDefinition,
   resolveT3McpToolId,
   resolveT3McpToolPresentation,
-} from "./t3McpToolPresentation.ts";
+} from "./zxczMcpToolPresentation.ts";
 
 describe("resolveT3McpToolPresentation", () => {
   it("recognizes every zxcz Code tool across provider prefixes and completion suffixes", () => {

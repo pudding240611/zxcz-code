@@ -7,7 +7,7 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import { scrubSecrets } from "@t3tools/shared/secretScrubber";
-import { legacyT3ToolAlias } from "@t3tools/shared/t3McpToolPresentation";
+import { legacyT3ToolAlias } from "@t3tools/shared/zxczMcpToolPresentation";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
