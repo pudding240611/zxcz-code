@@ -1,3 +1,5 @@
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as ProjectAccessPolicy from "../policy/ProjectAccessPolicy.ts";
 import {
   CommandId,
   MessageId,
@@ -1964,6 +1966,19 @@ export const layer = Layer.effect(
         return yield* taskError("Webhook tasks run when their URL receives a request.", {
           taskId: input.id,
         });
+      }
+      const mcpScope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+      if (Option.isSome(mcpScope) && mcpScope.value.thread !== undefined) {
+        yield* ProjectAccessPolicy.assertProjectProviderAccess({
+          projectId: task.projectId,
+          providerInstanceId: mcpScope.value.thread.providerInstanceId,
+        }).pipe(Effect.mapError((cause) => taskError(cause.message, { taskId: input.id, cause })));
+      }
+      if (task.modelSelection !== undefined) {
+        yield* ProjectAccessPolicy.assertProjectProviderAccess({
+          projectId: task.projectId,
+          providerInstanceId: task.modelSelection.instanceId,
+        }).pipe(Effect.mapError((cause) => taskError(cause.message, { taskId: input.id, cause })));
       }
       return yield* runTask(task, "manual").pipe(
         Effect.mapError((cause) =>

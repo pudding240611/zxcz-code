@@ -917,12 +917,25 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
       ...Object.values(HtmlToolkit.tools),
       ...Object.values(MessageToolkit.tools),
     ]
-      .filter((tool) => Context.get(tool.annotations, Tool.Readonly))
+      .filter(
+        (tool) =>
+          Context.get(tool.annotations, Tool.Readonly) &&
+          tool.name !== "environment_read" &&
+          tool.name !== "environment_links",
+      )
       .map((tool) => `mcp__workspace__${tool.name}`)
       .sort();
 
     // regression: #32022 Claude Plan mode asks before every non-read-only MCP call
     assert.include(readOnlyToolNames, "mcp__workspace__background_wait");
+    assert.notInclude(
+      ClaudeAdapterV2.CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS,
+      "mcp__workspace__environment_read",
+    );
+    assert.notInclude(
+      ClaudeAdapterV2.CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS,
+      "mcp__workspace__environment_links",
+    );
     assert.deepEqual(
       [...ClaudeAdapterV2.CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS].sort(),
       readOnlyToolNames,

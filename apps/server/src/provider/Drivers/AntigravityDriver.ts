@@ -392,10 +392,6 @@ export const AntigravityDriver: ProviderDriver<
               path.join(profile.acpDirectory, "antigravity-oauth-token"),
               path.join(remoteAcpDir, "antigravity-oauth-token"),
             ],
-            [
-              path.join(profile.acpDirectory, "installation_id"),
-              path.join(remoteAcpDir, "installation_id"),
-            ],
           ] as const) {
             const raw = yield* fileSystem
               .readFile(src)
@@ -403,6 +399,16 @@ export const AntigravityDriver: ProviderDriver<
             if (raw !== undefined) {
               yield* fileSystem.writeFile(dst, raw, { mode: 0o600 });
             }
+          }
+          const remoteInstallationIdPath = path.join(remoteAcpDir, "installation_id");
+          const existingRemoteInstallationId = yield* fileSystem
+            .readFileString(remoteInstallationIdPath)
+            .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+          if (existingRemoteInstallationId === undefined) {
+            const anonymousId = yield* random.uuidV4();
+            yield* fileSystem.writeFileString(remoteInstallationIdPath, `${anonymousId}\n`, {
+              mode: 0o600,
+            });
           }
         }).pipe(
           Effect.mapError(

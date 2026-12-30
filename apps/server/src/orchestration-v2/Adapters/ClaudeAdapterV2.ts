@@ -3270,8 +3270,6 @@ const CLAUDE_READ_ONLY_T3_MCP_TOOL_NAMES: ReadonlyArray<string> = [
   "project_read",
   "thread_search",
   "preview_list",
-  "environment_read",
-  "environment_links",
   "theme_read",
   "html_preview",
   "html_render",

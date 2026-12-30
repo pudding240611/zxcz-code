@@ -53,6 +53,7 @@ import type * as SqlError from "effect/sql/SqlError";
 
 import type { AuthorizedMemoryRun, PrivateMemoryThreadError } from "./PrivateMemoryThreads.ts";
 import * as ServerConfig from "../config.ts";
+import * as ProjectAccessPolicy from "../policy/ProjectAccessPolicy.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -336,32 +337,21 @@ const make = Effect.gen(function* () {
     }
     if (effectiveDriver === undefined) return new Set<ProjectId>() as ReadonlySet<ProjectId>;
 
-    const disallowed = new Set<ProjectId>();
     const loaded = yield* loadSettings();
-    if (loaded !== undefined) {
-      for (const [projectId, override] of Object.entries(loaded.projectSettingsOverrides)) {
-        if (override?.disallowedProviders?.includes(effectiveDriver)) {
-          disallowed.add(projectId as ProjectId);
-        }
-      }
-    }
+    let bindings: Readonly<Record<string, unknown>> | undefined;
     if (Option.isSome(serverConfig) && Option.isSome(fileSystem) && Option.isSome(pathService)) {
-      const bindings = yield* RemoteBinding.loadBindings().pipe(
+      bindings = yield* RemoteBinding.loadBindings().pipe(
         Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
         Effect.provideService(FileSystem.FileSystem, fileSystem.value),
         Effect.provideService(Path.Path, pathService.value),
         Effect.mapError((cause) => new MemoryError({ reason: "unavailable", cause })),
       );
-      for (const projectId of Object.keys(bindings)) {
-        const pid = projectId as ProjectId;
-        if (
-          RemoteBinding.extractBindingDisallowedProviders(bindings, pid).includes(effectiveDriver)
-        ) {
-          disallowed.add(pid);
-        }
-      }
     }
-    return disallowed as ReadonlySet<ProjectId>;
+    return ProjectAccessPolicy.collectDisallowedProjectIdsForDriver(
+      loaded,
+      bindings,
+      effectiveDriver,
+    );
   });
 
   const isRowAllowedForDriver = (

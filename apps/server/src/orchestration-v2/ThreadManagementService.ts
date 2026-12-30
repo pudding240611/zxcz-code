@@ -43,7 +43,6 @@ import {
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   ProviderInstanceId,
   type ProviderSessionId,
-  resolveProjectProviderInstanceEnabled,
   RunId,
   linkOriginIsFenced,
   type ScheduledTaskId,
@@ -90,6 +89,7 @@ import { cancelledBeforeStart } from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ProjectAccessPolicy from "../policy/ProjectAccessPolicy.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, isBuiltinMcpDisabledByEnv, outputRequestProblem } from "./runOutput.ts";
@@ -727,6 +727,7 @@ const make = Effect.gen(function* () {
   const agentScope = yield* AgentScope;
   const legacyImporter = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const capturedProjectAccess = yield* ProjectAccessPolicy.captureOptionalProjectAccessServices();
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
 
@@ -737,10 +738,21 @@ const make = Effect.gen(function* () {
         Effect.flatMap((receipt) =>
           Option.isSome(receipt)
             ? Effect.void
-            : serverSettings.getSettings.pipe(
-                Effect.orDie,
-                Effect.flatMap((current) =>
-                  resolveProjectProviderInstanceEnabled(current, input.projectId, input.instanceId)
+            : ProjectAccessPolicy.loadProjectAccessState(capturedProjectAccess).pipe(
+                Effect.mapError(
+                  () =>
+                    new ThreadManagementProviderInstanceDisabledError({
+                      projectId: input.projectId,
+                      instanceId: input.instanceId,
+                    }),
+                ),
+                Effect.flatMap(({ settings, bindings }) =>
+                  ProjectAccessPolicy.evaluateProjectProviderAccess({
+                    settings,
+                    bindings,
+                    projectId: input.projectId,
+                    providerInstanceId: input.instanceId,
+                  }).decision === "allow"
                     ? Effect.void
                     : new ThreadManagementProviderInstanceDisabledError({
                         projectId: input.projectId,
@@ -753,11 +765,17 @@ const make = Effect.gen(function* () {
 
   const isProviderInstanceEnabledForProject: ThreadManagementServiceShape["isProviderInstanceEnabledForProject"] =
     (input) =>
-      serverSettings.getSettings.pipe(
-        Effect.orDie,
-        Effect.map((current) =>
-          resolveProjectProviderInstanceEnabled(current, input.projectId, input.instanceId),
+      ProjectAccessPolicy.loadProjectAccessState(capturedProjectAccess).pipe(
+        Effect.map(
+          ({ settings, bindings }) =>
+            ProjectAccessPolicy.evaluateProjectProviderAccess({
+              settings,
+              bindings,
+              projectId: input.projectId,
+              providerInstanceId: input.instanceId,
+            }).decision === "allow",
         ),
+        Effect.orElseSucceed(() => false),
       );
 
   const idleOutcomeOptions = yield* ThreadManagementIdleOutcomeOptions;
@@ -1868,6 +1886,16 @@ const make = Effect.gen(function* () {
 
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
     switch (command.type) {
+      case "thread.fork":
+        return orchestrator.getThreadRecords(command.sourceThreadId, []).pipe(
+          Effect.flatMap((source) =>
+            assertProviderInstanceEnabled({
+              projectId: source.thread.projectId,
+              commandId: command.commandId,
+              instanceId: source.thread.modelSelection.instanceId,
+            }),
+          ),
+        );
       case "thread.metadata.update":
         return command.continuation === undefined
           ? Effect.void

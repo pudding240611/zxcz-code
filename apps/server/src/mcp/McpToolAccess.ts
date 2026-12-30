@@ -4,7 +4,6 @@ import {
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   type ProjectId,
-  type ProviderDriverKind,
   type ProviderInteractionMode,
   resolveProviderInstanceDriver,
   type RuntimeMode,
@@ -26,6 +25,7 @@ import { McpSchema } from "effect/ai";
 import type { Tool, Toolkit } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
+import * as ProjectAccessPolicy from "../policy/ProjectAccessPolicy.ts";
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
@@ -536,30 +536,6 @@ const PROJECT_COLLECTION_KEYS = new Set([
   "runs",
 ]);
 
-function collectDisallowedProjectIdsForDriver(
-  settings: Pick<ServerSettingsContract, "projectSettingsOverrides"> | undefined,
-  bindings: Readonly<Record<string, unknown>> | undefined,
-  driver: ProviderDriverKind,
-): ReadonlySet<ProjectId> {
-  const disallowed = new Set<ProjectId>();
-  if (settings !== undefined) {
-    for (const [projectId, override] of Object.entries(settings.projectSettingsOverrides)) {
-      if (override?.disallowedProviders?.includes(driver)) {
-        disallowed.add(projectId as ProjectId);
-      }
-    }
-  }
-  if (bindings !== undefined) {
-    for (const projectId of Object.keys(bindings)) {
-      const pid = projectId as ProjectId;
-      if (RemoteBinding.extractBindingDisallowedProviders(bindings, pid).includes(driver)) {
-        disallowed.add(pid);
-      }
-    }
-  }
-  return disallowed;
-}
-
 function extractParamStringIds(
   params: unknown,
   keys: ReadonlyArray<string>,
@@ -737,7 +713,7 @@ const withProjectProviderIsolation =
       if (callerDriver === undefined) {
         return yield* invoke(params);
       }
-      const disallowedProjectIds = collectDisallowedProjectIdsForDriver(
+      const disallowedProjectIds = ProjectAccessPolicy.collectDisallowedProjectIdsForDriver(
         currentSettings,
         bindings,
         callerDriver,

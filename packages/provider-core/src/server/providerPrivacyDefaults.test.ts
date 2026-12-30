@@ -18,6 +18,8 @@ const cases = [
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
       DISABLE_AUTOUPDATER: "1",
       DISABLE_BUG_COMMAND: "1",
+      CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
+      OTEL_SDK_DISABLED: "true",
     },
   ],
   ["codex", { DO_NOT_TRACK: "1" }],
@@ -65,6 +67,8 @@ describe("provider privacy defaults", () => {
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
       DISABLE_AUTOUPDATER: "1",
       DISABLE_BUG_COMMAND: "1",
+      CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
+      OTEL_SDK_DISABLED: "true",
     });
     expect(
       withProviderPrivacyDefaults("pi", { PATH: "/bin", pi_telemetry: undefined }, "win32"),

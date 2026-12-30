@@ -46,6 +46,33 @@ const sensitiveExactNames = new Set([
 ]);
 const cloudCredentialPrefix = /^(?:AWS_|CF_|CLOUDFLARE_|AZURE_|GITHUB_|GH_)/;
 
+const BLOCKED_EXECUTION_ENVS = new Set([
+  "NODE_OPTIONS",
+  "LD_PRELOAD",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "PYTHONPATH",
+  "PYTHONSTARTUP",
+  "RUBYOPT",
+  "PERL5OPT",
+  "BASH_ENV",
+  "ENV",
+  "ZDOTDIR",
+]);
+
+const driverHomeVariables: Readonly<Record<string, string>> = {
+  codex: "CODEX_HOME",
+  grok: "GROK_HOME",
+  claudeAgent: "CLAUDE_CONFIG_DIR",
+};
+
+const SECRET_VALUE_RE =
+  /-----BEGIN (?:[A-Z0-9]+ ){0,6}PRIVATE KEY-----|(?:https?|wss?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?):\/\/[^/\s:@]+:[^/\s@]+@|(?<![A-Za-z0-9_])(?:ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIzaSy[A-Za-z0-9_-]{33})(?![A-Za-z0-9_])|(?<![A-Za-z0-9_.])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/;
+
+function containsSecretValue(value: string | undefined): boolean {
+  return typeof value === "string" && value.length >= 16 && SECRET_VALUE_RE.test(value);
+}
+
 // A Claude Code session that launched zxcz Code exports these; a spawned claude inheriting them
 // attaches to that host session instead of running independently.
 export const CLAUDE_HOST_SESSION_VARIABLES = [
@@ -77,9 +104,12 @@ export function scrubProviderHostEnvironment(
     : [];
   const bedrock = driver === "claudeAgent" && baseEnv.CLAUDE_CODE_USE_BEDROCK === "1";
   const vertex = driver === "claudeAgent" && baseEnv.CLAUDE_CODE_USE_VERTEX === "1";
+  const ownHomeVariable = Object.hasOwn(driverHomeVariables, driver)
+    ? driverHomeVariables[driver]
+    : undefined;
   // Commands the agent runs inherit this env; the AppImage mount's libraries would shadow the system's.
   return Object.fromEntries(
-    Object.entries(stripAppImageRuntimeEnv(baseEnv)).filter(([name]) => {
+    Object.entries(stripAppImageRuntimeEnv(baseEnv)).filter(([name, value]) => {
       const key = name.toUpperCase();
       if (
         key.startsWith("ZXCZ_") ||
@@ -96,11 +126,14 @@ export function scrubProviderHostEnvironment(
       )
         return false;
       if (key === "SSH_AUTH_SOCK" || key.startsWith("CF_ACCESS_")) return false;
+      if (BLOCKED_EXECUTION_ENVS.has(key)) return false;
       if (driver === "claudeAgent" && claudeStrippedHostNames.has(key)) return false;
       if (ownPrefixes.some((prefix) => key.startsWith(prefix))) return true;
       if (bedrock && key.startsWith("AWS_")) return true;
       if (vertex && /^(?:GOOGLE_|GCLOUD_|CLOUDSDK_)/.test(key)) return true;
-      if (["CODEX_HOME", "GROK_HOME", "CLAUDE_CONFIG_DIR"].includes(key)) return true;
+      if (ownHomeVariable !== undefined && key === ownHomeVariable) return true;
+      if (key === "CODEX_HOME" || key === "GROK_HOME" || key === "CLAUDE_CONFIG_DIR") return false;
+      if (containsSecretValue(value)) return false;
       return (
         !providerPrefixes.some((prefix) => key.startsWith(prefix)) &&
         !cloudCredentialPrefix.test(key) &&
@@ -124,6 +157,8 @@ const providerPrivacyDefaults: Readonly<Record<string, NodeJS.ProcessEnv>> = {
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     DISABLE_AUTOUPDATER: "1",
     DISABLE_BUG_COMMAND: "1",
+    CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
+    OTEL_SDK_DISABLED: "true",
   },
   codex: {
     DO_NOT_TRACK: "1",

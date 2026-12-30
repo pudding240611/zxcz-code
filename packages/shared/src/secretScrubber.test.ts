@@ -248,7 +248,29 @@ describe("secretScrubber", () => {
     expect(isSensitiveHeaderAttribute("http.request.header.authorization")).toBe(true);
     expect(isSensitiveHeaderAttribute("http.request.header.cf-access-client-secret")).toBe(true);
     expect(isSensitiveHeaderAttribute("http.request.header.cookie")).toBe(true);
-    expect(isSensitiveHeaderAttribute("http.request.header.user-agent")).toBe(false);
+    expect(isSensitiveHeaderAttribute("http.request.header.user-agent")).toBe(true);
+    expect(isSensitiveHeaderAttribute("cf-connecting-ip")).toBe(true);
+    expect(isSensitiveHeaderAttribute("cf-ipcountry")).toBe(true);
+    expect(isSensitiveHeaderAttribute("x-forwarded-for")).toBe(true);
+    expect(isSensitiveHeaderAttribute("accept-language")).toBe(true);
+    expect(isSensitiveHeaderAttribute("http.request.header.content-type")).toBe(false);
+  });
+
+  it("scrubs Chinese cloud keys, database connection strings, and high-entropy generic secrets while ignoring placeholders", () => {
+    const aliyun = `access=${["LTAI", "5t9A1b2C3d4E5f6G7h8J"].join("")}`;
+    expect(scrubSecrets(aliyun)).toBe(`access=${REDACTED_SECRET}`);
+
+    const tencent = `secretId=${["AKID", "abcdefghijklmnopqrstuvwxyz012345"].join("")}`;
+    expect(scrubSecrets(tencent)).toBe(`secretId=${REDACTED_SECRET}`);
+
+    const dbUrl = "postgres://admin:Sup3rS3cretPass@db.internal:5432/prod";
+    expect(scrubSecrets(dbUrl)).toBe(`postgres://admin:${REDACTED_SECRET}@db.internal:5432/prod`);
+
+    const highEntropy = "custom_api_key=Kx9mP2vQ7nR4wL8zJ5cT1bF6hY3dN0sA";
+    expect(scrubSecrets(highEntropy)).toBe(`custom_api_key=${REDACTED_SECRET}`);
+
+    const placeholder = "custom_api_key=example_placeholder_value_12345";
+    expect(scrubSecrets(placeholder)).toBe(placeholder);
   });
 
   it("preserves ordinary hashes, UUIDs, git SHAs, and benign identifiers", () => {
