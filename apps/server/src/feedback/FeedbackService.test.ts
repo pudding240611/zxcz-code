@@ -460,7 +460,7 @@ it.effect("scrubs the caller's private values and sends only the event contract"
           "agent.feedback",
           {
             kind: "bug",
-            subject: "t3 thread show",
+            subject: "zxcz thread show",
             userRequested: false,
             trace: null,
             source: "mcp",
@@ -496,7 +496,7 @@ it.effect("scrubs the caller's private values and sends only the event contract"
         { subject: "thread_read", userRequested: false, sent: true, threadId: null },
         { subject: "thread_read", userRequested: false, sent: true, threadId },
         { subject: "general", userRequested: false, sent: true, threadId: null },
-        { subject: "t3 thread show", userRequested: false, sent: true, threadId },
+        { subject: "zxcz thread show", userRequested: false, sent: true, threadId },
         { subject: "thread_read", userRequested: true, sent: false, threadId },
       ]);
     }).pipe(Effect.provide(layer));
@@ -526,6 +526,12 @@ it.effect(
         expect(resolveFeedbackSubject("mcp__workspace__memory_search", ["memory_search"])).toBe(
           "memory_search",
         );
+        // Both `zxcz ...` and legacy `t3 ...` CLI subjects normalize to the `zxcz` prefix.
+        expect(resolveFeedbackSubject("zxcz thread send", [])).toBe("zxcz thread send");
+        expect(resolveFeedbackSubject("t3 thread send", [])).toBe("zxcz thread send");
+        expect(resolveFeedbackSubject("zxcz", [])).toBe("zxcz");
+        expect(resolveFeedbackSubject("t3", [])).toBe("zxcz");
+        expect(resolveFeedbackSubject("zxcz unknown-command", [])).toBeUndefined();
         const refused = (report: Partial<typeof input>, caller: Feedback.FeedbackCaller) =>
           Effect.flip(feedback.submit({ ...input, ...report }, caller)).pipe(
             Effect.map((error) => error.message),

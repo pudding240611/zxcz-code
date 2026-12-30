@@ -594,10 +594,14 @@ const transaction = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
  */
 export const store = { entry, entries, transaction };
 
+const isRemoteWorkspaceBound = (reference: string) =>
+  Effect.flatMap(ProjectBindings, (bindings) => bindings.isRemoteWorkspaceBound(reference));
+
 /** Read the current server's project binding inside a step, which records its result for replay. */
 export const project = {
-  isRemoteWorkspaceBound: (reference: string) =>
-    Effect.flatMap(ProjectBindings, (bindings) => bindings.isRemoteWorkspaceBound(reference)),
+  isRemoteWorkspaceBound,
+  /** Legacy alias kept for workflows already copied onto servers before the remote-workspace rename. */
+  isWebCodexBound: isRemoteWorkspaceBound,
 };
 
 /** A workflow by its name or its definition, wherever one is named. */

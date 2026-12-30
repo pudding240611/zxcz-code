@@ -1701,7 +1701,7 @@ export class Launcher {
       }
       if (requestedVersion !== undefined && selected.quarantine?.[requestedVersion] !== undefined) {
         throw new Error(
-          `t3@${requestedVersion} is quarantined. Use t3 update --clear-quarantine to retry it.`,
+          `zxcz@${requestedVersion} is quarantined. Use zxcz update --clear-quarantine to retry it.`,
         );
       }
       await this.#writeSelection(
@@ -2796,10 +2796,22 @@ export interface LauncherOptions {
   readonly serviceUnit?: string | undefined;
 }
 
+const nonBlankEnv = (value: string | undefined): string | undefined =>
+  value !== undefined && value.trim() !== "" ? value : undefined;
+
+/**
+ * Resolve the service launcher's baseDir from explicit flag, `ZXCZ_HOME`, or legacy `T3CODE_HOME`.
+ * Never falls back to `~/.t3` on disk when no env var is provided.
+ */
+export function resolveLauncherBaseDir(
+  options: Pick<LauncherOptions, "baseDir">,
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  return nonBlankEnv(options.baseDir) ?? readZxczEnv(env, "HOME") ?? nonBlankEnv(env.T3CODE_HOME);
+}
+
 export async function main(options: LauncherOptions = {}): Promise<void> {
-  const nonBlank = (value: string | undefined) =>
-    value !== undefined && value.trim() !== "" ? value : undefined;
-  const baseDir = nonBlank(options.baseDir) ?? readZxczEnv(process.env, "HOME");
+  const baseDir = resolveLauncherBaseDir(options, process.env);
   if (baseDir === undefined) {
     throw new Error("ZXCZ_HOME is required by the zxcz Code service launcher.");
   }

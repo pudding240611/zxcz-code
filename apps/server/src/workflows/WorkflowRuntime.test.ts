@@ -614,3 +614,27 @@ it.effect(
       }).pipe(Effect.scoped, Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))));
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
+
+it.effect("legacy T3.project.isWebCodexBound alias delegates to isRemoteWorkspaceBound", () =>
+  Effect.gen(function* () {
+    const { fileSystem, at, runtime } = yield* setup();
+    yield* fileSystem.writeFileString(
+      at("legacy-alias.ts"),
+      `if (T3.project.isWebCodexBound !== T3.project.isRemoteWorkspaceBound) {
+  throw new Error("T3.project.isWebCodexBound must alias T3.project.isRemoteWorkspaceBound");
+}
+export default [];
+`,
+    );
+    yield* Effect.gen(function* () {
+      const definitions = yield* WorkflowRuntime.WorkflowDefinitions;
+      const snapshot = yield* definitions.read;
+      assert.deepStrictEqual(
+        snapshot.files
+          .filter((file) => file.name === "legacy-alias.ts")
+          .map((file) => file.problems),
+        [[]],
+      );
+    }).pipe(Effect.provide(runtime), Effect.scoped);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
