@@ -4,6 +4,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
+  ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import {
@@ -484,17 +485,21 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
   }),
 );
 
-// Canonical zxcz discovery endpoint; `/.well-known/t3/environment` remains mounted via
-// `EnvironmentHttpApi` for backwards compatibility with older clients.
-export const layerCanonicalEnvironmentDescriptorRoute = HttpRouter.add(
-  "GET",
-  "/.well-known/zxcz/environment",
-  Effect.fn("environment.metadata.canonicalDescriptor")(function* () {
+// Canonical zxcz discovery endpoint; shares ExecutionEnvironmentDescriptor contract encoding
+// with the legacy `/.well-known/t3/environment` endpoint mounted via `EnvironmentHttpApi`.
+export const layerCanonicalEnvironmentDescriptorRoute = Layer.unwrap(
+  Effect.gen(function* () {
     const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
-    yield* annotateEnvironmentRequest("descriptor");
-    const descriptor = yield* serverEnvironment.getDescriptor;
-    return HttpServerResponse.jsonUnsafe(descriptor);
-  }, traceRelayRequest),
+    return HttpRouter.add(
+      "GET",
+      "/.well-known/zxcz/environment",
+      Effect.fn("environment.metadata.canonicalDescriptor")(function* () {
+        yield* annotateEnvironmentRequest("descriptor");
+        const descriptor = yield* serverEnvironment.getDescriptor;
+        return yield* HttpServerResponse.schemaJson(ExecutionEnvironmentDescriptor)(descriptor);
+      }, traceRelayRequest),
+    );
+  }),
 );
 
 // Answers only for a launch that was handed a readiness secret, so the desktop app can tell the
