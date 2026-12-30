@@ -255,7 +255,7 @@ export interface RemoteCommitParentPolicy {
   readonly parentCommit?: string | undefined;
 }
 
-interface RemoteGitTransportOptions {
+export interface RemoteGitTransportOptions {
   readonly transport?: typeof fetch | undefined;
   readonly capturedServices?: CapturedRemoteServices | undefined;
   readonly commitParentPolicy?: RemoteCommitParentPolicy | undefined;
@@ -1634,19 +1634,82 @@ const resolveRemoteContext = Effect.fn("RemoteGitAdapter.resolveRemoteContext")(
   );
   return {
     ...inspected,
+    rawAccess: validated.access,
     binding: { ...validated, access: "read-only" as const } satisfies RemoteBinding,
     token,
     diag,
   };
 });
 
+export interface ZxczExperimentalCapabilities {
+  readonly remoteCheckpoints: boolean;
+  readonly managedWorktrees: boolean;
+}
+
+export function parseZxczExperimentalCapabilities(
+  initRes: Readonly<Record<string, unknown>>,
+): ZxczExperimentalCapabilities {
+  const caps = asJsonRecord(initRes.capabilities);
+  const experimental = asJsonRecord(caps?.experimental);
+  const zxcz = asJsonRecord(experimental?.zxcz);
+  return {
+    remoteCheckpoints: zxcz?.remote_checkpoints === true,
+    managedWorktrees: zxcz?.managed_worktrees === true,
+  };
+}
+
+export const REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE =
+  "Remote checkpoints are not supported by this remote runner (missing experimental.zxcz.remote_checkpoints capability).";
+export const REMOTE_ROLLBACK_ACTIVE_JOBS_MESSAGE =
+  "Cannot restore remote checkpoint while remote jobs are still active or unconfirmed.";
+export const REMOTE_ROLLBACK_WRITE_LOCK_REQUIRED_MESSAGE =
+  "Cannot restore remote checkpoint without holding the remote workspace write lock.";
+export const REMOTE_ROLLBACK_READ_ONLY_MESSAGE =
+  "Remote workspace is read-only; remote checkpoint operations require write access.";
+const REMOTE_MANAGED_WORKTREES_UNSUPPORTED_RPC_MESSAGE =
+  "Remote managed worktrees are not supported by this remote runner (missing experimental.zxcz.managed_worktrees capability).";
+
+const confirmedUnchangedRpcErrors = new WeakSet<object>();
+const indeterminateCheckpointErrors = new WeakSet<object>();
+
+export function isIndeterminateRemoteCheckpointError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && indeterminateCheckpointErrors.has(error);
+}
+const ALLOWED_HUB_INTERNAL_ERROR_CODES = new Set([
+  "authorization_denied",
+  "invalid_arguments",
+  "invalid_request",
+  "invalid_project_path",
+  "project_resolution_failed",
+  "agent_capability_unavailable",
+  "agent_unavailable",
+  "checkpoint_operation_not_started",
+  "checkpoint_operation_failed",
+  "operation_indeterminate",
+  "checkpoint_not_found",
+  "worktree_busy",
+]);
+
+function supportsRemoteCheckpoints(experimental: ZxczExperimentalCapabilities): boolean {
+  return experimental.remoteCheckpoints === true;
+}
+
+function supportsManagedWorktrees(experimental: ZxczExperimentalCapabilities): boolean {
+  return experimental.managedWorktrees === true;
+}
+
 interface ReadOnlyRemoteGitClient {
   readonly rawTools: ReadonlySet<string>;
   readonly capabilities: ZxczV1InitCapabilities;
+  readonly experimental: ZxczExperimentalCapabilities;
   readonly usedSupportedToolsFastPath: boolean;
   readonly callTool: (
     tool: string,
     args: Record<string, unknown>,
+  ) => Promise<Record<string, unknown>>;
+  readonly callHubInternalRpc: (
+    method: string,
+    params: Record<string, unknown>,
   ) => Promise<Record<string, unknown>>;
   readonly readFiles: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
   readonly readGitBlob: (args: {
@@ -1722,6 +1785,7 @@ interface PooledReadOnlySession {
   readonly sendWithSignal: ReturnType<typeof createMcpHttpClient>;
   readonly rawTools: ReadonlySet<string>;
   readonly capabilities: ZxczV1InitCapabilities;
+  readonly experimental: ZxczExperimentalCapabilities;
   readonly usedSupportedToolsFastPath: boolean;
   lastUsedAt: number;
 }
@@ -1869,6 +1933,9 @@ async function initReadOnlyMcpSession(
   const capabilities = isMcpErrorEnvelope(initRes)
     ? undefined
     : parseZxczV1InitCapabilities(initRes);
+  const experimental = isMcpErrorEnvelope(initRes)
+    ? { remoteCheckpoints: false, managedWorktrees: false }
+    : parseZxczExperimentalCapabilities(initRes);
   if (!capabilities) {
     if (diag.enabled) {
       diag.emit({
@@ -1892,6 +1959,7 @@ async function initReadOnlyMcpSession(
       sendWithSignal,
       rawTools: new Set(advertisedTools),
       capabilities,
+      experimental,
       usedSupportedToolsFastPath: true,
       lastUsedAt: performance.now(),
     };
@@ -1924,6 +1992,7 @@ async function initReadOnlyMcpSession(
     sendWithSignal,
     rawTools,
     capabilities,
+    experimental,
     usedSupportedToolsFastPath: false,
     lastUsedAt: performance.now(),
   };
@@ -2132,11 +2201,70 @@ function makeReadOnlyGitClient(
     });
   };
 
+  const callHubInternalRpc = async (method: string, params: Record<string, unknown>) => {
+    const startedAt = diag.enabled ? performance.now() : 0;
+    rpcDiag.onRpc();
+    let wire: McpWireMetrics | undefined;
+    let res: Record<string, unknown>;
+    try {
+      res = await session.sendWithSignal(
+        method,
+        params,
+        false,
+        callSignal,
+        diag.enabled
+          ? (metrics) => {
+              wire = metrics;
+            }
+          : undefined,
+      );
+    } catch (err) {
+      const errKind: RemoteDiagErrorKind =
+        wire?.errorKind ??
+        (isSessionExpiredControlError(err)
+          ? "session_expired"
+          : isTransientControlTransportError(err)
+            ? "transport_error"
+            : "remote_error");
+      emitRpc(method, startedAt, wire, errKind === "timeout" ? "timeout" : "error", errKind);
+      throw err;
+    }
+    const output = asJsonRecord(res.output);
+    if (isMcpErrorEnvelope(res) || res.success !== true || !output) {
+      emitRpc(method, startedAt, wire, "error", "tool_error");
+      const rawCode =
+        typeof output?.error_kind === "string"
+          ? output.error_kind
+          : typeof output?.reason_code === "string"
+            ? output.reason_code
+            : undefined;
+      const safeCode =
+        rawCode &&
+        (ALLOWED_REMOTE_GIT_ERROR_CODES.has(rawCode) ||
+          ALLOWED_HUB_INTERNAL_ERROR_CODES.has(rawCode))
+          ? rawCode
+          : undefined;
+      const err = makeUserGitError(
+        safeCode
+          ? `Remote RPC '${method}' failed (${safeCode}).`
+          : `Remote RPC '${method}' returned an error.`,
+      );
+      if (output?.state_changed === false) {
+        confirmedUnchangedRpcErrors.add(err);
+      }
+      throw err;
+    }
+    emitRpc(method, startedAt, wire, "ok");
+    return output;
+  };
+
   return {
     rawTools: session.rawTools,
     capabilities: session.capabilities,
+    experimental: session.experimental,
     usedSupportedToolsFastPath: session.usedSupportedToolsFastPath,
     callTool,
+    callHubInternalRpc,
     readFiles,
     readGitBlob,
     redactDisplayText,
@@ -2230,8 +2358,10 @@ async function withReadOnlyMcpClient<A>(
   opDiag?: {
     readonly phase: RemoteGitOperationPhase;
     readonly fileCount?: ((result: A) => number | undefined) | undefined;
+    readonly timeoutMs?: number | undefined;
   },
 ): Promise<A> {
+  const effectiveTimeoutMs = opDiag?.timeoutMs ?? READONLY_TIMEOUT_MS;
   const opStartedAt = diag.enabled && opDiag ? performance.now() : 0;
   let rpcCount = 0;
   let lastSessionReused = false;
@@ -2269,7 +2399,7 @@ async function withReadOnlyMcpClient<A>(
       const callSignal = AbortSignal.any([
         interrupt,
         abort.signal,
-        AbortSignal.timeout(READONLY_TIMEOUT_MS),
+        AbortSignal.timeout(effectiveTimeoutMs),
       ]);
       try {
         const session = await initReadOnlyMcpSession(
@@ -2298,7 +2428,7 @@ async function withReadOnlyMcpClient<A>(
     const tokenHash = NodeCrypto.createHash("sha256").update(token).digest("hex");
     const key = `${binding.mcpEndpoint}\0${binding.remoteProject}\0${tokenHash}`;
 
-    const callSignal = AbortSignal.any([interrupt, AbortSignal.timeout(READONLY_TIMEOUT_MS)]);
+    const callSignal = AbortSignal.any([interrupt, AbortSignal.timeout(effectiveTimeoutMs)]);
     const runAttempt = async (allowEvictRetry: boolean): Promise<A> => {
       const { session, reused } = await acquirePooledReadOnlySession(
         bucket,
@@ -5354,6 +5484,602 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
     });
   },
 );
+
+export interface CaptureRemoteCheckpointResult {
+  readonly checkpointId: string;
+  readonly turnId: string;
+  readonly treeOid: string;
+  readonly commitOid: string | null;
+  readonly refName: string | null;
+}
+
+export interface RestoreRemoteCheckpointResult {
+  readonly checkpointId: string;
+  readonly turnId: string;
+  readonly restored: true;
+}
+
+export interface DeleteRemoteCheckpointsResult {
+  readonly deletedCount: number;
+  readonly keptCount: number | null;
+}
+
+export interface PrepareRemoteManagedWorktreeResult {
+  readonly remoteProjectId: string;
+  readonly path: string | null;
+}
+
+export interface RemoveRemoteManagedWorktreeResult {
+  readonly removed: true;
+}
+
+const SAFE_CHECKPOINT_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+const SAFE_RUNNER_TURN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_WORKTREE_SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+// Exceeds Runner's 60s CHECKPOINT_OP_WAIT_SECS so hub HTTP calls do not time out prematurely.
+const HUB_INTERNAL_RPC_TIMEOUT_MS = 70_000;
+
+export function toRemoteCheckpointTurnId(checkpointId: string): string {
+  const trimmed = checkpointId.trim();
+  if (
+    SAFE_RUNNER_TURN_ID_PATTERN.test(trimmed) &&
+    !trimmed.endsWith(".") &&
+    !trimmed.endsWith(".lock") &&
+    !trimmed.includes("..")
+  ) {
+    return trimmed;
+  }
+  const digest = NodeCrypto.createHash("sha256").update(trimmed).digest("hex").slice(0, 40);
+  return `cp-${digest}`;
+}
+
+function normalizeManagedWorktreeProjectId(rawId: unknown, runnerId: string): string | null {
+  if (typeof rawId !== "string") return null;
+  const trimmed = rawId.trim();
+  if (trimmed.length === 0 || trimmed.includes("..")) return null;
+  const prefix = `agent:${runnerId}:`;
+  if (trimmed.startsWith(prefix)) {
+    const segment = trimmed.slice(prefix.length);
+    return SAFE_WORKTREE_SEGMENT_PATTERN.test(segment) && !segment.includes("..") ? trimmed : null;
+  }
+  if (SAFE_WORKTREE_SEGMENT_PATTERN.test(trimmed)) {
+    return `${prefix}${trimmed}`;
+  }
+  return null;
+}
+
+export const probeRemoteCheckpointsSupportedIfRemote = Effect.fn(
+  "RemoteGitAdapter.probeRemoteCheckpointsSupported",
+)(function* (
+  cwd: string,
+  options?: RemoteGitTransportOptions,
+): Effect.fn.Return<boolean | null, GitCommandError> {
+  const ctx = yield* resolveRemoteContext(
+    "RemoteGitAdapter.probeRemoteCheckpointsSupported",
+    "remote initialize",
+    cwd,
+    "git_rpc",
+    options?.capturedServices,
+    options?.diag,
+    { allowSubRepo: true },
+  );
+  if (!ctx) return null;
+  if (ctx.rawAccess !== "write") {
+    return yield* makeGitCommandError(
+      "RemoteGitAdapter.probeRemoteCheckpointsSupported",
+      "remote initialize",
+      cwd,
+      REMOTE_ROLLBACK_READ_ONLY_MESSAGE,
+    );
+  }
+  return yield* Effect.tryPromise({
+    try: (signal) =>
+      withReadOnlyMcpClient(
+        ctx,
+        options?.transport,
+        signal,
+        async (client) => supportsRemoteCheckpoints(client.experimental),
+        options?.enableSessionPool,
+        { phase: "git_rpc" },
+      ),
+    catch: (cause) =>
+      makeGitCommandError(
+        "RemoteGitAdapter.probeRemoteCheckpointsSupported",
+        "remote initialize",
+        cwd,
+        resolveGitErrorDetail(cause, REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE),
+        cause,
+      ),
+  });
+});
+
+export const probeRemoteManagedWorktreesSupportedIfRemote = Effect.fn(
+  "RemoteGitAdapter.probeRemoteManagedWorktreesSupported",
+)(function* (
+  cwd: string,
+  options?: RemoteGitTransportOptions,
+): Effect.fn.Return<boolean | null, GitCommandError> {
+  const ctx = yield* resolveRemoteContext(
+    "RemoteGitAdapter.probeRemoteManagedWorktreesSupported",
+    "remote initialize",
+    cwd,
+    "git_rpc",
+    options?.capturedServices,
+    options?.diag,
+    { allowSubRepo: true },
+  );
+  if (!ctx) return null;
+  if (ctx.rawAccess !== "write") {
+    return yield* makeGitCommandError(
+      "RemoteGitAdapter.probeRemoteManagedWorktreesSupported",
+      "remote initialize",
+      cwd,
+      REMOTE_ROLLBACK_READ_ONLY_MESSAGE,
+    );
+  }
+  return yield* Effect.tryPromise({
+    try: (signal) =>
+      withReadOnlyMcpClient(
+        ctx,
+        options?.transport,
+        signal,
+        async (client) => supportsManagedWorktrees(client.experimental),
+        options?.enableSessionPool,
+        { phase: "git_rpc" },
+      ),
+    catch: (cause) =>
+      makeGitCommandError(
+        "RemoteGitAdapter.probeRemoteManagedWorktreesSupported",
+        "remote initialize",
+        cwd,
+        resolveGitErrorDetail(cause, REMOTE_MANAGED_WORKTREES_UNSUPPORTED_RPC_MESSAGE),
+        cause,
+      ),
+  });
+});
+
+export const captureRemoteCheckpointIfRemote = Effect.fn("RemoteGitAdapter.captureCheckpoint")(
+  function* (
+    input: {
+      readonly cwd: string;
+      readonly threadId: string;
+      readonly checkpointId: string;
+      readonly maxNewFileSizeBytes?: number | undefined;
+    },
+    options?: RemoteGitTransportOptions,
+  ): Effect.fn.Return<CaptureRemoteCheckpointResult | null, GitCommandError> {
+    const ctx = yield* resolveRemoteContext(
+      "RemoteGitAdapter.captureCheckpoint",
+      "remote zxcz/capture_checkpoint",
+      input.cwd,
+      "git_rpc",
+      options?.capturedServices,
+      options?.diag,
+      { allowSubRepo: true },
+    );
+    if (!ctx) return null;
+    if (ctx.rawAccess !== "write") {
+      return yield* makeGitCommandError(
+        "RemoteGitAdapter.captureCheckpoint",
+        "remote zxcz/capture_checkpoint",
+        input.cwd,
+        REMOTE_ROLLBACK_READ_ONLY_MESSAGE,
+      );
+    }
+    if (!SAFE_CHECKPOINT_ID_PATTERN.test(input.checkpointId)) {
+      return yield* makeGitCommandError(
+        "RemoteGitAdapter.captureCheckpoint",
+        "remote zxcz/capture_checkpoint",
+        input.cwd,
+        "Invalid remote checkpoint identifier.",
+      );
+    }
+    const turnId = toRemoteCheckpointTurnId(input.checkpointId);
+    return yield* Effect.tryPromise({
+      try: (signal) =>
+        withReadOnlyMcpClient(
+          ctx,
+          options?.transport,
+          signal,
+          async (client) => {
+            if (!supportsRemoteCheckpoints(client.experimental)) {
+              throw makeUserGitError(REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE);
+            }
+            const output = await client.callHubInternalRpc("zxcz/capture_checkpoint", {
+              project: ctx.binding.remoteProject,
+              turn_id: turnId,
+              ...(input.maxNewFileSizeBytes !== undefined
+                ? { max_new_file_size_bytes: input.maxNewFileSizeBytes }
+                : {}),
+            });
+            if (typeof output.turn_id !== "string" || output.turn_id !== turnId) {
+              throw makeUserGitError("Remote checkpoint capture target mismatch.");
+            }
+            const rawTreeOid = typeof output.tree_oid === "string" ? output.tree_oid : undefined;
+            const treeOid =
+              rawTreeOid !== undefined && HEX_COMMIT_PATTERN.test(rawTreeOid.trim().toLowerCase())
+                ? rawTreeOid.trim().toLowerCase()
+                : null;
+            if (treeOid === null) {
+              throw new Error("Remote zxcz/capture_checkpoint response missing valid tree_oid.");
+            }
+            const rawCommitOid =
+              typeof output.commit_oid === "string" ? output.commit_oid : undefined;
+            const commitOid =
+              rawCommitOid !== undefined &&
+              HEX_COMMIT_PATTERN.test(rawCommitOid.trim().toLowerCase())
+                ? rawCommitOid.trim().toLowerCase()
+                : null;
+            const refName = sanitizeOptionalBoundedString(output.ref_name, 256);
+            return {
+              checkpointId: input.checkpointId,
+              turnId,
+              treeOid,
+              commitOid,
+              refName,
+            } satisfies CaptureRemoteCheckpointResult;
+          },
+          options?.enableSessionPool,
+          { phase: "git_rpc", timeoutMs: HUB_INTERNAL_RPC_TIMEOUT_MS },
+        ),
+      catch: (cause) =>
+        makeGitCommandError(
+          "RemoteGitAdapter.captureCheckpoint",
+          "remote zxcz/capture_checkpoint",
+          input.cwd,
+          resolveGitErrorDetail(cause, "Failed to capture remote checkpoint."),
+          cause,
+        ),
+    });
+  },
+);
+
+export const restoreRemoteCheckpointIfRemote = Effect.fn("RemoteGitAdapter.restoreCheckpoint")(
+  function* (
+    input: {
+      readonly cwd: string;
+      readonly threadId: string;
+      readonly checkpointId: string;
+      readonly hasActiveRemoteJobs: boolean;
+      readonly holdsWriteLock: boolean;
+    },
+    options?: RemoteGitTransportOptions,
+  ): Effect.fn.Return<RestoreRemoteCheckpointResult | null, GitCommandError> {
+    const ctx = yield* resolveRemoteContext(
+      "RemoteGitAdapter.restoreCheckpoint",
+      "remote zxcz/restore_checkpoint",
+      input.cwd,
+      "git_rpc",
+      options?.capturedServices,
+      options?.diag,
+      { allowSubRepo: true },
+    );
+    if (!ctx) return null;
+    if (ctx.rawAccess !== "write") {
+      return yield* makeGitCommandError(
+        "RemoteGitAdapter.restoreCheckpoint",
+        "remote zxcz/restore_checkpoint",
+        input.cwd,
+        REMOTE_ROLLBACK_READ_ONLY_MESSAGE,
+      );
+    }
+    if (input.hasActiveRemoteJobs) {
+      return yield* makeGitCommandError(
+        "RemoteGitAdapter.restoreCheckpoint",
+        "remote zxcz/restore_checkpoint",
+        input.cwd,
+        REMOTE_ROLLBACK_ACTIVE_JOBS_MESSAGE,
+      );
+    }
+    if (!input.holdsWriteLock) {
+      return yield* makeGitCommandError(
+        "RemoteGitAdapter.restoreCheckpoint",
+        "remote zxcz/restore_checkpoint",
+        input.cwd,
+        REMOTE_ROLLBACK_WRITE_LOCK_REQUIRED_MESSAGE,
+      );
+    }
+    if (!SAFE_CHECKPOINT_ID_PATTERN.test(input.checkpointId)) {
+      return yield* makeGitCommandError(
+        "RemoteGitAdapter.restoreCheckpoint",
+        "remote zxcz/restore_checkpoint",
+        input.cwd,
+        "Invalid remote checkpoint identifier.",
+      );
+    }
+    const turnId = toRemoteCheckpointTurnId(input.checkpointId);
+    let restoreRpcDispatched = false;
+    return yield* Effect.tryPromise({
+      try: (signal) =>
+        withReadOnlyMcpClient(
+          ctx,
+          options?.transport,
+          signal,
+          async (client) => {
+            if (!supportsRemoteCheckpoints(client.experimental)) {
+              throw makeUserGitError(REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE);
+            }
+            restoreRpcDispatched = true;
+            const output = await client.callHubInternalRpc("zxcz/restore_checkpoint", {
+              project: ctx.binding.remoteProject,
+              turn_id: turnId,
+            });
+            if (output.restored !== true) {
+              throw makeUserGitError("Remote runner did not confirm checkpoint restore.");
+            }
+            if (typeof output.turn_id !== "string" || output.turn_id !== turnId) {
+              throw makeUserGitError("Remote checkpoint restore target mismatch.");
+            }
+            invalidateRemoteGitCacheForProject(
+              options?.transport,
+              ctx.binding.mcpEndpoint,
+              ctx.binding.remoteProject,
+            );
+            return {
+              checkpointId: input.checkpointId,
+              turnId,
+              restored: true,
+            } satisfies RestoreRemoteCheckpointResult;
+          },
+          options?.enableSessionPool,
+          { phase: "git_rpc", timeoutMs: HUB_INTERNAL_RPC_TIMEOUT_MS },
+        ),
+      catch: (cause) => {
+        const gitErr = makeGitCommandError(
+          "RemoteGitAdapter.restoreCheckpoint",
+          "remote zxcz/restore_checkpoint",
+          input.cwd,
+          resolveGitErrorDetail(cause, "Failed to restore remote checkpoint."),
+          cause,
+        );
+        const confirmedUnchanged =
+          typeof cause === "object" && cause !== null && confirmedUnchangedRpcErrors.has(cause);
+        if (restoreRpcDispatched && !confirmedUnchanged) {
+          indeterminateCheckpointErrors.add(gitErr);
+        }
+        return gitErr;
+      },
+    });
+  },
+);
+
+export const deleteRemoteCheckpointsOlderThanIfRemote = Effect.fn(
+  "RemoteGitAdapter.deleteCheckpointsOlderThan",
+)(function* (
+  input: {
+    readonly cwd: string;
+    readonly keepNewerThanUnix: number;
+  },
+  options?: RemoteGitTransportOptions,
+): Effect.fn.Return<DeleteRemoteCheckpointsResult | null, GitCommandError> {
+  const ctx = yield* resolveRemoteContext(
+    "RemoteGitAdapter.deleteCheckpointsOlderThan",
+    "remote zxcz/delete_checkpoints",
+    input.cwd,
+    "git_rpc",
+    options?.capturedServices,
+    options?.diag,
+    { allowSubRepo: true },
+  );
+  if (!ctx) return null;
+  if (ctx.rawAccess !== "write") {
+    return yield* makeGitCommandError(
+      "RemoteGitAdapter.deleteCheckpointsOlderThan",
+      "remote zxcz/delete_checkpoints",
+      input.cwd,
+      REMOTE_ROLLBACK_READ_ONLY_MESSAGE,
+    );
+  }
+  if (!Number.isSafeInteger(input.keepNewerThanUnix) || input.keepNewerThanUnix < 0) {
+    return yield* makeGitCommandError(
+      "RemoteGitAdapter.deleteCheckpointsOlderThan",
+      "remote zxcz/delete_checkpoints",
+      input.cwd,
+      "keepNewerThanUnix must be a non-negative integer Unix timestamp.",
+    );
+  }
+  return yield* Effect.tryPromise({
+    try: (signal) =>
+      withReadOnlyMcpClient(
+        ctx,
+        options?.transport,
+        signal,
+        async (client) => {
+          if (!supportsRemoteCheckpoints(client.experimental)) {
+            throw makeUserGitError(REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE);
+          }
+          const output = await client.callHubInternalRpc("zxcz/delete_checkpoints", {
+            project: ctx.binding.remoteProject,
+            keep_newer_than: input.keepNewerThanUnix,
+          });
+          const deletedCount =
+            typeof output.deleted_count === "number" &&
+            Number.isSafeInteger(output.deleted_count) &&
+            output.deleted_count >= 0
+              ? output.deleted_count
+              : 0;
+          const keptCount =
+            typeof output.kept_count === "number" &&
+            Number.isSafeInteger(output.kept_count) &&
+            output.kept_count >= 0
+              ? output.kept_count
+              : null;
+          return { deletedCount, keptCount } satisfies DeleteRemoteCheckpointsResult;
+        },
+        options?.enableSessionPool,
+        { phase: "git_rpc", timeoutMs: HUB_INTERNAL_RPC_TIMEOUT_MS },
+      ),
+    catch: (cause) =>
+      makeGitCommandError(
+        "RemoteGitAdapter.deleteCheckpointsOlderThan",
+        "remote zxcz/delete_checkpoints",
+        input.cwd,
+        resolveGitErrorDetail(cause, "Failed to prune remote checkpoints."),
+        cause,
+      ),
+  });
+});
+
+export const prepareRemoteManagedWorktreeIfRemote = Effect.fn(
+  "RemoteGitAdapter.prepareManagedWorktree",
+)(function* (
+  input: {
+    readonly cwd: string;
+    readonly sourcePath?: string | undefined;
+    readonly baseRef?: string | undefined;
+    readonly operationId?: string | undefined;
+    readonly resumeProjectId?: string | undefined;
+    readonly expectedSourceProjectId?: string | undefined;
+    readonly expectedSourceRootFingerprint?: string | undefined;
+  },
+  options?: RemoteGitTransportOptions,
+): Effect.fn.Return<PrepareRemoteManagedWorktreeResult | null, GitCommandError> {
+  const ctx = yield* resolveRemoteContext(
+    "RemoteGitAdapter.prepareManagedWorktree",
+    "remote zxcz/prepare_managed_worktree",
+    input.cwd,
+    "git_rpc",
+    options?.capturedServices,
+    options?.diag,
+    { allowSubRepo: true },
+  );
+  if (!ctx) return null;
+  if (ctx.rawAccess !== "write") {
+    return yield* makeGitCommandError(
+      "RemoteGitAdapter.prepareManagedWorktree",
+      "remote zxcz/prepare_managed_worktree",
+      input.cwd,
+      REMOTE_ROLLBACK_READ_ONLY_MESSAGE,
+    );
+  }
+  return yield* Effect.tryPromise({
+    try: (signal) =>
+      withReadOnlyMcpClient(
+        ctx,
+        options?.transport,
+        signal,
+        async (client) => {
+          if (!supportsManagedWorktrees(client.experimental)) {
+            throw makeUserGitError(REMOTE_MANAGED_WORKTREES_UNSUPPORTED_RPC_MESSAGE);
+          }
+          const output = await client.callHubInternalRpc("zxcz/prepare_managed_worktree", {
+            client_id: ctx.binding.runnerId,
+            project: ctx.binding.remoteProject,
+            ...(input.sourcePath !== undefined ? { path: input.sourcePath } : {}),
+            ...(input.baseRef !== undefined ? { base_ref: input.baseRef } : {}),
+            ...(input.operationId !== undefined ? { operation_id: input.operationId } : {}),
+            ...(input.resumeProjectId !== undefined
+              ? { resume_project_id: input.resumeProjectId }
+              : {}),
+            ...(input.expectedSourceProjectId !== undefined &&
+            input.expectedSourceRootFingerprint !== undefined
+              ? {
+                  expected_source_project_id: input.expectedSourceProjectId,
+                  expected_source_root_fingerprint: input.expectedSourceRootFingerprint,
+                }
+              : {}),
+          });
+          const remoteProjectId = normalizeManagedWorktreeProjectId(
+            output.id ??
+              (typeof output.agent_project_id === "string" ? output.agent_project_id : undefined),
+            ctx.binding.runnerId,
+          );
+          if (remoteProjectId === null) {
+            throw makeUserGitError(
+              "Remote zxcz/prepare_managed_worktree response missing valid project id.",
+            );
+          }
+          const path = sanitizeOptionalBoundedString(output.path, 1024);
+          return { remoteProjectId, path } satisfies PrepareRemoteManagedWorktreeResult;
+        },
+        options?.enableSessionPool,
+        { phase: "git_rpc", timeoutMs: HUB_INTERNAL_RPC_TIMEOUT_MS },
+      ),
+    catch: (cause) =>
+      makeGitCommandError(
+        "RemoteGitAdapter.prepareManagedWorktree",
+        "remote zxcz/prepare_managed_worktree",
+        input.cwd,
+        resolveGitErrorDetail(cause, "Failed to prepare remote managed worktree."),
+        cause,
+      ),
+  });
+});
+
+export const removeRemoteManagedWorktreeIfRemote = Effect.fn(
+  "RemoteGitAdapter.removeManagedWorktree",
+)(function* (
+  input: {
+    readonly cwd: string;
+    readonly worktreeProjectId: string;
+    readonly force?: boolean | undefined;
+  },
+  options?: RemoteGitTransportOptions,
+): Effect.fn.Return<RemoveRemoteManagedWorktreeResult | null, GitCommandError> {
+  const ctx = yield* resolveRemoteContext(
+    "RemoteGitAdapter.removeManagedWorktree",
+    "remote zxcz/remove_managed_worktree",
+    input.cwd,
+    "git_rpc",
+    options?.capturedServices,
+    options?.diag,
+    { allowSubRepo: true },
+  );
+  if (!ctx) return null;
+  if (ctx.rawAccess !== "write") {
+    return yield* makeGitCommandError(
+      "RemoteGitAdapter.removeManagedWorktree",
+      "remote zxcz/remove_managed_worktree",
+      input.cwd,
+      REMOTE_ROLLBACK_READ_ONLY_MESSAGE,
+    );
+  }
+  const normalizedWorktreeProject = normalizeManagedWorktreeProjectId(
+    input.worktreeProjectId,
+    ctx.binding.runnerId,
+  );
+  if (normalizedWorktreeProject === null) {
+    return yield* makeGitCommandError(
+      "RemoteGitAdapter.removeManagedWorktree",
+      "remote zxcz/remove_managed_worktree",
+      input.cwd,
+      "Invalid remote managed worktree project identifier.",
+    );
+  }
+  return yield* Effect.tryPromise({
+    try: (signal) =>
+      withReadOnlyMcpClient(
+        ctx,
+        options?.transport,
+        signal,
+        async (client) => {
+          if (!supportsManagedWorktrees(client.experimental)) {
+            throw makeUserGitError(REMOTE_MANAGED_WORKTREES_UNSUPPORTED_RPC_MESSAGE);
+          }
+          await client.callHubInternalRpc("zxcz/remove_managed_worktree", {
+            project: normalizedWorktreeProject,
+            ...(input.force !== undefined ? { force: input.force } : {}),
+          });
+          invalidateRemoteGitCacheForProject(
+            options?.transport,
+            ctx.binding.mcpEndpoint,
+            normalizedWorktreeProject,
+          );
+          return { removed: true } satisfies RemoveRemoteManagedWorktreeResult;
+        },
+        options?.enableSessionPool,
+        { phase: "git_rpc", timeoutMs: HUB_INTERNAL_RPC_TIMEOUT_MS },
+      ),
+    catch: (cause) =>
+      makeGitCommandError(
+        "RemoteGitAdapter.removeManagedWorktree",
+        "remote zxcz/remove_managed_worktree",
+        input.cwd,
+        resolveGitErrorDetail(cause, "Failed to remove remote managed worktree."),
+        cause,
+      ),
+  });
+});
 
 const BINARY_PREVIEW_EXTENSIONS = new Set(
   ".png .jpg .jpeg .gif .webp .avif .ico .bmp .tif .tiff .heic .heif .pdf .zip .tar .gz .tgz .bz2 .xz .7z .rar .wasm .exe .dll .so .dylib .bin .o .a .class .jar .pyc .pyo .mp3 .wav .flac .ogg .m4a .mp4 .mov .webm .mkv .avi .ttf .otf .woff .woff2 .eot .sqlite .sqlite3 .db .docx .xlsx .pptx .odt .ods .odp .epub .p12 .pfx .der .jks .keystore".split(

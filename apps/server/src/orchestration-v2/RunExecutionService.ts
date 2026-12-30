@@ -688,7 +688,11 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   /** Startup owns the lease until the provider accepts the turn. The event stream releases it at termination. */
-  readonly remoteLease?: { readonly accept: () => void; readonly release: () => void };
+  readonly remoteLease?: {
+    readonly accept: () => void;
+    readonly release: () => void;
+    readonly pinForCapture?: () => void;
+  };
 }
 
 type RunBaselineInput = Pick<
@@ -892,10 +896,9 @@ export const layer: Layer.Layer<
         // Stopped runs capture rollback points for the next message; enqueue before later starts on this effect lane.
         const finalization = {
           effects:
-            input.remoteWorkspace !== true &&
-            (input.terminal.status === "completed" ||
-              input.terminal.status === "interrupted" ||
-              input.terminal.status === "cancelled")
+            input.terminal.status === "completed" ||
+            input.terminal.status === "interrupted" ||
+            input.terminal.status === "cancelled"
               ? [
                   {
                     id: `effect:checkpoint.capture:${input.run.id}`,
@@ -2341,7 +2344,14 @@ export const layer: Layer.Layer<
                 }),
             ),
             Effect.ensuring(endPreviewActivity),
-            Effect.ensuring(Effect.sync(() => input.remoteLease?.release())),
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (remoteWorkspace) {
+                  input.remoteLease?.pinForCapture?.();
+                }
+                input.remoteLease?.release();
+              }),
+            ),
             Effect.ensuring(eventSubscription.close),
             Effect.ensuring(closeObservation),
           );

@@ -13,6 +13,7 @@ import * as Option from "effect/Option";
 import type * as Path from "effect/Path";
 import type { ProjectionStoreV2, RestoreIsolationThread } from "./ProjectionStore.ts";
 import type * as ProjectStore from "./ProjectStore.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 
 const UNFINISHED_RUN_STATUSES = new Set(["queued", "preparing", "starting", "running", "waiting"]);
 // Failed stays out: errored sessions can keep streaming into the worktree.
@@ -33,9 +34,15 @@ export const isCheckpointRestoreIsolated = Effect.fn("orchestrationV2.isCheckpoi
       readonly projections: ProjectionStoreV2["Service"];
       readonly projects: ProjectStore.ProjectStoreV2["Service"];
       readonly path: Path.Path;
+      readonly isRemoteWorkspace?: boolean | undefined;
     },
   ) {
-    const { fileSystem, projections, projects, path } = dependencies;
+    const { fileSystem, projections, projects, path, isRemoteWorkspace } = dependencies;
+    if (isRemoteWorkspace === true) {
+      // Remote threads run against a runner-hosted checkout (local worktreePath is null);
+      // mutual exclusion is enforced by RemoteRoutes exclusive write leases.
+      return RemoteBinding.isRemotePlaceholderPath(scope.cwd);
+    }
     const contains = (parent: string, child: string) => {
       const relative = path.relative(parent, child);
       return (

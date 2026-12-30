@@ -18,6 +18,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
+import * as RemoteGitAdapter from "../workspace/RemoteGitAdapter.ts";
+import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -70,6 +72,13 @@ export const layer: Layer.Layer<
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
     const capturedRemoteServices = yield* RemoteBinding.captureOptionalRemoteServices();
+    const mcpSessionRegistry = yield* Effect.serviceOption(McpSessionRegistry.McpSessionRegistry);
+    const remoteRoutes =
+      Option.isSome(mcpSessionRegistry) &&
+      mcpSessionRegistry.value.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+        ? mcpSessionRegistry.value.remoteRoutes
+        : undefined;
+    remoteRoutes?.markCheckpointCaptureServiceActive();
 
     const execute = Effect.fn("orchestrationV2.checkpointCapture.execute")(function* (input: {
       readonly threadId: ThreadId;
@@ -160,7 +169,7 @@ export const layer: Layer.Layer<
         const baselineCheckpoint = isPreserved(baselineOrdinalWithinScope)
           ? null
           : yield* materializeBaseline(baselineOrdinalWithinScope);
-        const checkpoint = yield* checkpoints.capture({
+        const localCheckpoint = yield* checkpoints.capture({
           scope,
           runId: run.id,
           nodeId: rootNode.id,
@@ -171,6 +180,42 @@ export const layer: Layer.Layer<
           capturesBeforeLock,
           ...excluded(scope),
         });
+        let checkpoint = localCheckpoint;
+        if (isRemote && !sideChat && scopeInspected.kind === "remote-valid") {
+          let remoteCaptureFailed = false;
+          const remoteCaptured = yield* RemoteGitAdapter.captureRemoteCheckpointIfRemote(
+            {
+              cwd: scope.cwd,
+              threadId: input.threadId,
+              checkpointId: localCheckpoint.id,
+            },
+            { capturedServices: capturedRemoteServices },
+          ).pipe(
+            Effect.catch((err) => {
+              if (err.detail !== RemoteGitAdapter.REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE) {
+                remoteCaptureFailed = true;
+              }
+              return Effect.logWarning(
+                "Remote checkpoint capture skipped; recording non-ready checkpoint",
+                {
+                  threadId: input.threadId,
+                  checkpointId: localCheckpoint.id,
+                  detail: err.detail,
+                },
+              ).pipe(Effect.as(null));
+            }),
+            Effect.ensuring(
+              Effect.sync(() => remoteRoutes?.releaseCheckpointCapturePin(input.threadId)),
+            ),
+          );
+          if (remoteCaptured !== null) {
+            checkpoint = { ...localCheckpoint, status: "ready" };
+          } else if (remoteCaptureFailed) {
+            checkpoint = { ...localCheckpoint, status: "error" };
+          }
+        } else if (isRemote) {
+          remoteRoutes?.releaseCheckpointCapturePin(input.threadId);
+        }
         return { threadStartCheckpoint, baselineCheckpoint, checkpoint };
       });
       const recordedScopes = new Map(

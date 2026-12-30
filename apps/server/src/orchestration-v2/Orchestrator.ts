@@ -16791,7 +16791,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             Effect.option,
           )
         : Option.some<Readonly<Record<string, unknown>>>({});
-      if (
+      const isRemoteTarget =
         Option.isNone(rollbackProject) ||
         Option.isNone(rollbackBindings) ||
         RemoteBinding.isRemoteProjectOrPlaceholder(
@@ -16799,8 +16799,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           projection.thread.projectId,
           Option.getOrUndefined(rollbackProject.value)?.workspaceRoot,
           projection.thread.worktreePath,
-        )
-      ) {
+        );
+      const hasValidRemoteBinding =
+        Option.isSome(rollbackProject) &&
+        Option.isSome(rollbackProject.value) &&
+        Option.isSome(rollbackBindings) &&
+        RemoteBinding.normalizedBinding(rollbackBindings.value[projection.thread.projectId]) !==
+          undefined;
+      if (isRemoteTarget && !hasValidRemoteBinding) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -16891,10 +16897,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (command.restoreFiles === false || restoresRepositories)
         )
       ) {
+        const cause =
+          isRemoteTarget && hasValidRemoteBinding && targetCheckpoint.status === "missing"
+            ? "This remote runner does not support file-level checkpoint restore (missing snapshot). Rewind the conversation without restoring files instead."
+            : isRemoteTarget && hasValidRemoteBinding && targetCheckpoint.status === "error"
+              ? "Remote checkpoint capture failed for this turn. Rewind the conversation without restoring files instead."
+              : `Checkpoint ${command.checkpointId} is ${targetCheckpoint.status} and cannot be restored.`;
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: `Checkpoint ${command.checkpointId} is ${targetCheckpoint.status} and cannot be restored.`,
+          cause,
         });
       }
       const targetScope = projection.checkpointScopes.find(
@@ -16932,6 +16944,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             path,
             fileSystem,
             projections: projectionStore,
+            isRemoteWorkspace: isRemoteTarget && hasValidRemoteBinding,
           },
         ).pipe(
           Effect.mapError(
