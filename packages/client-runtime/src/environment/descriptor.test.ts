@@ -208,7 +208,7 @@ describe("fetchRemoteEnvironmentDescriptor", () => {
   );
 
   it.effect(
-    "falls back to /.well-known/t3/environment on 503 Web UI is not built from legacy headless server",
+    "falls back to /.well-known/t3/environment on 503 static-dir fallback from legacy headless server",
     () =>
       Effect.gen(function* () {
         const requestedUrls: string[] = [];
@@ -216,7 +216,7 @@ describe("fetchRemoteEnvironmentDescriptor", () => {
           const url = String(input);
           requestedUrls.push(url);
           if (url.endsWith(ZXCZ_ENVIRONMENT_DESCRIPTOR_PATH)) {
-            return new Response("Web UI is not built. Run `vp run build` first.", {
+            return new Response("No static directory configured and no dev URL set.", {
               status: 503,
               headers: { "content-type": "text/plain; charset=utf-8" },
             });
@@ -253,6 +253,13 @@ describe("fetchRemoteEnvironmentDescriptor", () => {
           status: 503,
           headers: { "content-type": "application/json" },
         }),
+        new Response(
+          JSON.stringify({ error: "No static directory configured and no dev URL set." }),
+          {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          },
+        ),
       ];
 
       for (const response of responses) {

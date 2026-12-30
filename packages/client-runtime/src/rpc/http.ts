@@ -342,18 +342,22 @@ const failRemoteRequest = (
             }),
           );
         }
+        const mediaType = contentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+        const trimmedBody = bodyText.trim();
         if (response.status < 200 || response.status >= 300) {
+          const isLegacyWebUiNotBuiltFallback =
+            response.status === 503 &&
+            mediaType === "text/plain" &&
+            (trimmedBody === "No static directory configured and no dev URL set." ||
+              trimmedBody === "Web UI is not built");
           return Effect.fail(
             new RemoteEnvironmentAuthUndeclaredStatusError({
               requestUrl,
               status: response.status,
-              ...(response.status === 503 && bodyText.includes("Web UI is not built")
-                ? { isLegacyWebUiNotBuiltFallback: true }
-                : {}),
+              ...(isLegacyWebUiNotBuiltFallback ? { isLegacyWebUiNotBuiltFallback: true } : {}),
             }),
           );
         }
-        const mediaType = contentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
         return Effect.fail(
           new RemoteEnvironmentAuthInvalidJsonError({
             ...translatableMessage(
@@ -364,9 +368,7 @@ const failRemoteRequest = (
             cause,
             status: response.status,
             ...(contentType !== null ? { contentType } : {}),
-            ...(response.status === 200 &&
-            mediaType === "text/html" &&
-            bodyText.trimStart().startsWith("<")
+            ...(response.status === 200 && mediaType === "text/html" && trimmedBody.startsWith("<")
               ? { isHtmlResponse: true }
               : {}),
           }),

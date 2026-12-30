@@ -148,15 +148,15 @@ function headline(
       return resolve(msg("This device could not prepare the connection"));
     case "relay":
       return failure?.reason === "authentication"
-        ? resolve(msg("zxcz Connect did not accept this device's sign-in"))
-        : resolve(msg("This device can't reach zxcz Connect"));
+        ? resolve(msg("T3 Connect did not accept this device's sign-in"))
+        : resolve(msg("This device can't reach T3 Connect"));
     case "tunnel":
       // The relay already reached the host when this device fails on its own.
       return failure?.reason === "network" ||
         failure?.reason === "transport" ||
         failure?.reason === "timeout"
         ? resolve(msg("This device can't reach {host}'s tunnel", { host }))
-        : resolve(msg("zxcz Connect could not reach {host}'s tunnel", { host }));
+        : resolve(msg("T3 Connect could not reach {host}'s tunnel", { host }));
     case "server":
       return failure?.reason === "authentication" || failure?.reason === "permission"
         ? resolve(msg("zxcz Code on {host} did not accept this device", { host }))
@@ -171,7 +171,7 @@ function steps(
   resolve: MFunctionType,
 ): string[] {
   const checkHost = resolve(
-    msg("On {host}, check Settings > Sharing & access or run `zxcz connect status`.", { host }),
+    msg("On {host}, check Settings > Sharing & access or run `t3 connect status`.", { host }),
   );
   switch (located.cause) {
     case "offline":
@@ -454,15 +454,23 @@ export function presentConnectionDiagnosis(
   add(resolve(msg("Trace ID")), failure?.traceId);
 
   return {
-    headline: headline(host, located, failure, resolve),
+    headline: rebrandDiagnosisCopy(headline(host, located, failure, resolve)),
     hops,
-    steps: steps(host, located, failure, resolve),
+    steps: steps(host, located, failure, resolve).map(rebrandDiagnosisCopy),
     facts,
     moreInfoUrl:
       relayPath || located.cause === "session_pending"
         ? t3ConnectTroubleshootingUrl(helpSection(located, failure))
         : null,
   };
+}
+
+// Bridge shared client-runtime i18n keys with apps/mobile until mobile catalogs rebrand.
+function rebrandDiagnosisCopy(text: string): string {
+  return text
+    .replaceAll("T3 Connect", "zxcz Connect")
+    .replaceAll("`t3 connect status`", "`zxcz connect status`")
+    .replaceAll("t3 auth connect-device approve", "zxcz auth connect-device approve");
 }
 
 const HOP_MARK = { ok: "ok", failed: "FAILED", unchecked: "not checked" } as const;
