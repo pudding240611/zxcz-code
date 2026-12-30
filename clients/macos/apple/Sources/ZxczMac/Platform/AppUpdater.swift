@@ -521,7 +521,6 @@ final class AppUpdater {
         config.urlCache = nil
         config.urlCredentialStorage = nil
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.multipathServiceType = .none
         config.httpAdditionalHeaders = [
             "User-Agent": neutralUserAgent,
             "Accept-Language": neutralAcceptLanguage,
