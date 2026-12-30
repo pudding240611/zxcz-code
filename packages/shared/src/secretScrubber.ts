@@ -768,8 +768,10 @@ function* decodedSecretSpans(text: string) {
   ]) {
     pattern.lastIndex = 0;
     for (const match of text.matchAll(pattern)) {
+      const value = match[2]!;
+      if (shouldSkipValue(value)) continue;
       const start = match.index + match[1]!.length;
-      yield { start, end: start + match[2]!.length };
+      yield { start, end: start + value.length };
     }
   }
   PEM_BEGIN_RE.lastIndex = 0;
