@@ -106,6 +106,21 @@ export const authorizationServerMetadata = (
   authorization_response_iss_parameter_supported: true,
 });
 
+/** OAuth 2.1 `403 insufficient_scope` step-up challenge for read-only MCP clients. */
+export const insufficientScopeResponse = (input: {
+  readonly request: HttpServerRequest.HttpServerRequest;
+  readonly requiredScopes?: ReadonlyArray<string> | undefined;
+  readonly description?: string | undefined;
+}) =>
+  McpHttpServer.insufficientScopeResponse({
+    request: input.request,
+    requiredScopes:
+      input.requiredScopes && input.requiredScopes.length > 0
+        ? input.requiredScopes
+        : [AuthOrchestrationOperateScope],
+    description: input.description,
+  });
+
 const parseRedirect = (value: string): URL | undefined => {
   // URL.hash misses empty fragments, which RFC 6749 §3.1.2 also forbids.
   if (value.length > MAX_REDIRECT_URI_LENGTH || value.includes("#")) return undefined;

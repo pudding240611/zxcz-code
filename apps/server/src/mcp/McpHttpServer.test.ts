@@ -1721,6 +1721,29 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
         ),
       });
       expect(notifyRes.status).toBe(202);
+      // Remote branch accepts advertised 2025-03-26 protocol version and rejects explicit empty header.
+      const remote2025Res = yield* httpClient.post("/mcp", {
+        headers: {
+          authorization: remoteIssued.config.authorizationHeader,
+          "mcp-protocol-version": "2025-03-26",
+        },
+        body: HttpBody.text(
+          '{"jsonrpc":"2.0","id":6,"method":"ping","params":{}}',
+          "application/json",
+        ),
+      });
+      expect(remote2025Res.status).toBe(200);
+      const remoteEmptyProtoRes = yield* httpClient.post("/mcp", {
+        headers: {
+          authorization: remoteIssued.config.authorizationHeader,
+          "mcp-protocol-version": "   ",
+        },
+        body: HttpBody.text(
+          '{"jsonrpc":"2.0","id":6,"method":"ping","params":{}}',
+          "application/json",
+        ),
+      });
+      expect(remoteEmptyProtoRes.status).toBe(400);
       // Inbound big integer read_revision preserves exact u64 digits without IEEE-754 rounding.
       const revisionRes = yield* httpClient.post("/mcp", {
         headers: { authorization: remoteIssued.config.authorizationHeader },
@@ -2987,4 +3010,140 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       ]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "enforces OAuth 403 insufficient_scope on mutating tools while allowing thread_read and skipping internal tool_call",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const readOnlyOAuthToken = "oauth-readonly-stepup-test-token";
+        const readOnlyOAuthScope: McpInvocationContext.McpInvocationScope = {
+          environmentId,
+          requestNamespace: "oauth-stepup-session",
+          thread: undefined,
+          client: {
+            sessionId: "oauth-stepup-session",
+            label: "Read-only OAuth client",
+            access: "read-only",
+            linked: false,
+          },
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const StepUpToolkit = Toolkit.make(
+          Tool.make("thread_read", {
+            description: "Read a thread",
+            success: Schema.Struct({ ok: Schema.Boolean }),
+          }).annotate(Tool.Readonly, false),
+          Tool.make("workflow", {
+            description: "Workflow tool",
+            parameters: Schema.Struct({ action: Schema.String }),
+            success: Schema.Struct({ ok: Schema.Boolean }),
+          }).annotate(Tool.Readonly, false),
+          Tool.make("queue", {
+            description: "Queue tool",
+            parameters: Schema.Struct({ action: Schema.String }),
+            success: Schema.Struct({ ok: Schema.Boolean }),
+          }).annotate(Tool.Readonly, false),
+          Tool.make("thread_send", {
+            description: "Send a message",
+            success: Schema.Struct({ ok: Schema.Boolean }),
+          }).annotate(Tool.Readonly, false),
+          Tool.make("tool_call", {
+            description: "Internal thread-only tool",
+            success: Schema.Struct({ ok: Schema.Boolean }),
+          })
+            .annotate(Tool.Readonly, false)
+            .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+        );
+        const layerServer = McpHttpServer.layerMcpTransport(
+          McpHttpServer.toolkitRegistration(
+            StepUpToolkit,
+            McpToolAccess.toLayer(StepUpToolkit, {
+              thread_read: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
+              workflow: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
+              queue: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
+              thread_send: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
+              tool_call: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
+            }),
+          ),
+        ).pipe(
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(
+            Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+              resolve: () => Effect.undefined,
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+              authenticate: (request) =>
+                Effect.succeed(
+                  request.headers.authorization === `Bearer ${readOnlyOAuthToken}`
+                    ? readOnlyOAuthScope
+                    : undefined,
+                ),
+            }),
+          ),
+        );
+        yield* HttpRouter.serve(layerServer, {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(Layer.build);
+        const httpClient = (yield* HttpClient.HttpClient).pipe(
+          HttpClient.mapRequest(HttpClientRequest.bearerToken(readOnlyOAuthToken)),
+        );
+        const callTool = (name: string, args: Record<string, unknown> = {}) =>
+          httpClient.post("/mcp", {
+            headers: {
+              accept: "application/json, text/event-stream",
+              "mcp-method": "tools/call",
+              "mcp-name": name,
+              "mcp-protocol-version": "2026-07-28",
+            },
+            body: HttpBody.text(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/call",
+                params: {
+                  name,
+                  arguments: args,
+                  _meta: {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": { name: "mcp-test", version: "1.0.0" },
+                  },
+                },
+              }),
+              "application/json",
+            ),
+          });
+
+        // 1. Read-only tools & actions (thread_read, workflow list/read/questions/store, queue list/read) succeed.
+        expect((yield* callTool("thread_read")).status).toBe(200);
+        for (const action of ["list", "read", "questions", "store"]) {
+          expect((yield* callTool("workflow", { action })).status).toBe(200);
+        }
+        for (const action of ["list", "read"]) {
+          expect((yield* callTool("queue", { action })).status).toBe(200);
+        }
+
+        // 2. Mutating tools & actions return 403 + RFC 6750 insufficient_scope challenge.
+        const threadSendRes = yield* callTool("thread_send");
+        expect(threadSendRes.status).toBe(403);
+        expect(threadSendRes.headers["www-authenticate"]).toContain('error="insufficient_scope"');
+        expect(threadSendRes.headers["www-authenticate"]).toContain(
+          'scope="orchestration:operate"',
+        );
+        expect((yield* callTool("workflow", { action: "run" })).status).toBe(403);
+        expect((yield* callTool("queue", { action: "clear" })).status).toBe(403);
+
+        // 3. Internal thread-only tool_call is refused as not-found (not 403 insufficient_scope).
+        const toolCallRes = yield* callTool("tool_call");
+        expect(toolCallRes.status).toBe(200);
+        const toolCallBody = (yield* toolCallRes.json) as { error?: { message?: string } };
+        expect(toolCallBody.error?.message).toContain("Tool 'tool_call' not found");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

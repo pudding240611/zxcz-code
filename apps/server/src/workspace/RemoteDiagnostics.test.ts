@@ -146,7 +146,11 @@ describe("RemoteDiagnostics", () => {
       sink.close();
 
       const entries = (await NodeFSP.readdir(logsDir)).sort();
-      expect(entries).toEqual(["remote-diag.jsonl", "remote-diag.jsonl.1"]);
+      expect(entries).toEqual([
+        "remote-diag.jsonl",
+        "remote-diag.jsonl.1",
+        "remote-diag.jsonl.checkpoint.json",
+      ]);
       const activeStat = await NodeFSP.stat(filePath);
       expect(activeStat.mode & 0o077).toBe(0);
       expect(activeStat.size).toBeLessThanOrEqual(1024 + 512);

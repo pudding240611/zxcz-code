@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Async rotating JSONL writer runs at Promise boundaries with O_NOFOLLOW + fchmod file-descriptor guards.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -14,6 +15,7 @@ import * as Option from "effect/Option";
 import { ServerConfig } from "../config.ts";
 
 export const REMOTE_DIAG_FILE_NAME = "remote-diag.jsonl";
+export const REMOTE_DIAG_GENESIS_HASH = "0".repeat(64);
 const DEFAULT_REMOTE_DIAG_MAX_FILE_BYTES = 20 * 1024 * 1024;
 const DEFAULT_REMOTE_DIAG_MAX_BACKUPS = 1;
 const DEFAULT_REMOTE_DIAG_MAX_QUEUE_RECORDS = 512;
@@ -28,6 +30,7 @@ export type RemoteDiagEventName =
 export type RemoteDiagPhase =
   | "agent_call"
   | "init_probe"
+  | "tools_list_pin"
   | "route_lock_acquire"
   | "route_lock_handoff_acquire"
   | "route_lock_handoff_return"
@@ -104,6 +107,8 @@ export type RemoteDiagErrorKind =
   | "runner_recovering"
   | "tool_error"
   | "tool_unavailable"
+  | "tool_rugpull"
+  | "policy_refused"
   | "unconfirmed_stop"
   | "remote_error";
 
@@ -133,6 +138,8 @@ export interface McpWireMetrics {
   readonly responseBytes?: number | undefined;
   readonly ok: boolean;
   readonly errorKind?: RemoteDiagErrorKind | undefined;
+  readonly actionId?: string | undefined;
+  readonly parentActionId?: string | undefined;
 }
 
 export interface RemoteDiagEventInput {
@@ -144,6 +151,8 @@ export interface RemoteDiagEventInput {
   readonly projectId?: string | undefined;
   readonly surface?: "zxcz-v1" | undefined;
   readonly toolName?: string | undefined;
+  readonly actionId?: string | undefined;
+  readonly parentActionId?: string | undefined;
   readonly durationMs: number;
   readonly mcpRttMs?: number | undefined;
   readonly redactionMs?: number | undefined;
@@ -172,6 +181,9 @@ export interface RemoteDiagRecord {
   readonly projectId?: string | undefined;
   readonly surface: "zxcz-v1";
   readonly toolName?: RemoteDiagToolName | undefined;
+  readonly actionId?: string | undefined;
+  readonly parentActionId?: string | undefined;
+  readonly prevHash?: string | undefined;
   readonly durationMs: number;
   readonly mcpRttMs?: number | undefined;
   readonly redactionMs?: number | undefined;
@@ -215,6 +227,7 @@ const ALLOWED_EVENTS = new Set<RemoteDiagEventName>([
 const ALLOWED_PHASES = new Set<RemoteDiagPhase>([
   "agent_call",
   "init_probe",
+  "tools_list_pin",
   "route_lock_acquire",
   "route_lock_handoff_acquire",
   "route_lock_handoff_return",
@@ -294,6 +307,8 @@ const ALLOWED_ERROR_KINDS = new Set<RemoteDiagErrorKind>([
   "runner_recovering",
   "tool_error",
   "tool_unavailable",
+  "tool_rugpull",
+  "policy_refused",
   "unconfirmed_stop",
   "remote_error",
 ]);
@@ -320,8 +335,93 @@ const ALLOWED_FENCE_VERDICTS = new Set<RemoteDiagFenceVerdict>([
 ]);
 
 const SAFE_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const UUID_EXACT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHA256_HEX_EXACT = /^[0-9a-f]{64}$/;
 const PRIVATE_HOST_SUFFIX = /\.(?:ts\.net|local|internal|lan|home\.arpa|corp)$/i;
 const IPV4_EXACT = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
+function sanitizeActionId(value: string | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return UUID_EXACT.test(trimmed) ? trimmed.toLowerCase() : undefined;
+}
+
+function sha256Hex(value: string): string {
+  return NodeCrypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+export function verifyRemoteDiagHashChain(
+  jsonlContent: string,
+  options?: {
+    readonly initialPrevHash?: string | undefined;
+    readonly expectedLastHash?: string | undefined;
+    readonly expectedCount?: number | undefined;
+    readonly checkpointJson?: string | undefined;
+  },
+):
+  | {
+      readonly ok: true;
+      readonly count: number;
+      readonly legacyCount: number;
+      readonly lastHash: string;
+    }
+  | { readonly ok: false; readonly lineIndex: number; readonly reason: string } {
+  if (options?.checkpointJson !== undefined) {
+    try {
+      const parsedCheckpoint = JSON.parse(options.checkpointJson) as Record<string, unknown>;
+      if (
+        Array.isArray(parsedCheckpoint.integrityBreaches) &&
+        parsedCheckpoint.integrityBreaches.length > 0
+      ) {
+        return { ok: false, lineIndex: 0, reason: "checkpoint_integrity_breach_recorded" };
+      }
+    } catch {
+      return { ok: false, lineIndex: 0, reason: "invalid_checkpoint_json" };
+    }
+  }
+  const lines = jsonlContent
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  let expectedPrevHash = options?.initialPrevHash ?? REMOTE_DIAG_GENESIS_HASH;
+  let chainStarted = false;
+  let legacyCount = 0;
+  let chainedCount = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const rawLine = lines[index]!;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawLine);
+    } catch {
+      return { ok: false, lineIndex: index, reason: "invalid_json" };
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, lineIndex: index, reason: "invalid_record" };
+    }
+    const prevHash = (parsed as Record<string, unknown>).prevHash;
+    // Allow pre-upgrade legacy records without prevHash strictly before the first hash-chained entry.
+    if (!chainStarted && prevHash === undefined) {
+      legacyCount += 1;
+      continue;
+    }
+    chainStarted = true;
+    if (typeof prevHash !== "string" || !SHA256_HEX_EXACT.test(prevHash)) {
+      return { ok: false, lineIndex: index, reason: "missing_or_malformed_prev_hash" };
+    }
+    if (prevHash !== expectedPrevHash) {
+      return { ok: false, lineIndex: index, reason: "prev_hash_mismatch" };
+    }
+    expectedPrevHash = sha256Hex(rawLine);
+    chainedCount += 1;
+  }
+  if (options?.expectedCount !== undefined && chainedCount !== options.expectedCount) {
+    return { ok: false, lineIndex: lines.length, reason: "checkpoint_count_mismatch" };
+  }
+  if (options?.expectedLastHash !== undefined && expectedPrevHash !== options.expectedLastHash) {
+    return { ok: false, lineIndex: lines.length, reason: "checkpoint_tail_hash_mismatch" };
+  }
+  return { ok: true, count: chainedCount, legacyCount, lastHash: expectedPrevHash };
+}
 
 function sanitizeOpaqueId(value: string | undefined): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -376,6 +476,8 @@ export function sanitizeRemoteDiagRecord(
   const clientId = sanitizeOpaqueId(input.clientId);
   const projectId = sanitizeOpaqueId(input.projectId);
   const toolName = normalizeRemoteDiagToolName(input.toolName);
+  const actionId = sanitizeActionId(input.actionId);
+  const parentActionId = sanitizeActionId(input.parentActionId);
   const errorKind = normalizeRemoteDiagErrorKind(input.errorKind);
   const durationMs = roundMs(input.durationMs) ?? 0;
   const mcpRttMs = roundMs(input.mcpRttMs);
@@ -415,6 +517,8 @@ export function sanitizeRemoteDiagRecord(
     ...(projectId !== undefined ? { projectId } : {}),
     surface: "zxcz-v1",
     ...(toolName !== undefined ? { toolName } : {}),
+    ...(actionId !== undefined ? { actionId } : {}),
+    ...(parentActionId !== undefined ? { parentActionId } : {}),
     durationMs,
     ...(mcpRttMs !== undefined ? { mcpRttMs } : {}),
     ...(redactionMs !== undefined ? { redactionMs } : {}),
@@ -493,10 +597,25 @@ export function createFileRemoteDiagSink(options: FileRemoteDiagSinkOptions): Re
     NodeFS.constants.O_CREAT |
     (typeof NodeFS.constants.O_NOFOLLOW === "number" ? NodeFS.constants.O_NOFOLLOW : 0);
 
-  const pendingLines: Array<{ readonly line: string; readonly bytes: number }> = [];
+  const pendingRecords: Array<{ readonly record: RemoteDiagRecord; readonly bytes: number }> = [];
   let pendingBytes = 0;
+  let prevHash = REMOTE_DIAG_GENESIS_HASH;
+  let segmentIndex = 0;
+  let segmentCount = 0;
+  let previousSegmentLastHash = REMOTE_DIAG_GENESIS_HASH;
+  let integrityBreaches: Array<{
+    readonly expectedLastHash: string;
+    readonly observedTailHash: string;
+    readonly expectedCount: number;
+  }> = [];
+  let chainInitialized = false;
   let closed = false;
   let drainPromise: Promise<void> | undefined;
+  const checkpointPath = `${filePath}.checkpoint.json`;
+  const readFlags =
+    NodeFS.constants.O_RDONLY |
+    (typeof NodeFS.constants.O_NOFOLLOW === "number" ? NodeFS.constants.O_NOFOLLOW : 0);
+  const MAX_TAIL_READ_BYTES = 64 * 1024;
 
   const basename = NodePath.basename(filePath);
   const pruneExcessBackupsLocked = async (): Promise<void> => {
@@ -560,14 +679,124 @@ export function createFileRemoteDiagSink(options: FileRemoteDiagSinkOptions): Re
     return true;
   };
 
+  const readExistingTailHash = async (): Promise<string> => {
+    let handle: NodeFSP.FileHandle | undefined;
+    try {
+      handle = await NodeFSP.open(filePath, readFlags);
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size === 0) return REMOTE_DIAG_GENESIS_HASH;
+      const readLength = Math.min(stat.size, MAX_TAIL_READ_BYTES);
+      const buf = Buffer.allocUnsafe(readLength);
+      const { bytesRead } = await handle.read(buf, 0, readLength, stat.size - readLength);
+      const tailText = buf.subarray(0, bytesRead).toString("utf8").trimEnd();
+      if (tailText.length === 0) return REMOTE_DIAG_GENESIS_HASH;
+      const lastNewline = tailText.lastIndexOf("\n");
+      const lastLine = (lastNewline >= 0 ? tailText.slice(lastNewline + 1) : tailText).trim();
+      if (lastLine.length === 0) return REMOTE_DIAG_GENESIS_HASH;
+      // If the existing file is a legacy pre-hash log, start the new hash segment cleanly from genesis.
+      try {
+        const parsed = JSON.parse(lastLine) as Record<string, unknown>;
+        if (typeof parsed.prevHash !== "string" || !SHA256_HEX_EXACT.test(parsed.prevHash)) {
+          return REMOTE_DIAG_GENESIS_HASH;
+        }
+      } catch {
+        return REMOTE_DIAG_GENESIS_HASH;
+      }
+      return sha256Hex(lastLine);
+    } catch {
+      return REMOTE_DIAG_GENESIS_HASH;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  };
+
+  const persistCheckpointLocked = async (): Promise<void> => {
+    const tmpPath = `${checkpointPath}.tmp.${process.pid}`;
+    try {
+      if (!(await assertNotSymlinkIfPresent(checkpointPath))) return;
+      const payload = JSON.stringify({
+        version: 1,
+        segmentIndex,
+        count: segmentCount,
+        lastHash: prevHash,
+        previousSegmentLastHash,
+        ...(integrityBreaches.length > 0 ? { integrityBreaches } : {}),
+      });
+      await NodeFSP.writeFile(tmpPath, `${payload}\n`, { encoding: "utf8", mode: 0o600 });
+      await NodeFSP.rename(tmpPath, checkpointPath);
+    } catch {
+      await NodeFSP.rm(tmpPath, { force: true }).catch(() => undefined);
+    }
+  };
+
   const writeBatchLocked = async (
-    lines: ReadonlyArray<{ readonly line: string; readonly bytes: number }>,
+    records: ReadonlyArray<{ readonly record: RemoteDiagRecord; readonly bytes: number }>,
   ) => {
-    if (lines.length === 0) return;
+    if (records.length === 0) return;
     if (!(await ensureSafeLogsDirectory(directory))) return;
     if (!prunedInitial) {
       await pruneExcessBackupsLocked();
       prunedInitial = true;
+    }
+    if (!chainInitialized) {
+      prevHash = await readExistingTailHash();
+      try {
+        if (await assertNotSymlinkIfPresent(checkpointPath)) {
+          const rawCp = await NodeFSP.readFile(checkpointPath, "utf8");
+          const parsedCp = JSON.parse(rawCp) as Record<string, unknown>;
+          if (Array.isArray(parsedCp.integrityBreaches)) {
+            integrityBreaches = parsedCp.integrityBreaches
+              .filter(
+                (
+                  entry,
+                ): entry is {
+                  expectedLastHash: string;
+                  observedTailHash: string;
+                  expectedCount: number;
+                } =>
+                  entry !== null &&
+                  typeof entry === "object" &&
+                  typeof (entry as Record<string, unknown>).expectedLastHash === "string" &&
+                  typeof (entry as Record<string, unknown>).observedTailHash === "string" &&
+                  typeof (entry as Record<string, unknown>).expectedCount === "number",
+              )
+              .slice(-31);
+          }
+          if (
+            parsedCp.lastHash === prevHash &&
+            typeof parsedCp.count === "number" &&
+            Number.isSafeInteger(parsedCp.count) &&
+            parsedCp.count >= 0
+          ) {
+            segmentCount = parsedCp.count;
+            if (
+              typeof parsedCp.segmentIndex === "number" &&
+              Number.isSafeInteger(parsedCp.segmentIndex)
+            ) {
+              segmentIndex = parsedCp.segmentIndex;
+            }
+            if (
+              typeof parsedCp.previousSegmentLastHash === "string" &&
+              SHA256_HEX_EXACT.test(parsedCp.previousSegmentLastHash)
+            ) {
+              previousSegmentLastHash = parsedCp.previousSegmentLastHash;
+            }
+          } else if (
+            typeof parsedCp.lastHash === "string" &&
+            SHA256_HEX_EXACT.test(parsedCp.lastHash)
+          ) {
+            // Preserve restart mismatch evidence so subsequent appends never erase tampering.
+            integrityBreaches.push({
+              expectedLastHash: parsedCp.lastHash,
+              observedTailHash: prevHash,
+              expectedCount: typeof parsedCp.count === "number" ? parsedCp.count : -1,
+            });
+          }
+        }
+      } catch {
+        // Ignore missing/unreadable checkpoint and start counting from current tail hash.
+      }
+      chainInitialized = true;
     }
 
     let handle: NodeFSP.FileHandle | undefined;
@@ -598,8 +827,11 @@ export function createFileRemoteDiagSink(options: FileRemoteDiagSinkOptions): Re
       handle = opened.handle;
       let currentSize = opened.size;
 
-      for (const entry of lines) {
-        if (currentSize > 0 && currentSize + entry.bytes > maxFileBytes) {
+      for (const entry of records) {
+        let chainedLine = JSON.stringify({ ...entry.record, prevHash });
+        let line = `${chainedLine}\n`;
+        let bytes = Buffer.byteLength(line, "utf8");
+        if (currentSize > 0 && currentSize + bytes > maxFileBytes) {
           await handle.close();
           handle = undefined;
           const rotated = await rotateLocked();
@@ -608,10 +840,20 @@ export function createFileRemoteDiagSink(options: FileRemoteDiagSinkOptions): Re
           if (!reopened) return;
           handle = reopened.handle;
           currentSize = reopened.size;
+          // Link the new rotated segment continuously from the previous segment's tail hash.
+          previousSegmentLastHash = prevHash;
+          segmentIndex += 1;
+          segmentCount = 0;
+          chainedLine = JSON.stringify({ ...entry.record, prevHash });
+          line = `${chainedLine}\n`;
+          bytes = Buffer.byteLength(line, "utf8");
         }
-        await handle.writeFile(entry.line, "utf8");
-        currentSize += entry.bytes;
+        await handle.writeFile(line, "utf8");
+        prevHash = sha256Hex(chainedLine);
+        segmentCount += 1;
+        currentSize += bytes;
       }
+      await persistCheckpointLocked();
     } finally {
       await handle?.close().catch(() => undefined);
     }
@@ -621,14 +863,14 @@ export function createFileRemoteDiagSink(options: FileRemoteDiagSinkOptions): Re
     if (drainPromise !== undefined) return;
     drainPromise = (async () => {
       try {
-        while (pendingLines.length > 0) {
-          const batch = pendingLines.splice(0, pendingLines.length);
+        while (pendingRecords.length > 0) {
+          const batch = pendingRecords.splice(0, pendingRecords.length);
           pendingBytes = 0;
           await writeBatchLocked(batch).catch(() => undefined);
         }
       } finally {
         drainPromise = undefined;
-        if (pendingLines.length > 0 && !closed) {
+        if (pendingRecords.length > 0 && !closed) {
           ensureDrain();
         }
       }
@@ -641,19 +883,22 @@ export function createFileRemoteDiagSink(options: FileRemoteDiagSinkOptions): Re
       if (closed) return;
       const record = sanitizeRemoteDiagRecord(input);
       if (!record) return;
-      const line = `${JSON.stringify(record)}\n`;
-      const bytes = Buffer.byteLength(line, "utf8");
-      if (pendingLines.length >= maxQueueRecords || pendingBytes + bytes > maxQueueBytes) {
+      const estimatedBytes =
+        Buffer.byteLength(JSON.stringify(record), "utf8") + REMOTE_DIAG_GENESIS_HASH.length + 16;
+      if (
+        pendingRecords.length >= maxQueueRecords ||
+        pendingBytes + estimatedBytes > maxQueueBytes
+      ) {
         return;
       }
-      pendingLines.push({ line, bytes });
-      pendingBytes += bytes;
+      pendingRecords.push({ record, bytes: estimatedBytes });
+      pendingBytes += estimatedBytes;
       ensureDrain();
     },
     async flush() {
       for (;;) {
         if (drainPromise === undefined) {
-          if (pendingLines.length === 0) break;
+          if (pendingRecords.length === 0) break;
           ensureDrain();
         }
         await drainPromise;
