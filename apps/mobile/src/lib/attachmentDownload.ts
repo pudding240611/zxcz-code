@@ -86,7 +86,13 @@ async function createCachedAttachmentFile(attachment: AttachmentFileMetadata) {
     const legacyCache = new Directory(Paths.cache, LEGACY_ATTACHMENT_DOWNLOAD_DIRECTORY);
     if (legacyCache.exists) {
       for (const entry of legacyCache.list()) {
-        if (entry instanceof Directory && !activeDirectories.has(entry.uri)) {
+        const match = DOWNLOAD_DIRECTORY_NAME.exec(entry.name);
+        if (
+          entry instanceof Directory &&
+          match &&
+          Number(match[1]) < now - DOWNLOAD_RETENTION_MS &&
+          !activeDirectories.has(entry.uri)
+        ) {
           removeDownloadDirectory(entry);
         }
       }

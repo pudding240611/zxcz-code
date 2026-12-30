@@ -87,14 +87,20 @@ async function runSweepGatewayAssetCache(options?: SweepGatewayAssetCacheOptions
     const legacyDirectory = new Directory(Paths.cache, LEGACY_CACHE_DIR_NAME);
     if (legacyDirectory.exists) {
       for (const entry of legacyDirectory.list()) {
-        if (entry instanceof File && !activeFileUris.has(entry.uri)) {
-          try {
-            entry.delete();
-          } catch {
-            // Ignore legacy cache eviction errors.
-          }
-          deleteCompletedCacheEntriesForUri(entry.uri);
+        if (!(entry instanceof File) || activeFileUris.has(entry.uri)) {
+          continue;
         }
+        const fileTime = entry.lastModified ?? entry.modificationTime ?? null;
+        const isExpired = fileTime === null || now - fileTime > maxAgeMs;
+        if (!isExpired) {
+          continue;
+        }
+        try {
+          entry.delete();
+        } catch {
+          // Ignore legacy cache eviction errors.
+        }
+        deleteCompletedCacheEntriesForUri(entry.uri);
       }
       try {
         if (legacyDirectory.list().length === 0) {

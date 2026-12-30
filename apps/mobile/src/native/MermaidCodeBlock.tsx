@@ -102,6 +102,7 @@ const EXPORT_LONGEST_SIDE = 3072;
 
 const DIAGRAM_CACHE_DIR = "zxcz-diagrams";
 const LEGACY_DIAGRAM_CACHE_DIR = "t3-diagrams";
+const LEGACY_DIAGRAM_RETENTION_MS = 24 * 60 * 60_000;
 let legacyDiagramDirSwept = false;
 
 /** Named by content, so a theme change never shows a stale image cached under the same URI. */
@@ -111,7 +112,17 @@ async function writeDiagramImage(xml: string, base64: string): Promise<string> {
     try {
       const legacyDir = new Directory(Paths.cache, LEGACY_DIAGRAM_CACHE_DIR);
       if (legacyDir.exists) {
-        legacyDir.delete();
+        const now = Date.now();
+        for (const entry of legacyDir.list()) {
+          if (!(entry instanceof File)) continue;
+          const fileTime = entry.lastModified ?? entry.modificationTime ?? null;
+          if (fileTime === null || now - fileTime > LEGACY_DIAGRAM_RETENTION_MS) {
+            entry.delete();
+          }
+        }
+        if (legacyDir.list().length === 0) {
+          legacyDir.delete();
+        }
       }
     } catch {
       // Ignore legacy cache cleanup errors.

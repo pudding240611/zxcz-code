@@ -2371,7 +2371,7 @@
   "44bbcfd33b751bd6": "Адрес",
   "42fd195574793f9e": "Код",
   "51b31345c7bed6f0": "Код сопряжения",
-  "289315c1db88d6a4": "Create a pairing code on {environment}, in its Settings → Sharing & access or with `zxcz auth pairing create`, and enter it here.",
+  "289315c1db88d6a4": "Создайте код сопряжения на {environment} в разделе «Настройки → Общий доступ» или командой `zxcz auth pairing create` и введите его здесь.",
   "7d6f419f8ab7f779": "Для машин в вашей локальной сети или tailnet. Машина хранит собственные учётные данные провайдеров.",
   "23f8e9603e602441": "Advanced · Cloudflare Access",
   "ec2bdef948ccd21a": "Service Token configured",

@@ -30,7 +30,7 @@ it.each([
   const config = await loadConfig(value);
   expect(config.ios?.bundleIdentifier).toBe(identifier);
   expect(config.android?.package).toBe(identifier);
-  expect(config.scheme).toMatch(/^zxcz-code(?:-dev|-preview)?$/);
+  expect(config.scheme).toEqual([expect.stringMatching(/^zxcz-code(?:-dev|-preview)?$/), "t3code"]);
   expect(config.ios?.appleTeamId).toBeUndefined();
   expect(config.ios?.associatedDomains).toBeUndefined();
   expect(config.android?.intentFilters).toBeUndefined();

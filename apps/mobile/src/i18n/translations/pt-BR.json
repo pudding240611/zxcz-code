@@ -2347,7 +2347,7 @@
   "44bbcfd33b751bd6": "Endereço",
   "42fd195574793f9e": "Código",
   "51b31345c7bed6f0": "Código de pareamento",
-  "289315c1db88d6a4": "Create a pairing code on {environment}, in its Settings → Sharing & access or with `zxcz auth pairing create`, and enter it here.",
+  "289315c1db88d6a4": "Crie um código de pareamento em {environment}, em Configurações → Compartilhamento e acesso ou com `zxcz auth pairing create`, e insira-o aqui.",
   "7d6f419f8ab7f779": "Para máquinas na sua rede local ou tailnet. A máquina mantém as próprias credenciais dos provedores.",
   "23f8e9603e602441": "Advanced · Cloudflare Access",
   "ec2bdef948ccd21a": "Service Token configured",

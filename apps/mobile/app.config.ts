@@ -268,7 +268,7 @@ const config: ExpoConfig = {
   name: appDisplayName,
   slug: "zxcz-code",
   platforms: ["ios", "android"],
-  scheme: variant.scheme,
+  scheme: [variant.scheme, "t3code"],
   version: readEnv(repoEnv, "MOBILE_VERSION") ?? "2.5.0",
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
