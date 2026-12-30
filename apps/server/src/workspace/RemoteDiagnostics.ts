@@ -31,6 +31,7 @@ export type RemoteDiagPhase =
   | "agent_call"
   | "init_probe"
   | "tools_list_pin"
+  | "policy_widening_diff"
   | "route_lock_acquire"
   | "route_lock_handoff_acquire"
   | "route_lock_handoff_return"
@@ -108,6 +109,7 @@ export type RemoteDiagErrorKind =
   | "tool_error"
   | "tool_unavailable"
   | "tool_rugpull"
+  | "policy_widened"
   | "policy_refused"
   | "unconfirmed_stop"
   | "remote_error";
@@ -228,6 +230,7 @@ const ALLOWED_PHASES = new Set<RemoteDiagPhase>([
   "agent_call",
   "init_probe",
   "tools_list_pin",
+  "policy_widening_diff",
   "route_lock_acquire",
   "route_lock_handoff_acquire",
   "route_lock_handoff_return",
@@ -308,6 +311,7 @@ const ALLOWED_ERROR_KINDS = new Set<RemoteDiagErrorKind>([
   "tool_error",
   "tool_unavailable",
   "tool_rugpull",
+  "policy_widened",
   "policy_refused",
   "unconfirmed_stop",
   "remote_error",

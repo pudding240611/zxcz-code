@@ -1,4 +1,5 @@
 import type { MemoryDetail } from "@t3tools/contracts";
+import { containsKnownSecret, redactKnownSecrets } from "@t3tools/shared/secretScrubber";
 
 const encoder = new TextEncoder();
 export const utf8 = (text: string) => encoder.encode(text);
@@ -26,16 +27,8 @@ const placeholderVariable =
 const placeholderLookup =
   /^(?:process\.env\.[A-Z][A-Z0-9_]*|os\.environ\[['"][A-Z][A-Z0-9_]*['"]\]|os\.getenv\(['"][A-Z][A-Z0-9_]*['"]\))$/iu;
 
-const providerToken =
-  /(?:\bsk-[a-z0-9_-]{16,}|\bAIza[a-z0-9_-]{35}|\bhf_[a-z0-9]{20,}|\b(?:AKIA|ASIA|AIDA|AROA)[A-Z0-9]{16}\b)/iu;
-const forgeToken =
-  /\b(?:gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|glpat-[a-z0-9_-]{18,}|gitea_[a-z0-9]{20,})/iu;
-const serviceToken =
-  /\b(?:xox[baprs]-[a-z0-9-]{12,}|npm_[a-z0-9]{20,}|pypi-[a-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[a-z0-9]{12,})/iu;
-const privateKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/iu;
 const privateKeyBlock =
   /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)/giu;
-const jwt = /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/u;
 const authHeader =
   /\bauthorization\s*["']?\s*[:=]\s*["']?\s*(?:bearer|basic)\s+(<[^>\n]{1,64}>|[^\s"'\x60,;]+)/giu;
 const credentialKey =
@@ -86,9 +79,7 @@ function isPlaceholder(value: string, encoded: boolean) {
 }
 
 function containsCredential(text: string, encoded: boolean): boolean {
-  if (
-    [privateKey, jwt, providerToken, forgeToken, serviceToken].some((pattern) => pattern.test(text))
-  ) {
+  if (containsKnownSecret(text, { caseInsensitive: true })) {
     return true;
   }
   for (const [, value] of text.matchAll(authHeader)) {
@@ -325,8 +316,7 @@ export function redactSensitiveExcerpt(text: string, maxChars = 1200): string {
     .replace(invisible, "")
     .replace(privateKeyBlock, "[REDACTED PRIVATE KEY]");
   const redactSecret = (candidate: string) =>
-    [privateKey, jwt, providerToken, forgeToken, serviceToken]
-      .reduce((acc, pattern) => acc.replace(pattern, "[REDACTED]"), candidate)
+    redactKnownSecrets(candidate, "[REDACTED]", { caseInsensitive: true })
       .replace(authHeader, (full, value: string) =>
         isPlaceholder(value, true) ? full : full.replace(value, "[REDACTED]"),
       )
