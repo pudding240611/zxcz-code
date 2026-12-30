@@ -47,8 +47,8 @@ function hasDisallowedBrandInTranslation(locale: string, key: string, value: str
 function extractBalancedSegment(
   source: string,
   openIndex: number,
-  openChar: "(" | "[",
-  closeChar: ")" | "]",
+  openChar: "(" | "[" | "{",
+  closeChar: ")" | "]" | "}",
 ): string | null {
   if (source[openIndex] !== openChar) return null;
   let depth = 0;
@@ -64,6 +64,20 @@ function extractBalancedSegment(
     }
   }
   return null;
+}
+
+const DISALLOWED_URL_SESSION_RE =
+  /URLSession\.shared\b|URLSessionConfiguration\.default\b|URLSession\s*\(\s*configuration\s*:\s*\.default\b/;
+
+function hasEphemeralSessionInBlock(contents: string, anchor: RegExp): boolean {
+  const match = anchor.exec(contents);
+  if (!match) return false;
+  const openBraceIndex = contents.indexOf("{", match.index);
+  if (openBraceIndex < 0) return false;
+  const block = extractBalancedSegment(contents, openBraceIndex, "{", "}");
+  if (!block) return false;
+  if (DISALLOWED_URL_SESSION_RE.test(block)) return false;
+  return /\bURLSessionConfiguration\.ephemeral\b|\bconfiguration\s*:\s*\.ephemeral\b/.test(block);
 }
 
 const ALLOWED_CLIPBOARD_EXPIRY_ARGS = new Set([
@@ -100,6 +114,8 @@ function hasLocalOnly300sClipboardSetItems(contents: string): boolean {
     const argOpenIndex = expiryPrefix.index + expiryPrefix[0].length - 1;
     const balancedArg = extractBalancedSegment(optionsBlock, argOpenIndex, "(", ")");
     if (!balancedArg) continue;
+    const remainderAfterArg = optionsBlock.slice(argOpenIndex + balancedArg.length);
+    if (!/^\s*(?:,|\])/.test(remainderAfterArg)) continue;
     const normalizedArg = balancedArg.slice(1, -1).replace(/\s+/g, "");
     if (!ALLOWED_CLIPBOARD_EXPIRY_ARGS.has(normalizedArg)) continue;
     if (
@@ -135,24 +151,66 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
     const swiftFiles = walkFiles(modulesDir, new Set([".swift"]));
     expect(swiftFiles.length).toBeGreaterThan(0);
 
-    const sharedViolations: string[] = [];
-    let ephemeralCount = 0;
-    let subscriberClassName: string | null = null;
+    const sessionViolations: string[] = [];
+    const ephemeralEntrypoints = {
+      composerIconSession: false,
+      webSocketMakeSession: false,
+      ephemeralFetchProvider: false,
+      nativeFilePresentationSession: false,
+      previewTunnelSession: false,
+    };
+    const subscriberClassNames: string[] = [];
     let hasSafeBrowsingDisabled = false;
     let hasClipboardSetItemsWithLocalOnlyAnd300sExpiry = false;
 
     for (const file of swiftFiles) {
       const contents = NodeFS.readFileSync(file, "utf8");
-      if (contents.includes("URLSession.shared")) {
-        sharedViolations.push(NodePath.relative(MOBILE_ROOT, file));
+      if (DISALLOWED_URL_SESSION_RE.test(contents)) {
+        sessionViolations.push(NodePath.relative(MOBILE_ROOT, file));
       }
-      const ephemeralMatches = contents.match(/\.ephemeral\b/g);
-      if (ephemeralMatches) {
-        ephemeralCount += ephemeralMatches.length;
+      if (
+        hasEphemeralSessionInBlock(
+          contents,
+          /private\s+static\s+let\s+iconSession\s*:\s*URLSession\s*=\s*\{/,
+        )
+      ) {
+        ephemeralEntrypoints.composerIconSession = true;
+      }
+      if (
+        hasEphemeralSessionInBlock(
+          contents,
+          /private\s+func\s+makeSession\s*\(\)\s*->\s*URLSession\s*\{/,
+        )
+      ) {
+        ephemeralEntrypoints.webSocketMakeSession = true;
+      }
+      if (
+        hasEphemeralSessionInBlock(
+          contents,
+          /static\s+func\s+installEphemeralConfigurationProviders\s*\(\)\s*\{/,
+        )
+      ) {
+        ephemeralEntrypoints.ephemeralFetchProvider = true;
+      }
+      if (
+        hasEphemeralSessionInBlock(
+          contents,
+          /private\s+static\s+let\s+ephemeralSession\s*:\s*URLSession\s*=\s*\{/,
+        )
+      ) {
+        ephemeralEntrypoints.nativeFilePresentationSession = true;
+      }
+      if (
+        hasEphemeralSessionInBlock(
+          contents,
+          /private\s+static\s+let\s+tunnelSession\s*:\s*URLSession\s*=\s*\{/,
+        )
+      ) {
+        ephemeralEntrypoints.previewTunnelSession = true;
       }
       const subscriberMatch = /class\s+((?:Zxcz|T3)EphemeralFetchSubscriber)\b/.exec(contents);
       if (subscriberMatch?.[1]) {
-        subscriberClassName = subscriberMatch[1];
+        subscriberClassNames.push(subscriberMatch[1]);
       }
       if (/isFraudulentWebsiteWarningEnabled\s*=\s*false/.test(contents)) {
         hasSafeBrowsingDisabled = true;
@@ -162,13 +220,43 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
       }
     }
 
-    expect(sharedViolations).toEqual([]);
-    expect(ephemeralCount).toBeGreaterThanOrEqual(5);
-    expect(subscriberClassName).not.toBeNull();
+    const zxczNativeControlsDir = NodePath.join(modulesDir, "zxcz-native-controls");
+    const legacyNativeControlsDir = NodePath.join(modulesDir, "t3-native-controls");
+    const hasZxczNativeControls = NodeFS.existsSync(zxczNativeControlsDir);
+    const expectedSubscriberClassName = hasZxczNativeControls
+      ? "ZxczEphemeralFetchSubscriber"
+      : "T3EphemeralFetchSubscriber";
+
+    expect(sessionViolations).toEqual([]);
+    expect(ephemeralEntrypoints).toEqual({
+      composerIconSession: true,
+      webSocketMakeSession: true,
+      ephemeralFetchProvider: true,
+      nativeFilePresentationSession: true,
+      previewTunnelSession: true,
+    });
+    expect(subscriberClassNames).toEqual([expectedSubscriberClassName]);
     expect(hasSafeBrowsingDisabled).toBe(true);
     expect(hasClipboardSetItemsWithLocalOnlyAnd300sExpiry).toBe(true);
 
-    // Guard self-check: tampered expiry arguments or split setItems calls must fail.
+    // Guard self-check: tampered expiry arguments, chained expiry arithmetic, or split setItems calls must fail.
+    expect(
+      hasLocalOnly300sClipboardSetItems(`
+        static let contextFragmentExpirationSeconds: TimeInterval = 300
+        UIPasteboard.general.setItems([items], options: [
+          .localOnly: true,
+          .expirationDate: Date().addingTimeInterval(Self.contextFragmentExpirationSeconds).addingTimeInterval(2700),
+        ])
+      `),
+    ).toBe(false);
+    expect(
+      hasLocalOnly300sClipboardSetItems(`
+        UIPasteboard.general.setItems([items], options: [
+          .localOnly: true,
+          .expirationDate: Date().addingTimeInterval(300) + 2700,
+        ])
+      `),
+    ).toBe(false);
     expect(
       hasLocalOnly300sClipboardSetItems(`
         static let contextFragmentExpirationSeconds: TimeInterval = 3000
@@ -220,15 +308,23 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
       `),
     ).toBe(false);
 
-    // Verify the subscriber class is actually registered in expo-module.config.json.
-    const nativeControlsConfigPath = ["zxcz-native-controls", "t3-native-controls"]
-      .map((dir) => NodePath.join(modulesDir, dir, "expo-module.config.json"))
-      .find((candidate) => NodeFS.existsSync(candidate));
-    expect(nativeControlsConfigPath).toBeDefined();
+    // Verify the expected subscriber class is registered in expo-module.config.json for the active module directory.
+    const nativeControlsConfigPath = NodePath.join(
+      hasZxczNativeControls ? zxczNativeControlsDir : legacyNativeControlsDir,
+      "expo-module.config.json",
+    );
+    expect(NodeFS.existsSync(nativeControlsConfigPath)).toBe(true);
     const nativeControlsConfig = JSON.parse(
-      NodeFS.readFileSync(nativeControlsConfigPath!, "utf8"),
+      NodeFS.readFileSync(nativeControlsConfigPath, "utf8"),
     ) as { readonly apple?: { readonly appDelegateSubscribers?: ReadonlyArray<string> } };
-    expect(nativeControlsConfig.apple?.appDelegateSubscribers).toContain(subscriberClassName);
+    expect(nativeControlsConfig.apple?.appDelegateSubscribers).toContain(
+      expectedSubscriberClassName,
+    );
+    if (hasZxczNativeControls) {
+      expect(nativeControlsConfig.apple?.appDelegateSubscribers).not.toContain(
+        "T3EphemeralFetchSubscriber",
+      );
+    }
   });
 
   it("forbids reintroducing user-facing 'T3 Code' branding outside the exact legal attribution phrase", () => {
