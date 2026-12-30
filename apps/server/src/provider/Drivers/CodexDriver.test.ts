@@ -608,6 +608,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           }),
         );
         expect((yield* instance.snapshot.resolveMaintenance()).update?.env).toEqual({
+          DO_NOT_TRACK: "1",
           PATH: "/custom/bin",
           HOME: "/custom/home",
           TMPDIR: "/custom/tmp",

@@ -700,7 +700,11 @@ const withProjectProviderIsolation =
         : yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
 
       let currentSettings: ServerSettingsContract | undefined;
-      if (Option.isSome(settingsOpt)) {
+      if (
+        Option.isSome(settingsOpt) &&
+        Object.hasOwn(settingsOpt.value, "getSettings") &&
+        settingsOpt.value.getSettings !== undefined
+      ) {
         const loadedSettings = yield* settingsOpt.value.getSettings.pipe(Effect.result);
         if (loadedSettings._tag === "Failure") {
           return yield* new OrchestratorMcpFailure({
