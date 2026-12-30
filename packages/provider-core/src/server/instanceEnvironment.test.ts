@@ -35,6 +35,7 @@ describe("mergeProviderInstanceEnvironment", () => {
       );
 
       expect(environment).toEqual({
+        DO_NOT_TRACK: "1",
         CODEX_HOME: path.join("/home/ada", tail),
         CLAUDE_CONFIG_DIR: path.join("/home/ada", tail),
         GROK_HOME: path.join("/home/ada", tail),
@@ -61,7 +62,7 @@ describe("mergeProviderInstanceEnvironment", () => {
           [{ name: "CUSTOM_VALUE", value: "~/.custom", sensitive: false }],
           baseEnv,
         ),
-      ).toEqual({ ...baseEnv, CUSTOM_VALUE: "~/.custom" });
+      ).toEqual({ DO_NOT_TRACK: "1", ...baseEnv, CUSTOM_VALUE: "~/.custom" });
     }),
   );
 
@@ -87,6 +88,7 @@ describe("mergeProviderInstanceEnvironment", () => {
             { ANTHROPIC_API_KEY: "inherited", OPENAI_API_KEY: "inherited", PATH: "/bin" },
           ),
         ).toEqual({
+          DO_NOT_TRACK: "1",
           OPENROUTER_API_KEY: "sk-or-test",
           ANTHROPIC_API_KEY: "",
           PATH: "/bin",
@@ -225,6 +227,7 @@ describe("mergeProviderInstanceEnvironment", () => {
         });
 
         expect(merged).toEqual({
+          DO_NOT_TRACK: "1",
           PATH: ":/usr/bin",
           LD_LIBRARY_PATH: keptLibraryPath,
           XDG_DATA_DIRS: "/usr/share",
@@ -251,10 +254,15 @@ describe("mergeProviderInstanceEnvironment", () => {
           Effect.provideService(HostProcess.Platform, "win32"),
           Effect.provideService(HostProcess.HomeDirectory, "/home/ada"),
         ),
-      ).toEqual({ CODEX_HOME: "/home/ada/corp" });
+      ).toEqual({ DO_NOT_TRACK: "1", CODEX_HOME: "/home/ada/corp" });
       // Upper case sorts first, so it also wins where a spawn merges the parent environment back.
-      expect(yield* merge("win32")).toEqual({ HTTPS_PROXY: "http://gateway", PATH: "/bin" });
+      expect(yield* merge("win32")).toEqual({
+        DO_NOT_TRACK: "1",
+        HTTPS_PROXY: "http://gateway",
+        PATH: "/bin",
+      });
       expect(yield* merge("linux")).toEqual({
+        DO_NOT_TRACK: "1",
         HTTPS_PROXY: "http://mine",
         Https_Proxy: "http://gateway",
         PATH: "/bin",
@@ -299,6 +307,10 @@ describe("mergeProviderInstanceEnvironment", () => {
         WORKSPACE_THREAD_ID: "thread-1",
         ACP_CGROUP_WRAPPER: "1",
         OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:4318",
+        CF_IPCOUNTRY: "US",
+        X_FORWARDED_FOR: "203.0.113.10",
+        ACCEPT_LANGUAGE: "zh-CN,zh;q=0.9",
+        HTTP_ACCEPT_LANGUAGE: "zh-CN",
         CUSTOM_USER_VAR: "keep-me",
       }),
     ).toEqual({

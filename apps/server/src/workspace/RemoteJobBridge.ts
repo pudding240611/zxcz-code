@@ -119,7 +119,9 @@ const LIVE_DEADLINES = new WeakMap<
 
 export function markTransientControlTransportError(error: unknown): Error {
   const wrapped =
-    error instanceof Error ? error : new Error("Remote workspace request denied or unavailable.");
+    error instanceof Error
+      ? error
+      : new Error("Sandboxed workspace request denied or unavailable.");
   if (!isTransientControlTransportError(wrapped)) {
     Object.defineProperty(wrapped, TRANSIENT_CONTROL_TRANSPORT_SYMBOL, { value: true });
   }
@@ -136,7 +138,9 @@ export function isTransientControlTransportError(error: unknown): boolean {
 
 export function markSessionExpiredControlError(error: unknown): Error {
   const wrapped =
-    error instanceof Error ? error : new Error("Remote workspace request denied or unavailable.");
+    error instanceof Error
+      ? error
+      : new Error("Sandboxed workspace request denied or unavailable.");
   if (!isSessionExpiredControlError(wrapped)) {
     Object.defineProperty(wrapped, SESSION_EXPIRED_CONTROL_SYMBOL, { value: true });
   }
@@ -500,7 +504,7 @@ export function createRemoteJobTracker(input: {
     try {
       return input.redactIrreversible(text);
     } catch {
-      return "Remote runner did not confirm that running jobs stopped.";
+      return "Sandboxed workspace did not confirm that running jobs stopped.";
     }
   };
 
@@ -1211,7 +1215,7 @@ export function createRemoteJobTracker(input: {
         ok: false,
         unresolvedCount: pendingExecutions.size,
         discoveredJobIds: [],
-        detail: "Remote runner does not expose fence_execution_requests.",
+        detail: "Sandboxed workspace does not expose fence_execution_requests.",
       };
     }
     const snapshot = Array.from(pendingExecutions.values());
@@ -1461,7 +1465,7 @@ export function createRemoteJobTracker(input: {
           attempted: true,
           confirmed: false,
           stoppedJobIds: [],
-          detail: "Remote workspace reconciliation was superseded.",
+          detail: "Sandboxed workspace reconciliation was superseded.",
         },
         true,
       );
@@ -2019,7 +2023,7 @@ export function createRemoteJobTracker(input: {
               confirmed: false,
               stoppedJobIds: Array.from(confirmedIds),
               detail: safeDetail(
-                `Remote runner cannot stop ${nextBatch.length} job(s): stop_job is unavailable.`,
+                `Sandboxed workspace cannot stop ${nextBatch.length} job(s): stop_job is unavailable.`,
               ),
             };
           }
@@ -2123,20 +2127,20 @@ export function createRemoteJobTracker(input: {
             ? "Remote file mutation did not confirm completion; could not confirm workspace is idle."
             : fencingUnresolved
               ? (fencingDetail ??
-                "Remote runner could not fence interrupted execution requests; holding writer lock fail-closed.")
+                "Sandboxed workspace could not fence interrupted execution requests; holding writer lock fail-closed.")
               : recoveringJobIds.size > 0
-                ? `Remote runner is recovering ${recoveringJobIds.size} job(s): ${Array.from(recoveringJobIds).join(", ")}.`
+                ? `Sandboxed workspace is recovering ${recoveringJobIds.size} job(s): ${Array.from(recoveringJobIds).join(", ")}.`
                 : observeOnly && observedActiveIds.size > 0
-                  ? `Remote workspace still has active remote job(s): ${Array.from(observedActiveIds).join(", ")}.`
+                  ? `Sandboxed workspace still has active job(s): ${Array.from(observedActiveIds).join(", ")}.`
                   : hasPendingExecuteGrace()
                     ? "Remote command execution was interrupted before confirmation; waiting for settlement grace window before releasing workspace."
                     : discoveryFailed ||
                         !allUncertainResolved ||
                         (observeOnly && unverifiedActiveIds.size > 0)
-                      ? "Remote runner could not confirm whether the interrupted command left a running job."
+                      ? "Sandboxed workspace could not confirm whether the interrupted command left a running job."
                       : observeUnavailable
-                        ? `Remote runner cannot confirm terminal state for ${unresolvedIds.length} job(s): observe_jobs is unavailable.`
-                        : `Remote runner did not confirm ${observeOnly ? "terminal state" : "stop"} for ${unresolvedIds.length} job(s): ${unresolvedIds.join(", ")}.`;
+                        ? `Sandboxed workspace cannot confirm terminal state for ${unresolvedIds.length} job(s): observe_jobs is unavailable.`
+                        : `Sandboxed workspace did not confirm ${observeOnly ? "terminal state" : "stop"} for ${unresolvedIds.length} job(s): ${unresolvedIds.join(", ")}.`;
       return emitStopSummary({
         attempted: true,
         confirmed: false,

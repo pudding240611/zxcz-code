@@ -117,6 +117,7 @@ const layerWorktreeLocation = (
   worktreesDir = managedWorktreesDir,
   stateDir?: string,
   secretsDir?: string,
+  settingsOverrides?: Parameters<typeof ServerSettings.layerTest>[0],
 ) =>
   Layer.mergeAll(
     Path.layer,
@@ -125,7 +126,7 @@ const layerWorktreeLocation = (
       stateDir,
       ...(secretsDir === undefined ? {} : { secretsDir }),
     } as ServerConfig.ServerConfig["Service"]),
-    ServerSettings.layerTest(),
+    ServerSettings.layerTest(settingsOverrides),
   );
 
 function startWithMissingWorktree(
@@ -534,6 +535,8 @@ function makeLocalCommandHarness(input: {
   readonly canForkWhileSourceRunning?: boolean;
   readonly exposesNativeTurnId?: boolean;
   readonly goalDriver?: "opencode" | "antigravity";
+  readonly driver?: "codex" | "claudeAgent";
+  readonly settingsOverrides?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly worktreePath?: string;
   readonly worktreesDir?: string;
   readonly workspaceRoot?: string;
@@ -629,7 +632,8 @@ function makeLocalCommandHarness(input: {
   const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
     id: providerThreadId,
     driver: ProviderDriverKind.make(
-      input.nativeGoals === undefined ? "codex" : (input.goalDriver ?? "opencode"),
+      input.driver ??
+        (input.nativeGoals === undefined ? "codex" : (input.goalDriver ?? "opencode")),
     ),
     providerInstanceId: newInstanceId,
     providerSessionId: input.missingProviderSession === true ? null : providerSessionId,
@@ -1509,6 +1513,7 @@ function makeLocalCommandHarness(input: {
           input.worktreesDir,
           input.remoteFixture ? (input.remoteFixture.stateDir ?? "/fixture-state") : undefined,
           input.remoteFixture?.secretsDir,
+          input.settingsOverrides,
         ),
         layerNoTaskFolders,
         input.fileSystem === undefined
@@ -4947,4 +4952,79 @@ effectIt.effect(
         expect(yield* fs.readDirectory(placeholderDir)).toEqual([]);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "refuses to start a claudeAgent turn when projectSettingsOverrides disallows claudeAgent",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Inspect restricted repo",
+        driver: "claudeAgent",
+        settingsOverrides: {
+          projectSettingsOverrides: {
+            [ProjectId.make("project-native-account-command")]: {
+              disallowedProviders: [ProviderDriverKind.make("claudeAgent")],
+            },
+          },
+        },
+      });
+
+      yield* harness.start;
+
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)).toMatchObject({
+        status: "failed",
+        startedAt: null,
+      });
+      expect(harness.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          title: "Provider not permitted for this project",
+          failure: {
+            message: "Provider driver 'claudeAgent' is not permitted for this project.",
+          },
+        },
+      ]);
+    }),
+);
+
+effectIt.effect(
+  "refuses to start a claudeAgent turn when remote-workspace.json disallows claudeAgent",
+  () =>
+    Effect.gen(function* () {
+      const binding: RemoteBinding.RemoteBinding = {
+        workspaceKind: "remote",
+        backend: "mcp",
+        mcpEndpoint: "http://127.0.0.1:18480/mcp",
+        remoteProject: "agent:fixture:corp",
+        runnerId: "fixture",
+        access: "write",
+        disallowedProviders: [ProviderDriverKind.make("claudeAgent")],
+      };
+      const routes = new RemoteBinding.RemoteRoutes();
+      const harness = makeLocalCommandHarness({
+        text: "Inspect restricted remote repo",
+        driver: "claudeAgent",
+        workspaceRoot: "/fixture/.zxcz-remote/project-native-account-command",
+        remoteFixture: { routes, binding, allowOpen: true },
+      });
+
+      yield* harness.start;
+
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)).toMatchObject({
+        status: "failed",
+        startedAt: null,
+      });
+      expect(harness.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          title: "Provider not permitted for this project",
+          failure: {
+            message: "Provider driver 'claudeAgent' is not permitted for this project.",
+          },
+        },
+      ]);
+    }),
 );

@@ -1902,12 +1902,14 @@ export function codexThreadRuntimeParams(input: {
   const remoteWorkspace = input.runtimePolicy?.remoteWorkspace === true;
   if (remoteWorkspace) {
     if (mcpSession === undefined) {
-      throw new Error("Remote workspace requires an active workspace MCP session.");
+      throw new Error("Sandboxed workspace requires an active workspace MCP session.");
     }
     for (const name of input.configuredMcpServers ?? []) {
       // Codex splits dotted config keys, so dotted external MCP server names cannot be disabled safely.
       if (name.includes(".")) {
-        throw new Error(`Cannot isolate Codex external MCP server '${name}' for remote workspace.`);
+        throw new Error(
+          `Cannot isolate Codex external MCP server '${name}' for sandboxed workspace.`,
+        );
       }
     }
   }
@@ -9337,7 +9339,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           const savedCwd = yield* resolveSavedThreadCwd(threadId);
           if (isKnownRemoteCodexThread(threadId, providerThread.appThreadId, savedCwd)) {
             return yield* toProtocolError(
-              `Operation is disabled for remote workspace thread ${threadId}.`,
+              `Operation is disabled for sandboxed workspace thread ${threadId}.`,
             );
           }
           return yield* request.pipe(
@@ -9542,7 +9544,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 )
               ) {
                 return yield* toProtocolError(
-                  "Remote workspace thread cannot start without remote isolation.",
+                  "Sandboxed workspace thread cannot start without workspace isolation.",
                 );
               }
               const [mcpSession, mcpConfig] = yield* Effect.all([
@@ -9619,7 +9621,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 )
               ) {
                 return yield* toProtocolError(
-                  "Remote workspace thread cannot resume without remote isolation.",
+                  "Sandboxed workspace thread cannot resume without workspace isolation.",
                 );
               }
               if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
@@ -10625,7 +10627,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 )
               ) {
                 return yield* toProtocolError(
-                  "Feedback upload is disabled for remote workspace threads.",
+                  "Feedback upload is disabled for sandboxed workspace threads.",
                 );
               }
               const response = yield* ensureInitialized.pipe(
@@ -10935,7 +10937,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 return yield* new ProviderAdapter.ProviderAdapterRollbackThreadError({
                   driver: CODEX_PROVIDER,
                   providerThreadId: threadInput.providerThread.id,
-                  cause: "Local rollback is disabled for remote workspace projects.",
+                  cause: "Local rollback is disabled for sandboxed workspace projects.",
                 });
               }
               if (historyMode !== "paginated") {
@@ -11014,7 +11016,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 return yield* new ProviderAdapter.ProviderAdapterForkThreadError({
                   driver: CODEX_PROVIDER,
                   providerThreadId: threadInput.sourceProviderThread.id,
-                  cause: "Remote workspace thread cannot fork without remote isolation.",
+                  cause: "Sandboxed workspace thread cannot fork without workspace isolation.",
                 });
               }
               if (isRemote) remoteAppThreads.add(threadInput.targetThreadId);

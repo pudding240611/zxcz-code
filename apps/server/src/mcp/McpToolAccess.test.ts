@@ -3,6 +3,8 @@ import {
   EnvironmentId,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
+  ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderInteractionMode,
   RuntimeMode,
@@ -19,6 +21,7 @@ import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 
 import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
@@ -559,4 +562,185 @@ it.effect("refuses to build a thread-bound tool that outside clients would be of
       "reads_as_caller acts as its calling thread",
     );
   }),
+);
+
+it.effect(
+  "blocks disallowed provider threads from cross-project MCP reads and filters restricted projects from listings",
+  () =>
+    Effect.gen(function* () {
+      const restrictedProjectId = ProjectId.make("project:corp");
+      const allowedProjectId = ProjectId.make("project:personal");
+      const restrictedThreadId = ThreadId.make("thread:corp-1");
+      const claudeCallerThreadId = ThreadId.make("thread:claude-personal");
+      const codexCallerThreadId = ThreadId.make("thread:codex-personal");
+
+      const IsolationToolkit = Toolkit.make(
+        Tool.make("project_list", {
+          success: Schema.Struct({
+            projects: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String })),
+          }),
+          failure: OrchestratorMcpFailure,
+          failureMode: "return" as const,
+          dependencies: [],
+        }),
+        Tool.make("project_read", {
+          parameters: Schema.Struct({ projectId: Schema.String }),
+          success: Schema.Struct({ projectId: Schema.String, name: Schema.String }),
+          failure: OrchestratorMcpFailure,
+          failureMode: "return" as const,
+          dependencies: [],
+        }),
+        Tool.make("thread_read", {
+          parameters: Schema.Struct({ threadId: Schema.String }),
+          success: Schema.Struct({ threadId: Schema.String, projectId: Schema.String }),
+          failure: OrchestratorMcpFailure,
+          failureMode: "return" as const,
+          dependencies: [ThreadManagement.ThreadManagementService],
+        }),
+      );
+
+      const isolationHandlers = McpToolAccess.toLayer(IsolationToolkit, {
+        project_list: McpToolAccess.reads(() =>
+          Effect.succeed({
+            projects: [
+              { id: restrictedProjectId, name: "Corp Secret" },
+              { id: allowedProjectId, name: "Personal" },
+            ],
+          }),
+        ),
+        project_read: McpToolAccess.reads(({ projectId }) =>
+          Effect.succeed({
+            projectId,
+            name: projectId === restrictedProjectId ? "Corp" : "Personal",
+          }),
+        ),
+        thread_read: McpToolAccess.reads(({ threadId }) =>
+          Effect.succeed({ threadId, projectId: restrictedProjectId }),
+        ),
+      });
+
+      const localShells = new Map([
+        [
+          claudeCallerThreadId,
+          {
+            ...liveThreadShell(claudeCallerThreadId),
+            projectId: allowedProjectId,
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          },
+        ],
+        [
+          codexCallerThreadId,
+          {
+            ...liveThreadShell(codexCallerThreadId),
+            projectId: allowedProjectId,
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+        ],
+        [
+          restrictedThreadId,
+          {
+            ...liveThreadShell(restrictedThreadId),
+            projectId: restrictedProjectId,
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+        ],
+      ]);
+
+      const settingsLayer = ServerSettings.ServerSettingsService.layerTest({
+        projectSettingsOverrides: {
+          [restrictedProjectId]: {
+            disallowedProviders: [ProviderDriverKind.make("claudeAgent")],
+          },
+        },
+      });
+      const threadsLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: (id) => Effect.succeed(localShells.get(id) ?? null),
+      });
+      const claudeScope: McpInvocationContext.McpInvocationScope = {
+        environmentId: EnvironmentId.make("environment"),
+        requestNamespace: `provider:${claudeCallerThreadId}`,
+        thread: {
+          threadId: claudeCallerThreadId,
+          providerSessionId: `provider:${claudeCallerThreadId}`,
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 0,
+      };
+      const codexScope: McpInvocationContext.McpInvocationScope = {
+        ...claudeScope,
+        requestNamespace: `provider:${codexCallerThreadId}`,
+        thread: {
+          threadId: codexCallerThreadId,
+          providerSessionId: `provider:${codexCallerThreadId}`,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+      };
+
+      const callAs = <A, E>(
+        scope: McpInvocationContext.McpInvocationScope,
+        run: (
+          built: Effect.Success<typeof IsolationToolkit>,
+        ) => Effect.Effect<A, E, ThreadManagement.ThreadManagementService>,
+      ) =>
+        IsolationToolkit.pipe(
+          Effect.flatMap(run),
+          Effect.provide(
+            Layer.mergeAll(
+              McpToolAccess.HandlersLayer.layer(isolationHandlers).pipe(
+                Layer.provide(Layer.mergeAll(settingsLayer, threadsLayer)),
+              ),
+              Layer.succeed(McpInvocationContext.McpInvocationContext, scope),
+              settingsLayer,
+              threadsLayer,
+            ),
+          ),
+        );
+
+      // Claude thread listing projects only sees allowed projects.
+      const claudeList = yield* callAs(claudeScope, (built) =>
+        built
+          .handle("project_list", {})
+          .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+      );
+      expect(claudeList).toMatchObject({
+        result: { projects: [{ id: allowedProjectId, name: "Personal" }] },
+      });
+
+      // Claude thread cannot read the restricted project by projectId.
+      const claudeReadProject = yield* callAs(claudeScope, (built) =>
+        built
+          .handle("project_read", { projectId: restrictedProjectId })
+          .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+      );
+      expect(claudeReadProject).toMatchObject({
+        result: { code: "capability_denied" },
+      });
+
+      // Claude thread cannot read a thread belonging to the restricted project.
+      const claudeReadThread = yield* callAs(claudeScope, (built) =>
+        built
+          .handle("thread_read", { threadId: restrictedThreadId })
+          .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+      );
+      expect(claudeReadThread).toMatchObject({
+        result: { code: "thread_not_found" },
+      });
+
+      // Codex thread can still list and read the project where only claudeAgent is disallowed.
+      const codexList = yield* callAs(codexScope, (built) =>
+        built
+          .handle("project_list", {})
+          .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+      );
+      expect(codexList).toMatchObject({
+        result: {
+          projects: [
+            { id: restrictedProjectId, name: "Corp Secret" },
+            { id: allowedProjectId, name: "Personal" },
+          ],
+        },
+      });
+    }),
 );

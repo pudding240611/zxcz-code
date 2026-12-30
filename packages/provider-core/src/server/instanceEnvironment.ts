@@ -26,7 +26,24 @@ const providerEnvironmentPrefixes: Readonly<Record<string, readonly string[]>> =
 const providerPrefixes = Object.values(providerEnvironmentPrefixes).flat();
 const credentialName =
   /(?:^|_)(?:TOKEN|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|PASSWORD|CREDENTIALS?)(?:_|$)|PASSWD|APIKEY|AUTHTOKEN/;
-const sensitiveExactNames = new Set(["DATABASE_URL", "PGPASSWORD", "MYSQL_PWD", "REDISCLI_AUTH"]);
+const sensitiveExactNames = new Set([
+  "DATABASE_URL",
+  "PGPASSWORD",
+  "MYSQL_PWD",
+  "REDISCLI_AUTH",
+  "CF_IPCOUNTRY",
+  "CF_CONNECTING_IP",
+  "CF_RAY",
+  "X_FORWARDED_FOR",
+  "X_FORWARDED_HOST",
+  "X_FORWARDED_PROTO",
+  "X_REAL_IP",
+  "TRUE_CLIENT_IP",
+  "ACCEPT_LANGUAGE",
+  "HTTP_ACCEPT_LANGUAGE",
+  "HTTP_X_FORWARDED_FOR",
+  "HTTP_CF_IPCOUNTRY",
+]);
 const cloudCredentialPrefix = /^(?:AWS_|CF_|CLOUDFLARE_|AZURE_|GITHUB_|GH_)/;
 
 // A Claude Code session that launched zxcz Code exports these; a spawned claude inheriting them
@@ -97,10 +114,19 @@ export function scrubProviderHostEnvironment(
 // These are defaults for the launched driver, not a global telemetry policy. Explicit host and
 // instance values win; unknown drivers receive no unrelated vendor variables.
 const providerPrivacyDefaults: Readonly<Record<string, NodeJS.ProcessEnv>> = {
+  antigravity: {
+    DO_NOT_TRACK: "1",
+  },
   claudeAgent: {
     DISABLE_TELEMETRY: "1",
     DISABLE_ERROR_REPORTING: "1",
     CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    DISABLE_AUTOUPDATER: "1",
+    DISABLE_BUG_COMMAND: "1",
+  },
+  codex: {
+    DO_NOT_TRACK: "1",
   },
   grok: { GROK_DISABLE_AUTOUPDATER: "1" },
   muse: { MUSE_NO_AUTO_UPDATE: "1" },

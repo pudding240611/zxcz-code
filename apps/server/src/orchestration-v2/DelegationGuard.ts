@@ -1,7 +1,51 @@
-import type { ThreadId } from "@t3tools/contracts";
+import type { ProviderDriverKind, ThreadId } from "@t3tools/contracts";
 
 export const DEFAULT_DELEGATION_STRIKE_LIMIT = 3;
 export const DEFAULT_DELEGATION_STRIKE_WINDOW_MS = 30 * 60_000;
+
+export type DelegationProviderIsolationResult =
+  | { readonly allowed: true }
+  | {
+      readonly allowed: false;
+      readonly code: "provider_disallowed_for_project";
+      readonly message: string;
+    };
+
+/**
+ * Enforces project-level provider driver isolation for subagent delegation:
+ * - A parent running on a driver disallowed by the target project cannot delegate into it.
+ * - A delegated child cannot run on a driver disallowed by either the target project or the calling project.
+ */
+export function evaluateDelegationProviderIsolation(input: {
+  readonly parentDriver: ProviderDriverKind | undefined;
+  readonly childDriver: ProviderDriverKind | undefined;
+  readonly parentProjectDisallowed: ReadonlySet<ProviderDriverKind>;
+  readonly targetProjectDisallowed: ReadonlySet<ProviderDriverKind>;
+}): DelegationProviderIsolationResult {
+  const { parentDriver, childDriver, parentProjectDisallowed, targetProjectDisallowed } = input;
+  if (parentDriver !== undefined && targetProjectDisallowed.has(parentDriver)) {
+    return {
+      allowed: false,
+      code: "provider_disallowed_for_project",
+      message: `Provider driver '${parentDriver}' is not permitted to delegate tasks to the target project.`,
+    };
+  }
+  if (childDriver !== undefined && targetProjectDisallowed.has(childDriver)) {
+    return {
+      allowed: false,
+      code: "provider_disallowed_for_project",
+      message: `Provider driver '${childDriver}' is not permitted for the target project.`,
+    };
+  }
+  if (childDriver !== undefined && parentProjectDisallowed.has(childDriver)) {
+    return {
+      allowed: false,
+      code: "provider_disallowed_for_project",
+      message: `Provider driver '${childDriver}' is not permitted for the calling project.`,
+    };
+  }
+  return { allowed: true };
+}
 
 type DelegationWaitCycleResult =
   | { readonly detected: false }

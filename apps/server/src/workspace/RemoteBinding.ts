@@ -3,7 +3,9 @@ import * as NodeCrypto from "node:crypto";
 import {
   DEFAULT_ENVIRONMENT_PROFILE,
   EnvironmentProfileId,
+  isProviderDriverKind,
   normalizeRepositoryIdentity,
+  ProviderDriverKind,
   type ProjectId,
   type RunId,
   type ThreadId,
@@ -61,6 +63,8 @@ const bindingSchema = Schema.Struct({
   profileId: Schema.optional(EnvironmentProfileId),
   /** Optional repository fingerprint (normalized to `host/owner/repo`) for repo-scoped roaming. */
   repositoryIdentity: Schema.optional(Schema.String),
+  /** Optional provider drivers blocked from accessing or running against this project. */
+  disallowedProviders: Schema.optional(Schema.Array(ProviderDriverKind)),
 });
 export type RemoteBinding = typeof bindingSchema.Type;
 
@@ -227,6 +231,36 @@ export function resolveBindingRepositoryIdentity(
     normalizeRepositoryIdentity(binding?.repositoryIdentity) ??
     normalizeRepositoryIdentity(fallbackRepositoryIdentity)
   );
+}
+
+/**
+ * Extracts disallowed provider drivers declared on a project's remote binding entry.
+ * Reads normalized bindings first, and falls back to raw array entries so a malformed
+ * sibling field cannot silently weaken provider isolation.
+ */
+export function extractBindingDisallowedProviders(
+  projects: Readonly<Record<string, unknown>> | undefined,
+  projectId: ProjectId | null | undefined,
+): ReadonlyArray<ProviderDriverKind> {
+  if (projects === undefined || projectId === null || projectId === undefined) return [];
+  if (!Object.hasOwn(projects, projectId)) return [];
+  const rawEntry = projects[projectId];
+  const binding = normalizedBinding(rawEntry);
+  if (binding?.disallowedProviders !== undefined) {
+    return binding.disallowedProviders;
+  }
+  if (rawEntry === null || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+    return [];
+  }
+  const rawList = (rawEntry as { readonly disallowedProviders?: unknown }).disallowedProviders;
+  if (!Array.isArray(rawList)) return [];
+  const result: Array<ProviderDriverKind> = [];
+  for (const item of rawList) {
+    if (typeof item === "string" && isProviderDriverKind(item)) {
+      result.push(ProviderDriverKind.make(item));
+    }
+  }
+  return result;
 }
 
 export function delegateTargetDigest(

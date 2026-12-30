@@ -409,9 +409,14 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
       environment: withProviderPrivacyDefaults("claudeAgent", { HOME: "/Users/fixture" }),
       sdkSettings: { env: { DISABLE_TELEMETRY: "" } },
     });
-    assert.include(options.env, { DISABLE_TELEMETRY: "1", HOME: "/Users/fixture" });
+    assert.include(options.env, {
+      DISABLE_TELEMETRY: "1",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      DISABLE_AUTOUPDATER: "1",
+      DISABLE_BUG_COMMAND: "1",
+      HOME: "/Users/fixture",
+    });
     assert.deepInclude(options.settings, { fastMode: true, env: { DISABLE_TELEMETRY: "" } });
-    assert.isUndefined(options.env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC);
   });
 
   it.each([
@@ -3730,8 +3735,10 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
         DISABLE_TELEMETRY: "1",
         DISABLE_ERROR_REPORTING: "1",
         CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        DISABLE_AUTOUPDATER: "1",
+        DISABLE_BUG_COMMAND: "1",
       });
-      assert.isUndefined(cli.spawns[0]?.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC);
       const spawned = JSON.stringify(cli.spawns);
       assert.notInclude(spawned, "--title");
       assert.notInclude(spawned, "--mcp-config");

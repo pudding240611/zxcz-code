@@ -3,6 +3,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
   ProjectId,
+  ProviderDriverKind,
   type MemorySearchResult,
   type MemorySaveInput,
   type ServerSettings as ServerSettingsType,
@@ -1218,6 +1219,111 @@ describe("CrossProjectMemory", () => {
           assert.equal(legacyReadable.memories[0]?.title, "Legacy untagged work note");
           const legacyById = yield* bank.get({ id: legacyReadable.memories[0]!.id });
           assert.equal(legacyById.title, "Legacy untagged work note");
+        }).pipe(
+          Effect.provide(
+            CrossProjectMemory.layer.pipe(
+              Layer.provideMerge(database),
+              Layer.provide(settingsLayer),
+              Layer.provide(NodeCrypto.layer),
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "hard-filters project memories during recall when the calling provider driver is in disallowedProviders",
+    () =>
+      Effect.gen(function* () {
+        const database = Layer.effectDiscard(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`PRAGMA foreign_keys = ON`;
+            yield* runMigrations();
+            yield* insertProject(projectId);
+          }),
+        ).pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })));
+        const claude = ProviderDriverKind.make("claudeAgent");
+        const codex = ProviderDriverKind.make("codex");
+        const settingsLayer = ServerSettings.ServerSettingsService.layerTest({
+          projectSettingsOverrides: {
+            [projectId]: {
+              disallowedProviders: [claude],
+            },
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+          yield* bank.setPolicy({
+            scope: "environment",
+            expectedRevision: 0,
+            patch: { agentsEnabled: true, strictProjectIsolation: false },
+          });
+          yield* bank.setPolicy({
+            scope: "project",
+            projectId,
+            expectedRevision: 0,
+            patch: { recallMode: "project-and-global", allowAgentWrites: true },
+          });
+          yield* bank.save(
+            {
+              scope: "project",
+              projectId,
+              kind: "convention",
+              title: "Corp internal deployment rule",
+              content: "Always run internal-audit before deploying corp billing service.",
+              pinned: true,
+            },
+            "user",
+          );
+          yield* bank.save(
+            {
+              scope: "project",
+              projectId,
+              kind: "lesson",
+              title: "Corp internal audit lesson",
+              content: "Internal-audit checks corp billing schema.",
+            },
+            "user",
+          );
+
+          // Claude driver must recall nothing from the restricted project.
+          const claudeSearch = yield* bank.searchForAgent(
+            { projectId, recallMode: "project-and-global", providerDriver: claude },
+            "internal-audit billing",
+          );
+          assert.isEmpty(claudeSearch);
+
+          const claudeDigest = yield* bank.buildPromptDigest(
+            { projectId, recallMode: "project-and-global", providerDriver: claude },
+            { query: "internal-audit billing", byteBudget: 2_048 },
+          );
+          assert.equal(claudeDigest.bytes, 0);
+          assert.notInclude(claudeDigest.text, "Corp internal deployment rule");
+
+          const claudeLessons = yield* bank.selectLessonRefs(projectId, "internal-audit billing", {
+            providerDriver: claude,
+          });
+          assert.isEmpty(claudeLessons.memoryIds);
+
+          // Codex driver is not disallowed and still recalls the project's memories.
+          const codexSearch = yield* bank.searchForAgent(
+            { projectId, recallMode: "project-and-global", providerDriver: codex },
+            "internal-audit billing",
+          );
+          assert.isAbove(codexSearch.length, 0);
+
+          const codexDigest = yield* bank.buildPromptDigest(
+            { projectId, recallMode: "project-and-global", providerDriver: codex },
+            { query: "internal-audit billing", byteBudget: 2_048 },
+          );
+          assert.include(codexDigest.text, "Corp internal deployment rule");
+
+          const codexLessons = yield* bank.selectLessonRefs(projectId, "internal-audit billing", {
+            providerDriver: codex,
+          });
+          assert.equal(codexLessons.memoryIds.length, 1);
         }).pipe(
           Effect.provide(
             CrossProjectMemory.layer.pipe(
