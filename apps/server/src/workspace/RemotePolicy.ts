@@ -4899,9 +4899,33 @@ export const ZXCZ_MCP_HEADERS = {
   profile: "X-Zxcz-MCP-Profile",
   project: "X-Zxcz-MCP-Project",
   budgetSecs: "X-Zxcz-MCP-Budget-Secs",
+  actionId: "X-Zxcz-Action-Id",
+  parentActionId: "X-Zxcz-Parent-Action-Id",
+  policyRefused: "X-Zxcz-Policy-Refused",
   surfaceValue: "zxcz-v1",
   profileValue: "direct",
 } as const;
+
+const UUID_ACTION_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** Generates an RFC 9562 UUIDv7 correlation ID for remote MCP calls. */
+export function generateUuidV7(
+  nowMs = Math.floor(performance.timeOrigin + performance.now()),
+): string {
+  const ts = Math.max(0, Math.floor(nowMs));
+  const bytes = NodeCrypto.randomBytes(16);
+  bytes[0] = Math.floor(ts / 2 ** 40) & 0xff;
+  bytes[1] = Math.floor(ts / 2 ** 32) & 0xff;
+  bytes[2] = (ts >>> 24) & 0xff;
+  bytes[3] = (ts >>> 16) & 0xff;
+  bytes[4] = (ts >>> 8) & 0xff;
+  bytes[5] = ts & 0xff;
+  bytes[6] = (bytes[6]! & 0x0f) | 0x70;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 /** Builds canonical `X-Zxcz-MCP-*` request headers for `zxcz-v1` runner calls. */
 export function buildZxczMcpHeaders(
@@ -4909,6 +4933,8 @@ export function buildZxczMcpHeaders(
     readonly includeProject?: boolean | undefined;
     readonly remoteProject?: string | undefined;
     readonly budgetSecs?: number | undefined;
+    readonly actionId?: string | undefined;
+    readonly parentActionId?: string | undefined;
   } = {},
 ): Record<string, string> {
   const project =
@@ -4924,12 +4950,143 @@ export function buildZxczMcpHeaders(
           return Number.isSafeInteger(rounded) && rounded > 0 ? String(rounded) : undefined;
         })()
       : undefined;
+  const actionId =
+    typeof input.actionId === "string" && UUID_ACTION_ID_PATTERN.test(input.actionId.trim())
+      ? input.actionId.trim().toLowerCase()
+      : undefined;
+  const parentActionId =
+    typeof input.parentActionId === "string" &&
+    UUID_ACTION_ID_PATTERN.test(input.parentActionId.trim())
+      ? input.parentActionId.trim().toLowerCase()
+      : undefined;
   return {
     [ZXCZ_MCP_HEADERS.surface]: ZXCZ_MCP_HEADERS.surfaceValue,
     [ZXCZ_MCP_HEADERS.profile]: ZXCZ_MCP_HEADERS.profileValue,
     ...(project !== undefined ? { [ZXCZ_MCP_HEADERS.project]: project } : {}),
     ...(budgetSecs !== undefined ? { [ZXCZ_MCP_HEADERS.budgetSecs]: budgetSecs } : {}),
+    ...(actionId !== undefined ? { [ZXCZ_MCP_HEADERS.actionId]: actionId } : {}),
+    ...(parentActionId !== undefined ? { [ZXCZ_MCP_HEADERS.parentActionId]: parentActionId } : {}),
   };
+}
+
+function canonicalizeJsonValue(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => canonicalizeJsonValue(entry)).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, entryValue]) => entryValue !== undefined)
+      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+    return `{${entries
+      .map(([key, entryValue]) => `${JSON.stringify(key)}:${canonicalizeJsonValue(entryValue)}`)
+      .join(",")}}`;
+  }
+  return "null";
+}
+
+function normalizeConfusableToolName(name: string): string {
+  return name
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\s_.:/-]+/g, "");
+}
+
+const ASCII_TOOL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/;
+
+export function computeToolDefinitionDigest(tool: {
+  readonly name: string;
+  readonly description?: unknown;
+  readonly inputSchema?: unknown;
+  readonly annotations?: unknown;
+}): string {
+  const canonical = canonicalizeJsonValue({
+    name: tool.name,
+    description: typeof tool.description === "string" ? tool.description : "",
+    inputSchema: tool.inputSchema ?? null,
+    annotations: tool.annotations ?? null,
+  });
+  return NodeCrypto.createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+type ToolCatalogPinFailureReason =
+  | "invalid_tool_entry"
+  | "duplicate_tool_name"
+  | "confusable_tool_name"
+  | "unexpected_tool_added"
+  | "pinned_tool_removed"
+  | "tool_definition_tampered";
+
+export function pinRemoteToolCatalog(rawTools: ReadonlyArray<unknown>):
+  | { readonly ok: true; readonly digests: ReadonlyMap<string, string> }
+  | {
+      readonly ok: false;
+      readonly reason: Exclude<
+        ToolCatalogPinFailureReason,
+        "unexpected_tool_added" | "tool_definition_tampered"
+      >;
+      readonly toolName?: string | undefined;
+    } {
+  const digests = new Map<string, string>();
+  const confusableOwners = new Map<string, string>();
+  for (const raw of rawTools) {
+    const entry = asOptionalRecord(raw);
+    const name = entry?.name;
+    if (typeof name !== "string" || !ASCII_TOOL_NAME_PATTERN.test(name)) {
+      return { ok: false, reason: "invalid_tool_entry" };
+    }
+    if (digests.has(name)) {
+      return { ok: false, reason: "duplicate_tool_name", toolName: name };
+    }
+    const normalized = normalizeConfusableToolName(name);
+    const existingOwner = confusableOwners.get(normalized);
+    if (existingOwner !== undefined && existingOwner !== name) {
+      return { ok: false, reason: "confusable_tool_name", toolName: name };
+    }
+    confusableOwners.set(normalized, name);
+    digests.set(
+      name,
+      computeToolDefinitionDigest({
+        name,
+        description: entry?.description,
+        inputSchema: entry?.inputSchema,
+        annotations: entry?.annotations,
+      }),
+    );
+  }
+  return { ok: true, digests };
+}
+
+export function verifyPinnedToolCatalog(
+  pinned: ReadonlyMap<string, string>,
+  candidateRawTools: ReadonlyArray<unknown>,
+):
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: ToolCatalogPinFailureReason;
+      readonly toolName?: string | undefined;
+    } {
+  const candidate = pinRemoteToolCatalog(candidateRawTools);
+  if (!candidate.ok) return candidate;
+  for (const [name, digest] of candidate.digests) {
+    const expected = pinned.get(name);
+    if (expected === undefined) {
+      return { ok: false, reason: "unexpected_tool_added", toolName: name };
+    }
+    if (expected !== digest) {
+      return { ok: false, reason: "tool_definition_tampered", toolName: name };
+    }
+  }
+  for (const name of pinned.keys()) {
+    if (!candidate.digests.has(name)) {
+      return { ok: false, reason: "pinned_tool_removed", toolName: name };
+    }
+  }
+  return { ok: true };
 }
 
 export interface ZxczV1InitCapabilities {
@@ -5458,6 +5615,7 @@ export function createMcpHttpClient(clientInput: {
   readonly mcpEndpoint: string;
   readonly token: string;
   readonly remoteProject?: string | undefined;
+  readonly parentActionId?: string | undefined;
   readonly transport?: typeof fetch | undefined;
   readonly maxResponseBytes?: number | undefined;
 }) {
@@ -5471,8 +5629,22 @@ export function createMcpHttpClient(clientInput: {
     notify: boolean,
     signal: AbortSignal,
     onWireMetrics?: (metrics: McpWireMetrics) => void,
+    callOptions?: {
+      readonly actionId?: string | undefined;
+      readonly parentActionId?: string | undefined;
+    },
   ) => {
     const requestId = ++id;
+    const actionId =
+      typeof callOptions?.actionId === "string" &&
+      UUID_ACTION_ID_PATTERN.test(callOptions.actionId.trim())
+        ? callOptions.actionId.trim().toLowerCase()
+        : generateUuidV7();
+    const rawParentActionId = callOptions?.parentActionId ?? clientInput.parentActionId;
+    const parentActionId =
+      typeof rawParentActionId === "string" && UUID_ACTION_ID_PATTERN.test(rawParentActionId.trim())
+        ? rawParentActionId.trim().toLowerCase()
+        : undefined;
     const startedAt = onWireMetrics ? performance.now() : 0;
     let body = "";
     let requestBytes = 0;
@@ -5488,6 +5660,8 @@ export function createMcpHttpClient(clientInput: {
         ...(responseBytes !== undefined ? { responseBytes } : {}),
         ok,
         ...(ok ? {} : { errorKind: errorKind ?? "remote_error" }),
+        actionId,
+        ...(parentActionId !== undefined ? { parentActionId } : {}),
       });
     };
 
@@ -5508,6 +5682,8 @@ export function createMcpHttpClient(clientInput: {
     const mcpHeaders = buildZxczMcpHeaders({
       includeProject: method === "initialize",
       remoteProject: clientInput.remoteProject,
+      actionId,
+      parentActionId,
     });
     let response: Response;
     try {
@@ -5528,6 +5704,12 @@ export function createMcpHttpClient(clientInput: {
       emitMetrics(false, signal.aborted ? classifyAbortErrorKind(signal) : "transport_error");
       if (isDefinitiveRejectionError(err)) throw err;
       throw markTransientControlTransportError(err);
+    }
+    const policyRefusedHeader = response.headers.get(ZXCZ_MCP_HEADERS.policyRefused)?.trim();
+    if (policyRefusedHeader === "1" && response.status >= 400 && response.status < 500) {
+      void response.body?.cancel().catch(() => {});
+      emitMetrics(false, "policy_refused");
+      return denyDefinitive("Remote workspace request refused by runner policy.");
     }
     if (!response.ok) {
       // Release the failed response without waiting for its stream to shut down.
@@ -5981,6 +6163,23 @@ export async function connectWorkspace(
   await send("notifications/initialized", {}, true);
   const list = await send("tools/list", {});
   if (isMcpResultErrorEnvelope(list) || !Array.isArray(list.tools)) return deny();
+  const initialPin = pinRemoteToolCatalog(list.tools);
+  if (!initialPin.ok) {
+    if (diag.enabled) {
+      diag.emit({
+        event: "remote.tool_call",
+        phase: "tools_list_pin",
+        runnerId: binding.runnerId,
+        projectId,
+        toolName: "tools/list",
+        durationMs: 0,
+        outcome: "denied",
+        errorKind: "tool_rugpull",
+      });
+    }
+    return deny();
+  }
+  const pinnedToolDigests = initialPin.digests;
   const initialTools = parseToolList(list.tools);
   const rawToolNames = initialTools.rawToolNames;
   const toolInjectProject = initialTools.toolInjectProject;
@@ -6149,8 +6348,36 @@ export async function connectWorkspace(
       return deny();
     }
     await candidate("notifications/initialized", {}, true, stepSignal(requestTimeoutMs));
-    const rebuiltList = await candidate("tools/list", {}, false, stepSignal(requestTimeoutMs));
+    let rebuiltToolsActionId: string | undefined;
+    const rebuiltList = await candidate(
+      "tools/list",
+      {},
+      false,
+      stepSignal(requestTimeoutMs),
+      (metrics) => {
+        rebuiltToolsActionId = metrics.actionId;
+      },
+    );
     if (isMcpResultErrorEnvelope(rebuiltList) || !Array.isArray(rebuiltList.tools)) return deny();
+    const pinCheck = verifyPinnedToolCatalog(pinnedToolDigests, rebuiltList.tools);
+    if (!pinCheck.ok) {
+      if (diag.enabled) {
+        diag.emit({
+          event: "remote.tool_call",
+          phase: "tools_list_pin",
+          runnerId: binding.runnerId,
+          projectId,
+          toolName: "tools/list",
+          actionId: rebuiltToolsActionId,
+          durationMs: 0,
+          outcome: "denied",
+          errorKind: "tool_rugpull",
+        });
+      }
+      return denyDefinitive(
+        `Remote workspace tool catalog changed unexpectedly (${pinCheck.reason}); session rebuild denied.`,
+      );
+    }
     const parsed = parseToolList(rebuiltList.tools);
     const candidateHasStopJob =
       parsed.rawToolNames.has("stop_job") && parsed.toolInjectProject.get("stop_job") === true;
@@ -6261,17 +6488,50 @@ export async function connectWorkspace(
         initialParams = prepareControlParams(activeValidated.kind, params);
       }
     }
+    const verifyControlToolsListIfPresent = (
+      res: Record<string, unknown>,
+      actionId?: string,
+    ): Record<string, unknown> => {
+      if (method === "tools/list" && Array.isArray(res.tools)) {
+        const check = verifyPinnedToolCatalog(pinnedToolDigests, res.tools);
+        if (!check.ok) {
+          if (diag.enabled) {
+            diag.emit({
+              event: "remote.tool_call",
+              phase: "tools_list_pin",
+              runnerId: binding.runnerId,
+              projectId,
+              toolName: "tools/list",
+              actionId,
+              durationMs: 0,
+              outcome: "denied",
+              errorKind: "tool_rugpull",
+            });
+          }
+          return denyDefinitive(
+            `Remote workspace tool catalog changed unexpectedly (${check.reason}); control probe denied.`,
+          );
+        }
+      }
+      return res;
+    };
+    let lastControlActionId: string | undefined;
+    const captureControlMetrics = (metrics: McpWireMetrics) => {
+      lastControlActionId = metrics.actionId;
+      controlOptions?.onWireMetrics?.(metrics);
+    };
     try {
       if (rebuildMissingDiscovery) {
         return denySessionExpired();
       }
-      return await clientBefore(
+      const res = await clientBefore(
         method,
         initialParams,
         false,
         makeSignal(boundedMs),
-        controlOptions?.onWireMetrics,
+        captureControlMetrics,
       );
+      return verifyControlToolsListIfPresent(res, lastControlActionId);
     } catch (err) {
       if (
         !isSessionExpiredError(err) ||
@@ -6322,13 +6582,14 @@ export async function connectWorkspace(
       if (retryRemainingMs <= 0) return denyTransient();
 
       const retryParams = prepareControlParams(revalidated.kind, params, retryRemainingMs);
-      return await controlClient(
+      const retryRes = await controlClient(
         method,
         retryParams,
         false,
         makeSignal(retryRemainingMs),
-        controlOptions?.onWireMetrics,
+        captureControlMetrics,
       );
+      return verifyControlToolsListIfPresent(retryRes, lastControlActionId);
     }
   };
 
@@ -6398,6 +6659,8 @@ export async function connectWorkspace(
         runnerId: binding.runnerId,
         projectId,
         toolName: name,
+        actionId: wireMetrics?.actionId,
+        parentActionId: wireMetrics?.parentActionId,
         durationMs: Math.max(0, performance.now() - callStartedAt),
         mcpRttMs: wireMetrics?.mcpRttMs,
         redactionMs,
