@@ -417,7 +417,13 @@ describe("prepareTurnAttachments", () => {
       expect(mocks.upload).toHaveBeenCalledWith(
         fileBackedImage.fileUri,
         "https://environment.example/api/attachments/upload/signed",
-        expect.objectContaining({ headers: { "Content-Type": "image/png" } }),
+        expect.objectContaining({
+          headers: {
+            "Content-Type": "image/png",
+            "User-Agent": "zxcz-client",
+            "Accept-Language": "en-US",
+          },
+        }),
       );
       expect(mocks.readBase64).not.toHaveBeenCalled();
       expect(mocks.writeFile).not.toHaveBeenCalled();
@@ -446,7 +452,13 @@ describe("prepareTurnAttachments", () => {
       expect(mocks.upload).toHaveBeenCalledWith(
         "file:///documents/photo.png",
         "https://environment.example/api/attachments/upload/signed",
-        expect.objectContaining({ headers: { "Content-Type": "image/png" } }),
+        expect.objectContaining({
+          headers: {
+            "Content-Type": "image/png",
+            "User-Agent": "zxcz-client",
+            "Accept-Language": "en-US",
+          },
+        }),
       );
       expect(prepared.status).toBe("ready");
       if (prepared.status !== "ready") return;
@@ -513,7 +525,11 @@ describe("prepareTurnAttachments", () => {
         expect.objectContaining({
           httpMethod: "POST",
           uploadType: 0,
-          headers: { "Content-Type": "application/pdf" },
+          headers: {
+            "Content-Type": "application/pdf",
+            "User-Agent": "zxcz-client",
+            "Accept-Language": "en-US",
+          },
         }),
       );
       expect(prepared.status).toBe("ready");
@@ -691,7 +707,13 @@ describe("prepareTurnAttachments", () => {
       expect(mocks.upload).toHaveBeenCalledWith(
         "file:///cache/t3-upload-uuid",
         "https://environment.example/api/attachments/upload/signed",
-        expect.objectContaining({ headers: { "Content-Type": "image/png" } }),
+        expect.objectContaining({
+          headers: {
+            "Content-Type": "image/png",
+            "User-Agent": "zxcz-client",
+            "Accept-Language": "en-US",
+          },
+        }),
       );
       expect(mocks.deleteFile).toHaveBeenCalledExactlyOnceWith("file:///cache/t3-upload-uuid");
       expect(prepared.status).toBe("ready");

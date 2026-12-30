@@ -77,6 +77,9 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         case "jpg", "jpeg": return "image/jpeg"
         case "webp": return "image/webp"
         case "gif": return "image/gif"
+        case "heic": return "image/heic"
+        case "heif": return "image/heif"
+        case "tif", "tiff": return "image/tiff"
         default: return nil
         }
     }
@@ -155,8 +158,11 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
     }
 
     #if canImport(ImageIO) && canImport(CoreGraphics)
-    /// Re-exports image bytes through CGImageSource + CGImageDestination to strip all EXIF/GPS/TIFF/IPTC/XMP/PNG text metadata
-    /// and bake EXIF orientation into the pixel buffer, even when no resizing or compression is needed.
+    private static let maxSanitizedPixelEdge = 8192
+
+    /// Re-exports image bytes through CGImageSourceCreateThumbnailAtIndex(withTransform) -> sRGB CGContext -> CGImageDestination
+    /// to strip all EXIF/GPS/TIFF/IPTC/XMP/ICC/HDRGainMap auxiliary data and bake orientation without using
+    /// CGImageDestinationCopyImageSource (avoiding Apple FB13285956 crashes).
     static func sanitizeImageData(
         _ data: Data,
         mimeType: String,
@@ -180,18 +186,35 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         }
 
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let orientation = (props?[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
-        guard let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        let pixelWidth = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let pixelHeight = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let maxSourceEdge = max(pixelWidth, pixelHeight)
+
+        var thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if maxSourceEdge > 0 {
+            thumbnailOptions[kCGImageSourceThumbnailMaxPixelSize] = min(maxSourceEdge, maxSanitizedPixelEdge)
+        }
+        guard let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
             return nil
         }
-        let oriented = bakeOrientation(decoded, orientation: orientation) ?? decoded
+
+        let isHeif = normalizedMime == "image/heic" || normalizedMime == "image/heif"
+        let isJpeg = normalizedMime == "image/jpeg" || normalizedMime == "image/jpg" || isHeif
+
+        guard let srgbImage = redrawIntoSRGB(decoded, opaqueWhiteMatte: isJpeg) else {
+            return nil
+        }
 
         let shouldCompress = data.count > imageCompressionThresholdBytes
-        if normalizedMime == "image/jpeg" || normalizedMime == "image/jpg" {
+        if isJpeg {
             let qualities: [Double] = shouldCompress ? [0.82, 0.68, 0.52] : [0.90, 0.78, 0.64]
             var fallback: Data?
             for quality in qualities {
-                if let encoded = encodeCGImage(oriented, uti: "public.jpeg", quality: quality) {
+                if let encoded = encodeCGImage(srgbImage, uti: "public.jpeg", quality: quality) {
                     if encoded.count <= maxBytes {
                         return (encoded, "image/jpeg")
                     }
@@ -202,26 +225,27 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         }
 
         if normalizedMime == "image/gif" {
-            guard let encoded = encodeCGImage(oriented, uti: "com.compuserve.gif", quality: nil) else {
+            guard let encoded = encodeCGImage(srgbImage, uti: "com.compuserve.gif", quality: nil) else {
                 return nil
             }
             return (encoded, "image/gif")
         }
 
         if normalizedMime == "image/webp" {
-            if let encoded = encodeCGImage(oriented, uti: "org.webmproject.webp", quality: 0.90),
+            if let encoded = encodeCGImage(srgbImage, uti: "org.webmproject.webp", quality: 0.90),
                encoded.count <= maxBytes {
                 return (encoded, "image/webp")
             }
             // Fall through to clean PNG/JPEG export when WebP encoding is unavailable on this host.
         }
 
-        if let png = encodeCGImage(oriented, uti: "public.png", quality: nil) {
+        if let png = encodeCGImage(srgbImage, uti: "public.png", quality: nil) {
             if png.count <= imageCompressionThresholdBytes {
                 return (png, "image/png")
             }
+            let opaqueForJpeg = redrawIntoSRGB(decoded, opaqueWhiteMatte: true) ?? srgbImage
             for quality in [0.82, 0.68, 0.52] {
-                if let jpeg = encodeCGImage(oriented, uti: "public.jpeg", quality: quality),
+                if let jpeg = encodeCGImage(opaqueForJpeg, uti: "public.jpeg", quality: quality),
                    jpeg.count < png.count && jpeg.count <= maxBytes {
                     return (jpeg, "image/jpeg")
                 }
@@ -250,7 +274,8 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
             CGImageDestinationSetProperties(dest, safeContainer as CFDictionary)
         }
         for idx in 0..<frameCount {
-            guard let frame = CGImageSourceCreateImageAtIndex(source, idx, nil) else {
+            guard let frame = CGImageSourceCreateImageAtIndex(source, idx, nil),
+                  let srgbFrame = redrawIntoSRGB(frame, opaqueWhiteMatte: false) else {
                 return nil
             }
             var safeGif: [CFString: Any] = [:]
@@ -266,7 +291,7 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
             let props: CFDictionary? = safeGif.isEmpty
                 ? nil
                 : ([kCGImagePropertyGIFDictionary: safeGif] as CFDictionary)
-            CGImageDestinationAddImage(dest, frame, props)
+            CGImageDestinationAddImage(dest, srgbFrame, props)
         }
         guard CGImageDestinationFinalize(dest), outData.length > 0 else {
             return nil
@@ -289,47 +314,32 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         return outData as Data
     }
 
-    private static func bakeOrientation(_ image: CGImage, orientation: UInt32) -> CGImage? {
-        guard orientation >= 2 && orientation <= 8 else { return image }
-        let srcW = image.width
-        let srcH = image.height
-        let swapAxes = orientation >= 5 && orientation <= 8
-        let dstW = swapAxes ? srcH : srcW
-        let dstH = swapAxes ? srcW : srcH
-        let colorSpace = (image.colorSpace?.model == .rgb ? image.colorSpace : nil)
-            ?? CGColorSpaceCreateDeviceRGB()
+    /// Redraws decoded pixels into a clean 8-bit sRGB bitmap context, stripping wide-gamut/monitor ICC profiles
+    /// and ensuring no source metadata or auxiliary gain maps can survive.
+    private static func redrawIntoSRGB(_ image: CGImage, opaqueWhiteMatte: Bool) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let alphaInfo: CGImageAlphaInfo = opaqueWhiteMatte ? .noneSkipLast : .premultipliedLast
         guard let ctx = CGContext(
             data: nil,
-            width: dstW,
-            height: dstH,
+            width: width,
+            height: height,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            space: srgb,
+            bitmapInfo: alphaInfo.rawValue
         ) else {
             return nil
         }
-        let transform: CGAffineTransform
-        switch orientation {
-        case 2:
-            transform = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: CGFloat(dstW), ty: 0)
-        case 3:
-            transform = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: CGFloat(dstW), ty: CGFloat(dstH))
-        case 4:
-            transform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: CGFloat(dstH))
-        case 5:
-            transform = CGAffineTransform(a: 0, b: -1, c: -1, d: 0, tx: CGFloat(dstW), ty: CGFloat(dstH))
-        case 6:
-            transform = CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: CGFloat(dstH))
-        case 7:
-            transform = CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0)
-        case 8:
-            transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: CGFloat(dstW), ty: 0)
-        default:
-            transform = .identity
+        ctx.interpolationQuality = .high
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        if opaqueWhiteMatte {
+            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            ctx.fill(rect)
         }
-        ctx.concatenate(transform)
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: srcW, height: srcH))
+        ctx.draw(image, in: rect)
         return ctx.makeImage()
     }
     #endif
@@ -433,7 +443,7 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
         guard url.isFileURL,
               let mime = mimeType(forExtension: url.pathExtension) else {
-            return .failure(.init(name: name, reason: "unsupported image format (use PNG, JPEG, WebP, or GIF)"))
+            return .failure(.init(name: name, reason: "unsupported image format (use PNG, JPEG, WebP, GIF, HEIC, HEIF, or TIFF)"))
         }
         if let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) {
             if values.isRegularFile == false {

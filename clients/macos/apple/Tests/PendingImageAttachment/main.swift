@@ -11,9 +11,9 @@ private func makeTestImageData(
     width: Int,
     height: Int,
     uti: String,
+    colorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB(),
     properties: [CFString: Any]? = nil
 ) -> Data {
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
     let ctx = CGContext(
         data: nil,
         width: width,
@@ -141,6 +141,73 @@ private func check() async throws {
         precondition(outOrientation == nil || outOrientation == 1, "Orientation must be baked into pixels")
         let outImg = CGImageSourceCreateImageAtIndex(outSrc, 0, nil)!
         precondition(outImg.width == 4 && outImg.height == 8, "Orientation 6 (90 CW) must swap 8x4 to 4x8")
+    }
+
+    // 4a-1. HEIC, HEIF, and TIFF map to image MIME types (never bypassing sanitization as .file),
+    // strip EXIF/GPS, and normalize Display P3 images into sRGB.
+    precondition(PendingImageAttachment.mimeType(forExtension: "heic") == "image/heic")
+    precondition(PendingImageAttachment.mimeType(forExtension: "HEIF") == "image/heif")
+    precondition(PendingImageAttachment.mimeType(forExtension: "tiff") == "image/tiff")
+    precondition(PendingImageAttachment.mimeType(forExtension: "tif") == "image/tiff")
+
+    do {
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let tiffUrl = tempDir.appendingPathComponent("scan.tiff")
+        let tiffWithMeta = makeTestImageData(
+            width: 6,
+            height: 4,
+            uti: "public.tiff",
+            colorSpace: p3,
+            properties: [
+                kCGImagePropertyGPSDictionary: [
+                    kCGImagePropertyGPSLatitude: 37.7749,
+                    kCGImagePropertyGPSLatitudeRef: "N",
+                ],
+                kCGImagePropertyTIFFDictionary: [
+                    kCGImagePropertyTIFFMake: "Apple",
+                    kCGImagePropertyTIFFHostComputer: "Secret-Mac",
+                ],
+            ]
+        )
+        try tiffWithMeta.write(to: tiffUrl)
+        let importedTiff = try PendingImageAttachment.importAnyFileURL(tiffUrl).get()
+        precondition(importedTiff.kind == .image, "TIFF must import as .image, not .file")
+        precondition(importedTiff.mimeType == "image/png" || importedTiff.mimeType == "image/jpeg")
+        let tiffOutSrc = CGImageSourceCreateWithData(importedTiff.data as CFData, nil)!
+        let tiffOutProps = (CGImageSourceCopyPropertiesAtIndex(tiffOutSrc, 0, nil) as? [CFString: Any]) ?? [:]
+        precondition(tiffOutProps[kCGImagePropertyGPSDictionary] == nil, "TIFF GPS must be stripped")
+        let tiffOutImg = CGImageSourceCreateImageAtIndex(tiffOutSrc, 0, nil)!
+        precondition(tiffOutImg.colorSpace?.name != CGColorSpace.displayP3, "Display P3 ICC must be normalized to sRGB")
+
+        // Synthesize a HEIC when the host ImageIO supports public.heic encoding (macOS 15+).
+        let heicProbe = NSMutableData()
+        if CGImageDestinationCreateWithData(heicProbe, "public.heic" as CFString, 1, nil) != nil {
+            let heicUrl = tempDir.appendingPathComponent("IMG_9999.HEIC")
+            let heicWithMeta = makeTestImageData(
+                width: 8,
+                height: 6,
+                uti: "public.heic",
+                colorSpace: p3,
+                properties: [
+                    kCGImagePropertyGPSDictionary: [
+                        kCGImagePropertyGPSLatitude: 35.6762,
+                        kCGImagePropertyGPSLatitudeRef: "N",
+                    ],
+                    kCGImagePropertyExifDictionary: [
+                        kCGImagePropertyExifUserComment: "HEIC private GPS",
+                    ],
+                ]
+            )
+            try heicWithMeta.write(to: heicUrl)
+            let importedHeic = try PendingImageAttachment.importAnyFileURL(heicUrl).get()
+            precondition(importedHeic.kind == .image, "HEIC must import as .image, not .file")
+            precondition(importedHeic.mimeType == "image/jpeg", "HEIC must re-encode to JPEG")
+            let heicOutSrc = CGImageSourceCreateWithData(importedHeic.data as CFData, nil)!
+            let heicOutProps = (CGImageSourceCopyPropertiesAtIndex(heicOutSrc, 0, nil) as? [CFString: Any]) ?? [:]
+            precondition(heicOutProps[kCGImagePropertyGPSDictionary] == nil, "HEIC GPS must be stripped")
+            let heicOutImg = CGImageSourceCreateImageAtIndex(heicOutSrc, 0, nil)!
+            precondition(heicOutImg.colorSpace?.name != CGColorSpace.displayP3, "HEIC Display P3 must be normalized to sRGB")
+        }
     }
     #endif
 

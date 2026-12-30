@@ -139,6 +139,17 @@ describe("sidestore-updates", () => {
       fetchImpl,
     });
 
+    expect(fetchImpl).toHaveBeenCalledWith(
+      SOURCE_URL,
+      expect.objectContaining({
+        cache: "no-store",
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "zxcz-client",
+          "Accept-Language": "en-US",
+        },
+      }),
+    );
     expect(result).toEqual({
       status: "current",
       latestVersion: "2.4.3",

@@ -9,7 +9,9 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import { afterEach, vi } from "vite-plus/test";
+import { appendClientConnectionParams } from "@t3tools/client-runtime/authorization";
 import { ClientCapabilities } from "@t3tools/client-runtime/platform";
 import {
   ConnectionBlockedError,
@@ -449,4 +451,45 @@ describe("primary topology cache", () => {
       }),
     ).toBe(cached);
   });
+});
+
+describe("web privacy capabilities", () => {
+  it.effect(
+    "disables analytics, avoids persisting a device UUID, and strips /ws fingerprint params",
+    () =>
+      Effect.gen(function* () {
+        const getItem = vi.fn(() => null);
+        const setItem = vi.fn();
+        vi.stubGlobal("window", {
+          localStorage: { getItem, setItem },
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        });
+        vi.stubGlobal("navigator", {
+          onLine: true,
+          userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/135.0.0.0",
+          platform: "MacIntel",
+          maxTouchPoints: 0,
+        });
+
+        const result = yield* Effect.gen(function* () {
+          const analyticsEnabled = yield* ClientCapabilities.ClientAnalyticsEnabled;
+          const deviceId = yield* (yield* ClientCapabilities.AnalyticsDevice).id;
+          const presentation = yield* ClientCapabilities.ClientPresentation;
+          const wsUrl = new URL("wss://hub.example.test/ws?wsTicket=ticket-1");
+          yield* appendClientConnectionParams(wsUrl, presentation.metadata, "direct");
+          return { analyticsEnabled, deviceId, wsUrl };
+        }).pipe(Effect.provide(layer));
+
+        expect(result.analyticsEnabled).toBe(false);
+        expect(Option.isNone(result.deviceId)).toBe(true);
+        expect(getItem).not.toHaveBeenCalled();
+        expect(setItem).not.toHaveBeenCalled();
+        expect(result.wsUrl.searchParams.get("clientAnalytics")).toBe("off");
+        expect(result.wsUrl.searchParams.get("clientOs")).toBeNull();
+        expect(result.wsUrl.searchParams.get("clientBrowser")).toBeNull();
+        expect(result.wsUrl.searchParams.get("clientDevice")).toBeNull();
+        expect(result.wsUrl.searchParams.get("clientOwner")).toBeNull();
+      }),
+  );
 });

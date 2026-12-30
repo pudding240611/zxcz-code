@@ -1,7 +1,9 @@
 import {
   encodeCanvasOnThisThread,
   fitImageToMaxEdge,
+  IMAGE_CANVAS_COLOR_SPACE,
   type ImageSize,
+  releaseCanvas,
   renderThumbnail,
 } from "./imageCanvas";
 
@@ -18,7 +20,7 @@ export type ImageWorkerTask =
 
 export interface ImageWorkerResults {
   encode: Blob | null;
-  fit: { blob: Blob; imageSize: ImageSize } | null;
+  fit: { blob: Blob; mimeType: string; imageSize: ImageSize } | null;
   thumbnail: string | null;
 }
 
@@ -36,14 +38,15 @@ function readAsDataUrl(blob: Blob): Promise<string> {
 }
 
 async function encodeBitmap(task: Extract<ImageWorkerTask, { kind: "encode" }>) {
-  const { bitmap, colorSpace, mimeType, quality } = task;
+  const { bitmap, mimeType, quality } = task;
+  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
   try {
-    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-    const context = canvas.getContext("2d", { colorSpace });
+    const context = canvas.getContext("2d", { colorSpace: IMAGE_CANVAS_COLOR_SPACE });
     if (!context) throw new Error("2D canvas unavailable");
     context.drawImage(bitmap, 0, 0);
-    return await encodeCanvasOnThisThread(canvas, colorSpace, quality, mimeType);
+    return await encodeCanvasOnThisThread(canvas, IMAGE_CANVAS_COLOR_SPACE, quality, mimeType);
   } finally {
+    releaseCanvas(canvas);
     bitmap.close();
   }
 }

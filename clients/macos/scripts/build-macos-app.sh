@@ -73,6 +73,9 @@ cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/ZxczMac"
 if [[ -f "$APPLE_DIR/Resources/AppIcon.icns" ]]; then
   cp "$APPLE_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
+if [[ -f "$APPLE_DIR/Resources/PrivacyInfo.xcprivacy" ]]; then
+  cp "$APPLE_DIR/Resources/PrivacyInfo.xcprivacy" "$APP_BUNDLE/Contents/Resources/PrivacyInfo.xcprivacy"
+fi
 # Do NOT copy legacy `.appiconset`-compiled `Assets.car` or set `CFBundleIconName`:
 # on macOS 26 (Tahoe), `ISBundleIdentifierIcon` (used by NotificationCenter) resolves
 # `ISMultisizedAppAssetCatalogResource` to a blank placeholder when built outside Xcode's

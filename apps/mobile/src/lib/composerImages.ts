@@ -14,6 +14,7 @@ import {
 } from "@t3tools/contracts";
 import type { AttachmentUploadStatus } from "@t3tools/client-runtime/state/attachment-uploads";
 import type { DocumentPickerResult } from "expo-document-picker";
+import type * as ImagePicker from "expo-image-picker";
 import { msg } from "gt-react-native";
 import { m } from "../i18n/messages";
 import { estimateBase64ByteSize } from "./base64";
@@ -505,6 +506,16 @@ export async function pickComposerMedia(input: {
       base64: false,
       quality: 1,
       shouldDownloadFromNetwork: true,
+      // Avoid raw PHAsset copies on iOS and disable video passthrough so AVAssetExportSession strips QuickTime GPS.
+      preferredAssetRepresentationMode:
+        "UIImagePickerPreferredAssetRepresentationMode" in imagePicker &&
+        imagePicker.UIImagePickerPreferredAssetRepresentationMode
+          ? imagePicker.UIImagePickerPreferredAssetRepresentationMode.Automatic
+          : ("automatic" as ImagePicker.UIImagePickerPreferredAssetRepresentationMode),
+      videoExportPreset:
+        "VideoExportPreset" in imagePicker && imagePicker.VideoExportPreset
+          ? imagePicker.VideoExportPreset.MediumQuality
+          : (2 as ImagePicker.VideoExportPreset),
     });
   } catch (error) {
     return {

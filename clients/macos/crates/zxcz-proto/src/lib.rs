@@ -353,6 +353,11 @@ impl RpcConnection {
             .into_client_request()
             .map_err(|e| ProtoError::Transport(e.to_string()))?;
 
+        req.headers_mut().insert(
+            HeaderName::from_static("user-agent"),
+            HeaderValue::from_static("zxcz-client"),
+        );
+
         for (k, v) in &cfg.extra_headers {
             let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|e| ProtoError::Transport(e.to_string()))?;
@@ -1085,6 +1090,10 @@ mod tests {
             let n = sock.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
             assert!(req.starts_with("get /ws http/1.1"));
+            assert!(
+                req.contains("user-agent: zxcz-client"),
+                "expected neutral User-Agent header: {req}"
+            );
             assert!(!req.contains("accept-language:"), "unexpected Accept-Language header: {req}");
             assert!(!req.contains("x-timezone:"), "unexpected timezone header: {req}");
             assert!(!req.contains("x-locale:"), "unexpected locale header: {req}");

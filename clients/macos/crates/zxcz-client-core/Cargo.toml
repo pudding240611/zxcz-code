@@ -16,6 +16,7 @@ path = "src/bin/uniffi-bindgen.rs"
 serde_json.workspace = true
 zxcz-auth = { path = "../zxcz-auth" }
 zxcz-cache = { path = "../zxcz-cache" }
+zxcz-media-strip = { path = "../zxcz-media-strip" }
 zxcz-proto = { path = "../zxcz-proto" }
 zxcz-render = { path = "../zxcz-render" }
 zxcz-sync = { path = "../zxcz-sync" }

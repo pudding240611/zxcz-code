@@ -11,14 +11,49 @@ struct MacAppReleaseInfo: Equatable, Sendable {
     let assetName: String
     let downloadUrl: URL
     let sha256: String?
+    let ed25519Signature: String?
     let sizeBytes: Int64?
     let publishedAt: String?
     let notes: String
     let releasePageUrl: URL?
 
+    init(
+        version: String,
+        buildNumber: Int,
+        tag: String,
+        assetName: String,
+        downloadUrl: URL,
+        sha256: String?,
+        ed25519Signature: String? = nil,
+        sizeBytes: Int64?,
+        publishedAt: String?,
+        notes: String,
+        releasePageUrl: URL?
+    ) {
+        self.version = version
+        self.buildNumber = buildNumber
+        self.tag = tag
+        self.assetName = assetName
+        self.downloadUrl = downloadUrl
+        self.sha256 = sha256
+        self.ed25519Signature = ed25519Signature
+        self.sizeBytes = sizeBytes
+        self.publishedAt = publishedAt
+        self.notes = notes
+        self.releasePageUrl = releasePageUrl
+    }
+
     var displayVersion: String {
         buildNumber > 0 ? "v\(version) (build \(buildNumber))" : "v\(version)"
     }
+}
+
+enum ReleaseSignatureVerification: Equatable, Sendable {
+    case verified
+    case skippedNoPinnedKey
+    case missingSignature
+    case invalidPublicKey
+    case invalidSignature
 }
 
 enum AppUpdatePhase: Equatable {
@@ -225,6 +260,31 @@ final class AppUpdater {
                     return
                 }
 
+                let pinnedPublicKey = Bundle.main.object(forInfoDictionaryKey: "ZxczUpdateEd25519PublicKey") as? String
+                let signingPayload = Self.canonicalReleaseSigningPayload(
+                    version: release.version,
+                    buildNumber: release.buildNumber,
+                    tag: release.tag,
+                    sha256: actualHash
+                )
+                switch Self.verifyEd25519Signature(
+                    payload: signingPayload,
+                    signatureBase64: release.ed25519Signature,
+                    publicKeyBase64: pinnedPublicKey
+                ) {
+                case .verified, .skippedNoPinnedKey:
+                    break
+                case .missingSignature:
+                    self.phase = .failed("Update blocked: release is missing a required Ed25519 signature.")
+                    return
+                case .invalidPublicKey:
+                    self.phase = .failed("Update blocked: configured Ed25519 signing key is invalid.")
+                    return
+                case .invalidSignature:
+                    self.phase = .failed("Update blocked: Ed25519 signature verification failed.")
+                    return
+                }
+
                 self.phase = .installing(release)
                 let extractDir = stagingDir.appendingPathComponent("extracted", isDirectory: true)
                 try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
@@ -408,17 +468,56 @@ final class AppUpdater {
         let assetName: String?
         let downloadUrl: String
         let sha256: String?
+        let ed25519Signature: String?
         let size: Int64?
         let publishedAt: String?
         let notes: String?
     }
 
-    /// Ephemeral session with neutral headers so macOS does not attach the system Accept-Language.
+    nonisolated static let neutralUserAgent = "zxcz-client"
+    nonisolated static let neutralAcceptLanguage = "en-US"
+
+    /// Canonical signing payload verified offline by CryptoKit Ed25519 when a release signing key is pinned.
+    nonisolated static func canonicalReleaseSigningPayload(
+        version: String,
+        buildNumber: Int,
+        tag: String,
+        sha256: String
+    ) -> Data {
+        Data("\(version)\n\(buildNumber)\n\(tag)\n\(sha256.lowercased())".utf8)
+    }
+
+    /// Offline CryptoKit Ed25519 verification hook for signed macOS release manifests.
+    nonisolated static func verifyEd25519Signature(
+        payload: Data,
+        signatureBase64: String?,
+        publicKeyBase64: String?
+    ) -> ReleaseSignatureVerification {
+        guard let keyB64 = publicKeyBase64?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !keyB64.isEmpty else {
+            return .skippedNoPinnedKey
+        }
+        guard let keyData = Data(base64Encoded: keyB64),
+              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData) else {
+            return .invalidPublicKey
+        }
+        guard let sigB64 = signatureBase64?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sigB64.isEmpty else {
+            return .missingSignature
+        }
+        guard let sigData = Data(base64Encoded: sigB64),
+              sigData.count == 64 else {
+            return .invalidSignature
+        }
+        return publicKey.isValidSignature(sigData, for: payload) ? .verified : .invalidSignature
+    }
+
+    /// Ephemeral session with constant neutral headers so macOS never leaks OS version or system locale.
     private static func makeNeutralSession(delegate: URLSessionDelegate? = nil) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.httpAdditionalHeaders = [
-            "Accept-Language": "*",
-            "User-Agent": "zxczCode-macOS",
+            "User-Agent": neutralUserAgent,
+            "Accept-Language": neutralAcceptLanguage,
         ]
         return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
@@ -433,8 +532,8 @@ final class AppUpdater {
         defer { session.finishTasksAndInvalidate() }
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("zxczCode-macOS", forHTTPHeaderField: "User-Agent")
-        req.setValue("*", forHTTPHeaderField: "Accept-Language")
+        req.setValue(neutralUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(neutralAcceptLanguage, forHTTPHeaderField: "Accept-Language")
 
         let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -481,8 +580,8 @@ final class AppUpdater {
            isTrustedGitHubHttpsUrl(manifestUrl)
         {
             var mReq = URLRequest(url: manifestUrl, timeoutInterval: 15)
-            mReq.setValue("zxczCode-macOS", forHTTPHeaderField: "User-Agent")
-            mReq.setValue("*", forHTTPHeaderField: "Accept-Language")
+            mReq.setValue(neutralUserAgent, forHTTPHeaderField: "User-Agent")
+            mReq.setValue(neutralAcceptLanguage, forHTTPHeaderField: "Accept-Language")
             if let (mData, mResp) = try? await session.data(for: mReq),
                let http = mResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                let manifest = try? JSONDecoder().decode(MacLatestManifestDTO.self, from: mData),
@@ -497,6 +596,7 @@ final class AppUpdater {
                     assetName: manifest.assetName ?? dlUrl.lastPathComponent,
                     downloadUrl: dlUrl,
                     sha256: verifiedSha256,
+                    ed25519Signature: manifest.ed25519Signature,
                     sizeBytes: manifest.size,
                     publishedAt: manifest.publishedAt ?? latest.published_at,
                     notes: manifest.notes ?? latest.body ?? "",
@@ -519,8 +619,8 @@ final class AppUpdater {
            isTrustedGitHubHttpsUrl(sumUrl)
         {
             var sumReq = URLRequest(url: sumUrl, timeoutInterval: 15)
-            sumReq.setValue("zxczCode-macOS", forHTTPHeaderField: "User-Agent")
-            sumReq.setValue("*", forHTTPHeaderField: "Accept-Language")
+            sumReq.setValue(neutralUserAgent, forHTTPHeaderField: "User-Agent")
+            sumReq.setValue(neutralAcceptLanguage, forHTTPHeaderField: "Accept-Language")
             if let (sumData, sumResp) = try? await session.data(for: sumReq),
                let sumHttp = sumResp as? HTTPURLResponse,
                (200...299).contains(sumHttp.statusCode),
@@ -682,8 +782,8 @@ final class AppUpdater {
         defer { session.finishTasksAndInvalidate() }
 
         var req = URLRequest(url: url, timeoutInterval: 300)
-        req.setValue("zxczCode-macOS", forHTTPHeaderField: "User-Agent")
-        req.setValue("*", forHTTPHeaderField: "Accept-Language")
+        req.setValue(neutralUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(neutralAcceptLanguage, forHTTPHeaderField: "Accept-Language")
         let task = session.downloadTask(with: req)
 
         return try await withTaskCancellationHandler {

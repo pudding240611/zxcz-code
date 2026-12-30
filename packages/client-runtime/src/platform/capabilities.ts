@@ -42,7 +42,7 @@ export class RelayDeviceIdentity extends Context.Service<
 
 export class ClientAnalyticsEnabled extends Context.Reference(
   "@t3tools/client-runtime/platform/capabilities/ClientAnalyticsEnabled",
-  { defaultValue: (): boolean => true },
+  { defaultValue: (): boolean => false },
 ) {}
 
 /**
