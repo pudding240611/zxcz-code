@@ -9,6 +9,7 @@ import {
 } from "./environmentGatewayHeaders";
 
 const CACHE_DIR_NAME = "zxcz-gateway-assets";
+const LEGACY_CACHE_DIR_NAME = "t3-gateway-assets";
 export const GATEWAY_CACHE_MAX_ASSETS = 96;
 export const GATEWAY_CACHE_MAX_BYTES = 50 * 1024 * 1024;
 export const GATEWAY_CACHE_MAX_AGE_MS = 24 * 60 * 60_000;
@@ -83,6 +84,26 @@ async function runSweepGatewayAssetCache(options?: SweepGatewayAssetCacheOptions
 
   try {
     const { Directory, File, Paths } = await import("expo-file-system");
+    const legacyDirectory = new Directory(Paths.cache, LEGACY_CACHE_DIR_NAME);
+    if (legacyDirectory.exists) {
+      for (const entry of legacyDirectory.list()) {
+        if (entry instanceof File && !activeFileUris.has(entry.uri)) {
+          try {
+            entry.delete();
+          } catch {
+            // Ignore legacy cache eviction errors.
+          }
+          deleteCompletedCacheEntriesForUri(entry.uri);
+        }
+      }
+      try {
+        if (legacyDirectory.list().length === 0) {
+          legacyDirectory.delete();
+        }
+      } catch {
+        // Ignore legacy directory cleanup errors.
+      }
+    }
     const directory = new Directory(Paths.cache, CACHE_DIR_NAME);
     if (!directory.exists) {
       return;

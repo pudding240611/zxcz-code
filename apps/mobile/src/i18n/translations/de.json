@@ -2347,7 +2347,7 @@
   "44bbcfd33b751bd6": "Adresse",
   "42fd195574793f9e": "Code",
   "51b31345c7bed6f0": "Kopplungscode",
-  "e1cb1c8599e84e26": "Erstelle auf {environment} einen Kopplungscode, in dessen Einstellungen → Freigabe & Zugriff oder mit `t3 auth pairing create`, und gib ihn hier ein.",
+  "289315c1db88d6a4": "Create a pairing code on {environment}, in its Settings → Sharing & access or with `zxcz auth pairing create`, and enter it here.",
   "7d6f419f8ab7f779": "Für Rechner in deinem lokalen Netzwerk oder Tailnet. Der Rechner behält seine eigenen Anbieter-Anmeldedaten.",
   "23f8e9603e602441": "Advanced · Cloudflare Access",
   "ec2bdef948ccd21a": "Service Token configured",

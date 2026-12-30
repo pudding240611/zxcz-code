@@ -2349,7 +2349,7 @@
   "44bbcfd33b751bd6": "地址",
   "42fd195574793f9e": "配对码",
   "51b31345c7bed6f0": "配对码",
-  "e1cb1c8599e84e26": "在 {environment} 的设置 → 共享与访问中或使用 `t3 auth pairing create` 创建配对码，然后在此输入。",
+  "289315c1db88d6a4": "Create a pairing code on {environment}, in its Settings → Sharing & access or with `zxcz auth pairing create`, and enter it here.",
   "7d6f419f8ab7f779": "适用于本地网络或 tailnet 中的机器。该机器保留自己的提供方凭据。",
   "23f8e9603e602441": "高级 · Cloudflare Access",
   "ec2bdef948ccd21a": "已填写 Service Token",

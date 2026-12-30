@@ -1,5 +1,5 @@
 import * as Hash from "effect/Hash";
-import { File, Paths } from "expo-file-system";
+import { Directory, File, Paths } from "expo-file-system";
 import * as Haptics from "expo-haptics";
 import { T, useGT, Var } from "gt-react-native";
 import type { DiagramType } from "pele/lazy";
@@ -100,9 +100,28 @@ async function renderDiagram(source: string): Promise<Diagram> {
 // bounding the memory one image takes.
 const EXPORT_LONGEST_SIDE = 3072;
 
+const DIAGRAM_CACHE_DIR = "zxcz-diagrams";
+const LEGACY_DIAGRAM_CACHE_DIR = "t3-diagrams";
+let legacyDiagramDirSwept = false;
+
 /** Named by content, so a theme change never shows a stale image cached under the same URI. */
 async function writeDiagramImage(xml: string, base64: string): Promise<string> {
-  const file = new File(Paths.cache, "t3-diagrams", `${(Hash.string(xml) >>> 0).toString(36)}.png`);
+  if (!legacyDiagramDirSwept) {
+    legacyDiagramDirSwept = true;
+    try {
+      const legacyDir = new Directory(Paths.cache, LEGACY_DIAGRAM_CACHE_DIR);
+      if (legacyDir.exists) {
+        legacyDir.delete();
+      }
+    } catch {
+      // Ignore legacy cache cleanup errors.
+    }
+  }
+  const file = new File(
+    Paths.cache,
+    DIAGRAM_CACHE_DIR,
+    `${(Hash.string(xml) >>> 0).toString(36)}.png`,
+  );
   file.create({ intermediates: true, overwrite: true });
   await file.write(base64, { encoding: "base64" });
   return file.uri;
