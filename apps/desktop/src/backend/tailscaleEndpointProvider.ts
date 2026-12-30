@@ -13,6 +13,7 @@ import {
   type TailscaleStatus,
 } from "@t3tools/tailscale";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -76,16 +77,43 @@ function resolveTailscaleIpAdvertisedEndpoints(input: {
   return endpoints;
 }
 
+const LOCAL_DESCRIPTOR_TIMEOUT_MS = 5_000;
+
+class FallbackableDescriptorError extends Schema.TaggedError<FallbackableDescriptorError>()(
+  "FallbackableDescriptorError",
+  {},
+) {}
+class NonFallbackableDescriptorError extends Schema.TaggedError<NonFallbackableDescriptorError>()(
+  "NonFallbackableDescriptorError",
+  {},
+) {}
+
+const fetchDescriptorAt = Effect.fn("tailscaleEndpointProvider.fetchDescriptorAt")(function* (
+  url: URL,
+) {
+  const response = yield* HttpClient.get(url);
+  if (response.status === 404) {
+    return yield* new FallbackableDescriptorError();
+  }
+  if (response.status < 200 || response.status >= 300) {
+    return yield* new NonFallbackableDescriptorError();
+  }
+  const contentType = response.headers["content-type"]?.toLowerCase() ?? "";
+  if (contentType.includes("text/html")) {
+    return yield* new FallbackableDescriptorError();
+  }
+  return yield* HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)(response).pipe(
+    Effect.mapError(() => new FallbackableDescriptorError()),
+  );
+});
+
 const fetchLocalDescriptor = (localHttpUrl: string) =>
-  HttpClient.get(new URL("/.well-known/zxcz/environment", localHttpUrl)).pipe(
-    Effect.flatMap(HttpClientResponse.filterStatusOk),
-    Effect.flatMap(HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)),
-    Effect.catch(() =>
-      HttpClient.get(new URL("/.well-known/t3/environment", localHttpUrl)).pipe(
-        Effect.flatMap(HttpClientResponse.filterStatusOk),
-        Effect.flatMap(HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)),
-      ),
-    ),
+  fetchDescriptorAt(new URL("/.well-known/zxcz/environment", localHttpUrl)).pipe(
+    Effect.catchTags({
+      FallbackableDescriptorError: () =>
+        fetchDescriptorAt(new URL("/.well-known/t3/environment", localHttpUrl)),
+    }),
+    Effect.timeout(LOCAL_DESCRIPTOR_TIMEOUT_MS),
   );
 
 // The backend may run elsewhere (WSL), so ask it for its id instead of reading the state dir.

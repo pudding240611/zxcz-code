@@ -116,4 +116,77 @@ describe("tailscale endpoint provider", () => {
       assert.deepEqual(yield* magicDnsStatus("another-server"), ["unavailable"]);
     }).pipe(Effect.provide(layerUnusedTailscaleExternalServices)),
   );
+
+  it.effect(
+    "falls back from /.well-known/zxcz/environment on 404/200-HTML but not on 401/403",
+    () =>
+      Effect.gen(function* () {
+        const descriptorBody = {
+          environmentId: "desktop-backend",
+          label: "zxcz server",
+          platform: { os: "linux", arch: "x64" },
+          serverVersion: "0.1.9",
+          capabilities: { repositoryIdentity: true },
+        };
+
+        const runWithLocalResponse = (localZxczResponse: () => Response) =>
+          Effect.gen(function* () {
+            const localPaths: string[] = [];
+            const endpoints = yield* resolveTailscaleAdvertisedEndpoints({
+              port: 3773,
+              serveEnabled: true,
+              networkInterfaces: {},
+              statusJson: `{"Self":{"DNSName":"desktop.example.ts.net.","TailscaleIPs":[]}}`,
+            }).pipe(
+              Effect.provideService(
+                HttpClient.HttpClient,
+                HttpClient.make((request) => {
+                  const url = new URL(request.url);
+                  if (url.hostname === "127.0.0.1") {
+                    localPaths.push(url.pathname);
+                    if (url.pathname === "/.well-known/zxcz/environment") {
+                      return Effect.succeed(
+                        HttpClientResponse.fromWeb(request, localZxczResponse()),
+                      );
+                    }
+                    return Effect.succeed(
+                      HttpClientResponse.fromWeb(request, Response.json(descriptorBody)),
+                    );
+                  }
+                  return Effect.succeed(
+                    HttpClientResponse.fromWeb(request, Response.json(descriptorBody)),
+                  );
+                }),
+              ),
+            );
+            return { localPaths, statuses: endpoints.map((e) => e.status) };
+          });
+
+        const on404 = yield* runWithLocalResponse(() => new Response("Not Found", { status: 404 }));
+        assert.deepEqual(on404.localPaths, [
+          "/.well-known/zxcz/environment",
+          "/.well-known/t3/environment",
+        ]);
+        assert.deepEqual(on404.statuses, ["available"]);
+
+        const onHtml = yield* runWithLocalResponse(
+          () =>
+            new Response("<!doctype html><html></html>", {
+              status: 200,
+              headers: { "content-type": "text/html" },
+            }),
+        );
+        assert.deepEqual(onHtml.localPaths, [
+          "/.well-known/zxcz/environment",
+          "/.well-known/t3/environment",
+        ]);
+        assert.deepEqual(onHtml.statuses, ["available"]);
+
+        for (const status of [401, 403]) {
+          const denied = yield* runWithLocalResponse(() => new Response("Denied", { status }));
+          assert.deepEqual(denied.localPaths, ["/.well-known/zxcz/environment"]);
+          assert.deepEqual(denied.statuses, ["unavailable"]);
+        }
+      }).pipe(Effect.provide(layerUnusedTailscaleExternalServices)),
+  );
 });
