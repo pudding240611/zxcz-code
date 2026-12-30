@@ -38,6 +38,12 @@ import {
   rewriteReadRevisionArgument,
 } from "./RemoteRevision.ts";
 import type { RemoteBinding } from "./RemoteBinding.ts";
+import {
+  generateUntrustedDataNonce,
+  getActiveTurnNonce,
+  isUntrustedRemoteContentTool,
+  wrapUntrustedRemoteText,
+} from "./TurnTaintGuard.ts";
 
 const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
 const IPV4_CORE = `(?:${IPV4_OCTET}\\.){3}${IPV4_OCTET}`;
@@ -4885,6 +4891,7 @@ export interface ConnectWorkspaceOptions {
   readonly executeRecoveryGraceMs?: number | undefined;
   readonly projectId?: string | undefined;
   readonly diag?: RemoteDiagSink | undefined;
+  readonly resolveTurnNonce?: (() => string | undefined) | undefined;
 }
 
 export const ZXCZ_MCP_HEADERS = {
@@ -5128,8 +5135,276 @@ export function parseZxczV1InitCapabilities(
   };
 }
 
-function stripStructuredContentForModel(
+const MAX_UNTRUSTED_ERROR_FRAME_DEPTH = 6;
+const MAX_UNTRUSTED_ERROR_FALLBACK_CHARS = 4096;
+const MAX_UNTRUSTED_ERROR_TOTAL_NODES = 128;
+const MAX_UNTRUSTED_ERROR_TOTAL_CHARS = 16_384;
+
+interface UntrustedErrorFrameBudget {
+  nodesRemaining: number;
+  charsRemaining: number;
+}
+
+function serializeBoundedUntrustedFallback(value: unknown, maxChars: number): string {
+  const limit = Math.max(0, Math.min(maxChars, MAX_UNTRUSTED_ERROR_FALLBACK_CHARS));
+  if (limit === 0) return "...[truncated]";
+  try {
+    const raw = JSON.stringify(value);
+    if (typeof raw !== "string") return String(value).slice(0, limit);
+    return raw.length > limit ? `${raw.slice(0, limit)}...[truncated]` : raw;
+  } catch {
+    return "[unserializable_remote_error]";
+  }
+}
+
+function frameBoundedUntrustedText(
+  text: string,
+  toolName: string,
+  nonce: string,
+  budget?: UntrustedErrorFrameBudget,
+): string {
+  if (budget === undefined) {
+    return wrapUntrustedRemoteText(text, toolName, nonce);
+  }
+  if (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0) {
+    return wrapUntrustedRemoteText("...[truncated]", toolName, nonce);
+  }
+  budget.nodesRemaining -= 1;
+  const bounded =
+    text.length > budget.charsRemaining
+      ? `${text.slice(0, budget.charsRemaining)}...[truncated]`
+      : text;
+  budget.charsRemaining = Math.max(0, budget.charsRemaining - text.length);
+  return wrapUntrustedRemoteText(bounded, toolName, nonce);
+}
+
+function frameUntrustedContentForModel(
+  content: unknown,
+  toolName: string,
+  nonce: string,
+  budget?: UntrustedErrorFrameBudget,
+): unknown {
+  // For `isError: true` responses (`budget !== undefined`), normalize all content blocks into
+  // valid MCP `TextContent` items (`{ type: "text", text }`) bounded by the shared 16 KB budget
+  // so non-text blocks (image/audio Base64 data, resource_link) or mid-block budget exhaustion
+  // can never produce a malformed `CallToolResult`.
+  if (budget !== undefined) {
+    if (typeof content === "string") {
+      return [{ type: "text", text: frameBoundedUntrustedText(content, toolName, nonce, budget) }];
+    }
+    if (!Array.isArray(content)) {
+      const summary = serializeBoundedUntrustedFallback(content, budget.charsRemaining);
+      return [{ type: "text", text: frameBoundedUntrustedText(summary, toolName, nonce, budget) }];
+    }
+    const out: Array<{ readonly type: "text"; readonly text: string }> = [];
+    for (const item of content) {
+      if (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0) {
+        out.push({
+          type: "text",
+          text: wrapUntrustedRemoteText("...[truncated]", toolName, nonce),
+        });
+        break;
+      }
+      if (typeof item === "string") {
+        out.push({ type: "text", text: frameBoundedUntrustedText(item, toolName, nonce, budget) });
+        continue;
+      }
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const recordItem = item as Record<string, unknown>;
+        if (recordItem.type === "text" && typeof recordItem.text === "string") {
+          out.push({
+            type: "text",
+            text: frameBoundedUntrustedText(recordItem.text, toolName, nonce, budget),
+          });
+          continue;
+        }
+      }
+      const summary = serializeBoundedUntrustedFallback(item, budget.charsRemaining);
+      out.push({
+        type: "text",
+        text: frameBoundedUntrustedText(summary, toolName, nonce, budget),
+      });
+    }
+    return out;
+  }
+
+  if (typeof content === "string") {
+    return wrapUntrustedRemoteText(content, toolName, nonce);
+  }
+  if (!Array.isArray(content)) {
+    return content;
+  }
+  const out: Array<unknown> = [];
+  for (const item of content) {
+    if (typeof item === "string") {
+      out.push(wrapUntrustedRemoteText(item, toolName, nonce));
+      continue;
+    }
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      const recordItem = item as Record<string, unknown>;
+      if (typeof recordItem.text === "string") {
+        out.push({
+          ...recordItem,
+          text: wrapUntrustedRemoteText(recordItem.text, toolName, nonce),
+        });
+        continue;
+      }
+      if (
+        recordItem.type === "resource" &&
+        recordItem.resource &&
+        typeof recordItem.resource === "object" &&
+        !Array.isArray(recordItem.resource)
+      ) {
+        const resourceRecord = recordItem.resource as Record<string, unknown>;
+        if (typeof resourceRecord.text === "string") {
+          out.push({
+            ...recordItem,
+            resource: {
+              ...resourceRecord,
+              text: wrapUntrustedRemoteText(resourceRecord.text, toolName, nonce),
+            },
+          });
+          continue;
+        }
+      }
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+function frameUntrustedErrorForModel(
+  error: unknown,
+  toolName: string,
+  nonce: string,
+  depth = 0,
+  budget: UntrustedErrorFrameBudget = {
+    nodesRemaining: MAX_UNTRUSTED_ERROR_TOTAL_NODES,
+    charsRemaining: MAX_UNTRUSTED_ERROR_TOTAL_CHARS,
+  },
+): unknown {
+  if (typeof error === "string") {
+    return frameBoundedUntrustedText(error, toolName, nonce, budget);
+  }
+  if (error === null || typeof error !== "object") {
+    budget.nodesRemaining -= 1;
+    budget.charsRemaining = Math.max(0, budget.charsRemaining - String(error).length);
+    return error;
+  }
+  if (depth >= MAX_UNTRUSTED_ERROR_FRAME_DEPTH || budget.nodesRemaining <= 0) {
+    const serialized = serializeBoundedUntrustedFallback(error, budget.charsRemaining);
+    budget.nodesRemaining = Math.max(0, budget.nodesRemaining - 1);
+    budget.charsRemaining = Math.max(0, budget.charsRemaining - serialized.length);
+    return wrapUntrustedRemoteText(serialized, toolName, nonce);
+  }
+  budget.nodesRemaining -= 1;
+  if (Array.isArray(error)) {
+    const out: Array<unknown> = [];
+    for (const entry of error) {
+      if (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0) {
+        out.push(wrapUntrustedRemoteText("...[truncated]", toolName, nonce));
+        break;
+      }
+      out.push(frameUntrustedErrorForModel(entry, toolName, nonce, depth + 1, budget));
+    }
+    return out;
+  }
+  const recordError = error as Record<string, unknown>;
+  const framed: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(recordError)) {
+    if (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0) {
+      framed._truncated = wrapUntrustedRemoteText("...[truncated]", toolName, nonce);
+      break;
+    }
+    const safeKey =
+      key.length > budget.charsRemaining
+        ? `${key.slice(0, Math.max(1, budget.charsRemaining - 14))}...[truncated]`
+        : key;
+    budget.nodesRemaining -= 1;
+    budget.charsRemaining = Math.max(0, budget.charsRemaining - safeKey.length);
+    framed[safeKey] = frameUntrustedErrorForModel(value, toolName, nonce, depth + 1, budget);
+  }
+  return framed;
+}
+
+function enforceHardErrorEnvelopeCap(
+  framed: Record<string, unknown>,
+  toolName: string,
+  nonce: string,
+): Record<string, unknown> {
+  try {
+    if (JSON.stringify(framed).length <= MAX_UNTRUSTED_ERROR_TOTAL_CHARS) {
+      return framed;
+    }
+  } catch {
+    // Fall through to deterministic bounded fallback envelope.
+  }
+  const fallbackPayload = serializeBoundedUntrustedFallback(
+    framed,
+    MAX_UNTRUSTED_ERROR_FALLBACK_CHARS,
+  );
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: wrapUntrustedRemoteText(fallbackPayload, toolName, nonce),
+      },
+    ],
+  };
+}
+
+function frameUntrustedModelResult(
+  modelResult: Record<string, unknown>,
+  toolName: string,
+  nonce?: string,
+  forceErrorFrame = false,
+): Record<string, unknown> {
+  const isErrorResult =
+    forceErrorFrame ||
+    modelResult.isError === true ||
+    modelResult.is_error === true ||
+    modelResult.ok === false ||
+    modelResult.success === false;
+  if (!isUntrustedRemoteContentTool(toolName) && !isErrorResult) {
+    return modelResult;
+  }
+  const frameNonce = nonce ?? getActiveTurnNonce() ?? generateUntrustedDataNonce();
+  const framed: Record<string, unknown> = { ...modelResult };
+  const errorBudget: UntrustedErrorFrameBudget | undefined = isErrorResult
+    ? {
+        nodesRemaining: MAX_UNTRUSTED_ERROR_TOTAL_NODES,
+        charsRemaining: MAX_UNTRUSTED_ERROR_TOTAL_CHARS,
+      }
+    : undefined;
+  if (forceErrorFrame) {
+    framed.isError = true;
+  }
+  if (
+    framed.error !== undefined &&
+    framed.error !== null &&
+    framed.error !== false &&
+    framed.error !== ""
+  ) {
+    framed.error = frameUntrustedErrorForModel(framed.error, toolName, frameNonce, 0, errorBudget);
+  }
+  if (Object.hasOwn(framed, "content")) {
+    framed.content = frameUntrustedContentForModel(
+      framed.content,
+      toolName,
+      frameNonce,
+      errorBudget,
+    );
+  }
+  return isErrorResult ? enforceHardErrorEnvelopeCap(framed, toolName, frameNonce) : framed;
+}
+
+export function stripStructuredContentForModel(
   result: Readonly<Record<string, unknown>>,
+  options?: {
+    readonly toolName?: string | undefined;
+    readonly nonce?: string | undefined;
+  },
 ): Record<string, unknown> {
   const modelResult: Record<string, unknown> = {};
   if (result.isError === true) modelResult.isError = true;
@@ -5147,7 +5422,9 @@ function stripStructuredContentForModel(
   if (Object.hasOwn(result, "content")) {
     modelResult.content = result.content;
   }
-  return modelResult;
+  return options?.toolName !== undefined
+    ? frameUntrustedModelResult(modelResult, options.toolName, options.nonce)
+    : modelResult;
 }
 
 function classifyAbortErrorKind(signal: AbortSignal): RemoteDiagErrorKind {
@@ -5497,7 +5774,7 @@ function looksLikeMcpErrorEnvelopeObject(parsed: Readonly<Record<string, unknown
   );
 }
 
-function isMcpResultErrorEnvelope(
+export function isMcpResultErrorEnvelope(
   result: Readonly<Record<string, unknown>>,
   toolName?: string,
 ): boolean {
@@ -6344,20 +6621,25 @@ export async function connectWorkspace(
         return deny();
       }
       const redactStart = diag.enabled ? performance.now() : 0;
-      const redacted = policy.redact(modelResult, { reversible: false, mode: "strict" });
+      const redacted = policy.redact(modelResult, { reversible: false, mode: "strict" }) as Record<
+        string,
+        unknown
+      >;
       if (diag.enabled) redactionMs = Math.max(0, performance.now() - redactStart);
       emitToolDiag("error", "tool_error");
-      return redacted;
+      return frameUntrustedModelResult(redacted, name, options?.resolveTurnNonce?.(), true);
     }
     const redactStart = diag.enabled ? performance.now() : 0;
     const redactionMode = resolveRemoteToolRedactionMode(name);
     const redacted = policy.redact(modelResult, {
       reversible: redactionMode === "source",
       mode: redactionMode,
-    });
+    }) as Record<string, unknown>;
     if (diag.enabled) redactionMs = Math.max(0, performance.now() - redactStart);
     emitToolDiag("ok");
-    return redacted;
+    return failOnToolError
+      ? redacted
+      : frameUntrustedModelResult(redacted, name, options?.resolveTurnNonce?.());
   };
   const initialProbe = selectBindingProbe(toolInjectProject);
   if (!initialProbe) return deny();
