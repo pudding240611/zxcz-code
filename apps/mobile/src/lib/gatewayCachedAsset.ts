@@ -111,6 +111,7 @@ async function runSweepGatewayAssetCache(options?: SweepGatewayAssetCacheOptions
     }> = [];
 
     for (const currentDirectory of directories) {
+      const isLegacyDirectory = currentDirectory === legacyDirectory;
       let entries: ReturnType<InstanceType<typeof Directory>["list"]>;
       try {
         entries = currentDirectory.list();
@@ -126,7 +127,9 @@ async function runSweepGatewayAssetCache(options?: SweepGatewayAssetCacheOptions
         const fileTime = entry.lastModified ?? entry.modificationTime ?? null;
         const knownAccess = accessTimeByUri.get(entry.uri);
         const effectiveTime = fileTime ?? knownAccess ?? 0;
-        const isStaleVersion = options?.evictStaleVersions === true && !liveUris.has(entry.uri);
+        // Legacy cache files never join liveUris in a new session; bound them only by 24h age and the shared capacity pool.
+        const isStaleVersion =
+          !isLegacyDirectory && options?.evictStaleVersions === true && !liveUris.has(entry.uri);
         const isExpired = fileTime === null ? knownAccess === undefined : now - fileTime > maxAgeMs;
 
         if (!isActive && (isStaleVersion || isExpired)) {

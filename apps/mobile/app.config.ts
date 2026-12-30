@@ -268,7 +268,7 @@ const config: ExpoConfig = {
   name: appDisplayName,
   slug: "zxcz-code",
   platforms: ["ios", "android"],
-  scheme: [variant.scheme, "t3code"],
+  scheme: variant.scheme,
   version: readEnv(repoEnv, "MOBILE_VERSION") ?? "2.5.0",
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
@@ -419,6 +419,7 @@ const config: ExpoConfig = {
     ...(isIosPersonalTeamBuild
       ? [sharingPlugin]
       : ["./plugins/withShareExtensionDisplayName.cjs", sharingPlugin]),
+    ["./plugins/withLegacyUrlSchemes.cjs", { schemes: ["t3code"] }],
     [
       "expo-notifications",
       {

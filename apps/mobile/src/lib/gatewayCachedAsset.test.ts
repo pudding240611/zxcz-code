@@ -255,6 +255,39 @@ describe("gatewayCachedAsset", () => {
     expect(mocks.files.has(`${LEGACY_CACHE_DIR}/gw-legacy-b.png`)).toBe(true);
   });
 
+  it("retains unexpired within-budget legacy files when setEnvironmentGatewayHeaders triggers stale-version eviction", async () => {
+    mocks.directories.add(LEGACY_CACHE_DIR);
+    mocks.directories.add(CACHE_DIR);
+
+    const freshLegacyUri = `${LEGACY_CACHE_DIR}/gw-legacy-fresh.png`;
+    const expiredLegacyUri = `${LEGACY_CACHE_DIR}/gw-legacy-expired.png`;
+    const staleNewUri = `${CACHE_DIR}/gw-stale-new.png`;
+    mocks.files.set(freshLegacyUri, {
+      bytes: new Uint8Array(200),
+      lastModified: mocks.now - 60_000,
+    });
+    mocks.files.set(expiredLegacyUri, {
+      bytes: new Uint8Array(200),
+      lastModified: mocks.now - GATEWAY_CACHE_MAX_AGE_MS - 1,
+    });
+    mocks.files.set(staleNewUri, {
+      bytes: new Uint8Array(200),
+      lastModified: mocks.now - 30_000,
+    });
+
+    // Initial gateway header registration triggers sweepGatewayAssetCache({ evictStaleVersions: true }).
+    setEnvironmentGatewayHeaders(ENV_ID, {
+      httpBaseUrl: "https://gw.example",
+      gatewayHeaders: { "CF-Access-Client-Id": "id", "CF-Access-Client-Secret": "secret-v1" },
+    });
+    await sweepGatewayAssetCache({ nowMs: mocks.now, evictStaleVersions: true });
+
+    expect(mocks.files.has(freshLegacyUri)).toBe(true);
+    expect(mocks.files.has(expiredLegacyUri)).toBe(false);
+    expect(mocks.files.has(staleNewUri)).toBe(false);
+    expect(mocks.directories.has(LEGACY_CACHE_DIR)).toBe(true);
+  });
+
   it("sweeps stale cached files on gateway header rotation while protecting active downloads", async () => {
     setEnvironmentGatewayHeaders(ENV_ID, {
       httpBaseUrl: "https://gw.example",
