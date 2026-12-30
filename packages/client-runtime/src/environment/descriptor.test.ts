@@ -72,22 +72,57 @@ describe("fetchRemoteEnvironmentDescriptor", () => {
     }),
   );
 
-  it.effect("does not fall back on non-404 errors", () =>
+  it.effect("falls back to /.well-known/t3/environment on 200 text/html SPA fallback", () =>
     Effect.gen(function* () {
       const requestedUrls: string[] = [];
       const fetchFn: typeof globalThis.fetch = async (input) => {
-        requestedUrls.push(String(input));
-        return new Response("Internal Error", { status: 500 });
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.endsWith(ZXCZ_ENVIRONMENT_DESCRIPTOR_PATH)) {
+          return new Response("<!doctype html><html><body>SPA</body></html>", {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        }
+        if (url.endsWith(LEGACY_T3_ENVIRONMENT_DESCRIPTOR_PATH)) {
+          return new Response(JSON.stringify(SAMPLE_DESCRIPTOR), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
       };
 
-      const exit = yield* Effect.exit(
-        fetchRemoteEnvironmentDescriptor({
-          httpBaseUrl: "https://remote.example.test",
-        }).pipe(Effect.provide(layerRemoteHttpClient(fetchFn))),
-      );
+      const result = yield* fetchRemoteEnvironmentDescriptor({
+        httpBaseUrl: "https://remote.example.test",
+      }).pipe(Effect.provide(layerRemoteHttpClient(fetchFn)));
 
-      expect(exit._tag).toBe("Failure");
-      expect(requestedUrls).toEqual(["https://remote.example.test/.well-known/zxcz/environment"]);
+      expect(result.environmentId).toBe("env-123");
+      expect(requestedUrls).toEqual([
+        "https://remote.example.test/.well-known/zxcz/environment",
+        "https://remote.example.test/.well-known/t3/environment",
+      ]);
+    }),
+  );
+
+  it.effect("does not fall back on 401, 403, or 500 errors", () =>
+    Effect.gen(function* () {
+      for (const status of [401, 403, 500]) {
+        const requestedUrls: string[] = [];
+        const fetchFn: typeof globalThis.fetch = async (input) => {
+          requestedUrls.push(String(input));
+          return new Response("Error", { status });
+        };
+
+        const exit = yield* Effect.exit(
+          fetchRemoteEnvironmentDescriptor({
+            httpBaseUrl: "https://remote.example.test",
+          }).pipe(Effect.provide(layerRemoteHttpClient(fetchFn))),
+        );
+
+        expect(exit._tag).toBe("Failure");
+        expect(requestedUrls).toEqual(["https://remote.example.test/.well-known/zxcz/environment"]);
+      }
     }),
   );
 });

@@ -354,9 +354,14 @@ export function rememberPullRequestListAnswer(
       },
     });
     if (Option.isNone(encoded)) return;
-    const index = Option.getOrElse(
-      decodeListScopeIndex(storage.getItem(LIST_SCOPE_INDEX_KEY)),
+    const rawIndex = Option.getOrElse(
+      decodeListScopeIndex(readMigratedStorageValue(storage, LIST_SCOPE_INDEX_KEY)),
       () => [],
+    );
+    const index = rawIndex.map((held) =>
+      held.startsWith("t3.pullRequests.listScope:")
+        ? `${LIST_SCOPE_KEY_PREFIX}${held.slice("t3.pullRequests.listScope:".length)}`
+        : held,
     );
     const kept = [key, ...index.filter((held) => held !== key)];
     for (const evicted of kept.slice(LIST_SCOPE_MAX_KEPT)) storage.removeItem(evicted);

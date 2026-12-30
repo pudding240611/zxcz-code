@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import { readMigratedStorageValue } from "../../lib/zxczStorage";
 
 import {
   EnvironmentId,
@@ -94,9 +95,10 @@ export function readPullRequestListPreferences(
   storage?: PreferenceStorage,
 ): PullRequestListPreferences {
   try {
-    const raw = resolvePreferenceStorage(storage)?.getItem(
-      PULL_REQUEST_LIST_PREFERENCES_STORAGE_KEY,
-    );
+    const store = resolvePreferenceStorage(storage);
+    const raw = store
+      ? readMigratedStorageValue(store, PULL_REQUEST_LIST_PREFERENCES_STORAGE_KEY)
+      : null;
     if (!raw) return DEFAULT_PULL_REQUEST_LIST_PREFERENCES;
     const decoded = decodePullRequestListPreferences(JSON.parse(raw));
     return decoded._tag === "Some"

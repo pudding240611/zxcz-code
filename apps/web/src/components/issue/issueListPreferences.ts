@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import { readMigratedStorageValue } from "../../lib/zxczStorage";
 
 import {
   EnvironmentId,
@@ -84,7 +85,8 @@ export function issueListPreferences(search: {
 
 export function readIssueListPreferences(): IssueListPreferences {
   try {
-    const raw = storage()?.getItem(STORAGE_KEY);
+    const store = storage();
+    const raw = store ? readMigratedStorageValue(store, STORAGE_KEY) : null;
     if (!raw) return DEFAULT_ISSUE_LIST_PREFERENCES;
     const decoded = decodePreferences(JSON.parse(raw));
     return decoded._tag === "Some"

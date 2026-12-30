@@ -18,7 +18,7 @@ const LEGACY_T3_EXACT_KEYS: Readonly<Record<string, string>> = {
 const LEGACY_T3_PREFIX_MIGRATIONS: ReadonlyArray<readonly [zxczPrefix: string, t3Prefix: string]> =
   [["zxcz.pullRequests.listScope:", "t3.pullRequests.listScope:"]];
 
-export function resolveLegacyT3StorageKey(key: string): string | undefined {
+function resolveLegacyT3StorageKey(key: string): string | undefined {
   const exact = LEGACY_T3_EXACT_KEYS[key];
   if (exact !== undefined) return exact;
   for (const [zxczPrefix, t3Prefix] of LEGACY_T3_PREFIX_MIGRATIONS) {
@@ -46,11 +46,13 @@ export function readMigratedStorageValue(
   if (legacyKey === undefined || legacyKey === key) return null;
   const legacyValue = storage.getItem(legacyKey);
   if (legacyValue === null) return null;
-  try {
-    storage.setItem?.(key, legacyValue);
-    storage.removeItem?.(legacyKey);
-  } catch {
-    // Keep returning the legacy value even if storage is read-only or full.
+  if (storage.setItem !== undefined) {
+    try {
+      storage.setItem(key, legacyValue);
+      storage.removeItem?.(legacyKey);
+    } catch {
+      // Keep returning the legacy value even if storage is read-only or full.
+    }
   }
   return legacyValue;
 }

@@ -340,7 +340,7 @@ function AboutVersionSection() {
       ? gt("Update available.")
       : (getDesktopUpdateDisabledReason(updateState, updatesDenial, messages) ??
         gt(
-          "Unofficial fork of zxcz Code, independently maintained by zxcz. T3 Tools, Inc. does not endorse or maintain this project.",
+          "Unofficial fork of T3 Code, independently maintained by zxcz. T3 Tools, Inc. does not endorse or maintain this project.",
         ));
 
   return (
@@ -2589,7 +2589,7 @@ export function AboutSettingsPanel() {
               id={setting("app-version").id}
               title={<AboutVersionTitle />}
               description={gt(
-                "Unofficial fork of zxcz Code, independently maintained by zxcz. T3 Tools, Inc. does not endorse or maintain this project.",
+                "Unofficial fork of T3 Code, independently maintained by zxcz. T3 Tools, Inc. does not endorse or maintain this project.",
               )}
             />
           </>

@@ -41,7 +41,9 @@ export function readPastedComposerClipboard(
   const text = restorePastedMarkdownLinks(plain, html);
   const copied =
     decodeComposerContextFragment(clipboardData.getData(COMPOSER_CONTEXT_CLIPBOARD_MIME)) ??
-    decodeComposerContextClipboardHtml(html);
+    decodeComposerContextClipboardHtml(
+      html.replaceAll("data-zxcz-context-fragment=", "data-t3-context-fragment="),
+    );
   const threads = threadLinkContextReferences(text, copied?.records ?? [], threadTitle);
   const source =
     copied?.source ??

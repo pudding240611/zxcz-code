@@ -12,10 +12,12 @@ const DEFAULT_REMOTE_REQUEST_TIMEOUT_MS = 10_000;
 export const ZXCZ_ENVIRONMENT_DESCRIPTOR_PATH = "/.well-known/zxcz/environment";
 export const LEGACY_T3_ENVIRONMENT_DESCRIPTOR_PATH = "/.well-known/t3/environment";
 
-function isDescriptorNotFoundError(error: RemoteEnvironmentRequestError): boolean {
+function shouldFallbackToLegacyDescriptor(error: RemoteEnvironmentRequestError): boolean {
   return (
     error._tag === "EnvironmentResourceNotFoundError" ||
-    (error._tag === "RemoteEnvironmentAuthUndeclaredStatusError" && error.status === 404)
+    error._tag === "RemoteEnvironmentAuthInvalidJsonError" ||
+    (error._tag === "RemoteEnvironmentAuthUndeclaredStatusError" &&
+      (error.status === 404 || error.status === 200))
   );
 }
 
@@ -47,7 +49,7 @@ export const fetchRemoteEnvironmentDescriptor = Effect.fn(
     timeoutMs,
     zxczClient.descriptor(),
   ).pipe(
-    Effect.catchIf(isDescriptorNotFoundError, () =>
+    Effect.catchIf(shouldFallbackToLegacyDescriptor, () =>
       makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "metadata", input.gatewayHeaders).pipe(
         Effect.flatMap((legacyClient) =>
           executeEnvironmentHttpRequest(
