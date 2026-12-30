@@ -115,6 +115,16 @@ describe("classifyReachability", () => {
     expect(result).toMatchObject({ cause: "not_linked" });
     expect(result.status === "unreachable" && result.fix).not.toContain("t3 service");
   });
+
+  it("includes both zxcz and legacy t3 connect link hints for Cloudflare 1016", () => {
+    const result = classifyReachability(
+      facts({ endpoint: { kind: "status", status: 530, cloudflareError: "1016" } }),
+      checkedAt,
+    );
+    expect(result).toMatchObject({ status: "unreachable", cause: "dns_failed" });
+    expect(result.status === "unreachable" && result.fix).toContain("`zxcz connect link`");
+    expect(result.status === "unreachable" && result.fix).toContain("`t3 connect link`");
+  });
 });
 
 interface ServedResponse {

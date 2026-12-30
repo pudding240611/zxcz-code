@@ -72,9 +72,11 @@ export {
 
 const BOOT_SERVICE_NAME = "t3code";
 export const BOOT_SERVICE_UNIT_FILE = "zxcz.service";
+export const LEGACY_BOOT_SERVICE_UNIT_FILE = "t3code.service";
 // `.service` suffix keeps the label distinct from the desktop app's bundle id
 // (de.zxcz.code), so launchd and TCC records never collide.
 export const BOOT_SERVICE_LAUNCHD_LABEL = "de.zxcz.code.service";
+export const LEGACY_BOOT_SERVICE_LAUNCHD_LABEL = "com.t3tools.t3code.service";
 export const BOOT_SERVICE_PLIST_FILE = `${BOOT_SERVICE_LAUNCHD_LABEL}.plist`;
 export const BOOT_SERVICE_LOG_FILE = "boot-service.log";
 /** `schtasks /Query /HRESULT` exits with this when the task is not registered. */
@@ -891,9 +893,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   // Root under sudo must not reach or start a separate root service.
   const rootUnderSudo =
     uid === 0 && (yield* Config.String("SUDO_USER").pipe(Config.withDefault(""))) !== "";
-  const runningInsideService = [BOOT_SERVICE_UNIT_FILE, BOOT_SERVICE_TASK_FILE].includes(
-    yield* Config.String(SERVICE_UNIT_ENV).pipe(Config.withDefault("")),
-  );
+  const runningInsideService = [
+    BOOT_SERVICE_UNIT_FILE,
+    LEGACY_BOOT_SERVICE_UNIT_FILE,
+    BOOT_SERVICE_TASK_FILE,
+  ].includes(yield* Config.String(SERVICE_UNIT_ENV).pipe(Config.withDefault("")));
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const processRunner = yield* ProcessRunner.ProcessRunner;
@@ -1746,6 +1750,38 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         launchdLabel: BOOT_SERVICE_LAUNCHD_LABEL,
         manager: detectedManager,
       } as const;
+    }
+    if (platform === "linux" && detectedManager?.kind === "systemd") {
+      const legacyManager = systemdManager({
+        path,
+        unitDir: path.dirname(unitPath),
+        unitFile: LEGACY_BOOT_SERVICE_UNIT_FILE,
+      });
+      if (yield* fs.exists(legacyManager.unitPath)) {
+        return {
+          unitPath: legacyManager.unitPath,
+          unitFile: LEGACY_BOOT_SERVICE_UNIT_FILE,
+          launchdLabel: BOOT_SERVICE_LAUNCHD_LABEL,
+          manager: legacyManager,
+        } as const;
+      }
+    }
+    if (platform === "darwin" && detectedManager?.kind === "launchd" && uid !== undefined) {
+      const legacyManager = launchdManager({
+        path,
+        homeDir,
+        uid,
+        environmentPath,
+        label: LEGACY_BOOT_SERVICE_LAUNCHD_LABEL,
+      });
+      if (yield* fs.exists(legacyManager.unitPath)) {
+        return {
+          unitPath: legacyManager.unitPath,
+          unitFile: BOOT_SERVICE_UNIT_FILE,
+          launchdLabel: LEGACY_BOOT_SERVICE_LAUNCHD_LABEL,
+          manager: legacyManager,
+        } as const;
+      }
     }
     return undefined;
   });

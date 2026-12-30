@@ -2055,4 +2055,75 @@ process.disconnect();
       expect((yield* service.status).current).toBe(true);
     }),
   );
+
+  it.effect(
+    "discovers and restarts a legacy Linux t3code.service unit only when its T3CODE_HOME matches",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, home, baseDir, commands } = yield* makeHarness("linux");
+        const path = yield* Path.Path;
+        const legacyUnitPath = path.join(
+          home,
+          ".config",
+          "systemd",
+          "user",
+          BootService.LEGACY_BOOT_SERVICE_UNIT_FILE,
+        );
+        yield* fs.makeDirectory(path.dirname(legacyUnitPath), { recursive: true });
+
+        // Different home must be skipped to preserve isolation.
+        const otherBaseDir = path.join(home, ".other-t3");
+        yield* fs.writeFileString(
+          legacyUnitPath,
+          `[Service]\nEnvironment=T3CODE_HOME=${otherBaseDir}\nExecStart=/usr/bin/t3 __service-launcher\n`,
+        );
+        commands.length = 0;
+        expect(yield* service.restart).toBe("skipped");
+        expect(commands.filter((command) => command.includes("t3code.service"))).toEqual([]);
+
+        // Matching home restarts the legacy unit in place.
+        yield* fs.writeFileString(
+          legacyUnitPath,
+          `[Service]\nEnvironment=T3CODE_HOME=${baseDir}\nExecStart=/usr/bin/t3 __service-launcher\n`,
+        );
+        commands.length = 0;
+        expect(yield* service.restart).toBe("restarted");
+        expect(commands).toContain("systemctl --user stop t3code.service");
+        expect(commands).toContain("systemctl --user restart t3code.service");
+      }),
+  );
+
+  it.effect(
+    "discovers and restarts a legacy macOS com.t3tools.t3code.service.plist unit when its T3CODE_HOME matches",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, home, baseDir, commands } = yield* makeHarness("darwin");
+        const path = yield* Path.Path;
+        const legacyPlistPath = path.join(
+          home,
+          "Library",
+          "LaunchAgents",
+          `${BootService.LEGACY_BOOT_SERVICE_LAUNCHD_LABEL}.plist`,
+        );
+        yield* fs.makeDirectory(path.dirname(legacyPlistPath), { recursive: true });
+        yield* fs.writeFileString(
+          legacyPlistPath,
+          [
+            `<?xml version="1.0" encoding="UTF-8"?>`,
+            `<plist version="1.0"><dict>`,
+            `<key>Label</key><string>${BootService.LEGACY_BOOT_SERVICE_LAUNCHD_LABEL}</string>`,
+            `<key>ProgramArguments</key><array><string>/usr/local/bin/t3</string><string>__service-launcher</string></array>`,
+            `<key>EnvironmentVariables</key><dict><key>T3CODE_HOME</key><string>${baseDir}</string></dict>`,
+            `</dict></plist>`,
+          ].join("\n"),
+        );
+
+        commands.length = 0;
+        expect(yield* service.restart).toBe("restarted");
+        expect(commands).toContain(
+          `launchctl bootout --wait gui/501/${BootService.LEGACY_BOOT_SERVICE_LAUNCHD_LABEL}`,
+        );
+        expect(commands).toContain(`launchctl bootstrap gui/501 ${legacyPlistPath}`);
+      }),
+  );
 });
