@@ -278,6 +278,22 @@ export const QuotaRoutingCooldownEntry = Schema.Struct({
 });
 export type QuotaRoutingCooldownEntry = typeof QuotaRoutingCooldownEntry.Type;
 
+export const QuotaRoutingSkipReason = Schema.Literals([
+  "burst_pause",
+  "soft_threshold_handoff",
+  "quota_exhausted",
+  "concurrency_capped",
+  "circuit_open",
+  "review_isolated",
+]);
+export type QuotaRoutingSkipReason = typeof QuotaRoutingSkipReason.Type;
+
+export const QuotaRoutingFiveHourWindowSummary = Schema.Struct({
+  remainingPercent: NonNegativeInt,
+  resetsAt: Schema.NullOr(IsoDateTime),
+});
+export type QuotaRoutingFiveHourWindowSummary = typeof QuotaRoutingFiveHourWindowSummary.Type;
+
 export const QuotaRoutingAccountSnapshot = Schema.Struct({
   slotId: TrimmedNonEmptyString,
   accountLabel: TrimmedNonEmptyString,
@@ -291,6 +307,10 @@ export const QuotaRoutingAccountSnapshot = Schema.Struct({
   recentAssignments: NonNegativeInt,
   recentAssignmentSharePct: NonNegativeInt,
   lastRecentAssignmentAt: Schema.NullOr(IsoDateTime),
+  skipReasons: Schema.optional(Schema.Array(QuotaRoutingSkipReason)),
+  activeConcurrency: Schema.optional(NonNegativeInt),
+  maxConcurrency: Schema.optional(PositiveInt),
+  fiveHourWindow: Schema.optional(Schema.NullOr(QuotaRoutingFiveHourWindowSummary)),
 });
 export type QuotaRoutingAccountSnapshot = typeof QuotaRoutingAccountSnapshot.Type;
 

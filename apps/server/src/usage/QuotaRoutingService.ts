@@ -16,7 +16,9 @@ import {
   type QuotaRoutingAccountState,
   type QuotaRoutingCooldownEntry,
   type QuotaRoutingCooldownScope,
+  type QuotaRoutingFiveHourWindowSummary,
   type QuotaRoutingObservabilitySnapshot,
+  type QuotaRoutingSkipReason,
   type RuntimeMode,
   type ServerProvider,
   type ServerProviderResetCreditOption,
@@ -27,6 +29,7 @@ import {
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { normalizeModelSlug, readCustomModelEntries } from "@t3tools/shared/model";
+import { resolveProjectAutoResumeLimitedThreads } from "@t3tools/shared/projectSettings";
 import {
   antigravityUsageWindowMatchesModel,
   canonicalQuotaEndpoint,
@@ -3516,6 +3519,7 @@ const make = Effect.gen(function* () {
       const providers = yield* providerRegistry.getProviders;
       const sources = yield* usageLimitSources.current;
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      const orchestrationCapableInstanceIds = new Set(yield* adapterRegistry.list());
       const cooldowns = yield* Ref.get(cooldownsRef);
       const ledger = yield* Ref.get(assignmentLedgerRef);
       const cutoff = nowMs - RECENT_ASSIGNMENT_WINDOW_MS;
@@ -3553,10 +3557,144 @@ const make = Effect.gen(function* () {
 
       // Diagnostic reads stay strictly read-only so observing status never mutates shared cooldown state.
       const observedWorkspaces = yield* Ref.get(observedWorkspacesRef);
+      const circuits = yield* Ref.get(circuitsRef);
+      const activeTurnsMap = yield* Ref.get(activeTurnsRef);
+      const pendingReservations = (yield* Ref.get(pendingReservationsRef)).filter(
+        (reservation) => reservation.expiresAtMs > nowMs,
+      );
       const evidence = buildWorkspaceEvidence(providers, sources, observedWorkspaces);
       const effectiveCooldowns = promoteEnrichedCooldowns(cooldowns, evidence) ?? cooldowns;
+
+      const identityByInstance = new Map<ProviderInstanceId, ProviderAccountIdentity>();
+      const runsByAccount = new Map<string, Set<string>>();
+      const activeByInstance = new Map<ProviderInstanceId, number>();
+      for (const provider of providers) {
+        identityByInstance.set(
+          provider.instanceId,
+          resolveProviderAccountIdentity(provider, sources),
+        );
+      }
+      for (const [instanceId, runs] of activeTurnsMap) {
+        if (runs.size === 0) continue;
+        activeByInstance.set(instanceId, runs.size);
+        const identity = identityByInstance.get(instanceId);
+        if (identity?.kind === "single") {
+          let accountRuns = runsByAccount.get(identity.key);
+          if (accountRuns === undefined) {
+            accountRuns = new Set<string>();
+            runsByAccount.set(identity.key, accountRuns);
+          }
+          for (const runId of runs) accountRuns.add(runId);
+        }
+      }
+      const activeByAccount = new Map<string, number>();
+      for (const [accountKey, runs] of runsByAccount) {
+        activeByAccount.set(accountKey, runs.size);
+      }
+      for (const reservation of pendingReservations) {
+        activeByInstance.set(
+          reservation.instanceId,
+          (activeByInstance.get(reservation.instanceId) ?? 0) + 1,
+        );
+        const accountKey =
+          reservation.accountKey ??
+          (() => {
+            const identity = identityByInstance.get(reservation.instanceId);
+            return identity?.kind === "single" ? identity.key : undefined;
+          })();
+        if (accountKey !== undefined) {
+          activeByAccount.set(accountKey, (activeByAccount.get(accountKey) ?? 0) + 1);
+        }
+      }
+
+      const reviewIsolatedInstances = new Set<ProviderInstanceId>();
+      const reviewBinding = settings.modelOrchestration.roleBindings.review;
+      if (
+        settings.modelOrchestration.enabled &&
+        settings.modelOrchestration.primaryOrchestrator !== null &&
+        reviewBinding !== undefined
+      ) {
+        const primaryChain = resolveOrchestrationModelChain(settings.modelOrchestration, "primary");
+        if (primaryChain.length > 0) {
+          const nonReviewInstances = new Set<ProviderInstanceId>();
+          const globalNonReviewModels = new Set<string>();
+          for (const item of primaryChain) {
+            nonReviewInstances.add(item.instanceId);
+            globalNonReviewModels.add(item.model);
+          }
+          for (const [role, binding] of Object.entries(settings.modelOrchestration.roleBindings)) {
+            if (role === "review" || binding === undefined) continue;
+            nonReviewInstances.add(binding.primary.instanceId);
+            globalNonReviewModels.add(binding.primary.model);
+            for (const fallback of binding.fallbacks ?? []) {
+              nonReviewInstances.add(fallback.instanceId);
+              globalNonReviewModels.add(fallback.model);
+            }
+          }
+          if (settings.defaultModelSelection !== null) {
+            nonReviewInstances.add(settings.defaultModelSelection.instanceId);
+            globalNonReviewModels.add(settings.defaultModelSelection.model);
+          }
+          const providerById = new Map(providers.map((p) => [p.instanceId, p]));
+          const reviewChain = resolveOrchestrationModelChain(settings.modelOrchestration, "review");
+          const reviewOnlyInstanceIds = new Set<ProviderInstanceId>();
+          for (const item of reviewChain) {
+            if (!nonReviewInstances.has(item.instanceId)) {
+              reviewOnlyInstanceIds.add(item.instanceId);
+            }
+          }
+          for (const instanceId of reviewOnlyInstanceIds) {
+            const reviewProvider = providerById.get(instanceId);
+            if (reviewProvider === undefined) continue;
+            const reviewConfig = Object.hasOwn(settings.providerInstances, instanceId)
+              ? settings.providerInstances[instanceId]
+              : undefined;
+            const customModels =
+              reviewConfig?.config !== null &&
+              typeof reviewConfig?.config === "object" &&
+              !Array.isArray(reviewConfig.config)
+                ? (reviewConfig.config as { readonly customModels?: unknown }).customModels
+                : undefined;
+
+            const candidateNonReviewModels = new Set(globalNonReviewModels);
+            for (const [pid, override] of Object.entries(settings.projectSettingsOverrides)) {
+              if (!resolveProjectProviderInstanceEnabled(settings, pid as ProjectId, instanceId)) {
+                continue;
+              }
+              if (override.defaultModelSelection != null) {
+                candidateNonReviewModels.add(override.defaultModelSelection.model);
+              }
+            }
+            for (const peer of providers) {
+              if (
+                peer.instanceId === instanceId ||
+                !peer.enabled ||
+                peer.driver !== reviewProvider.driver ||
+                reviewOnlyInstanceIds.has(peer.instanceId)
+              ) {
+                continue;
+              }
+              for (const model of peer.models) {
+                candidateNonReviewModels.add(model.slug);
+              }
+            }
+
+            // Only report review_isolated when neither global/project defaults nor other
+            // non-review same-driver instances can fall back to this reviewer instance.
+            const reachableByNonReviewModel = [...candidateNonReviewModels].some(
+              (canonicalModel) =>
+                resolveProviderModelForCanonical(reviewProvider, canonicalModel, customModels) !==
+                undefined,
+            );
+            if (!reachableByNonReviewModel) {
+              reviewIsolatedInstances.add(instanceId);
+            }
+          }
+        }
+      }
+
       const driverOrdinals = new Map<string, number>();
-      const accounts: Array<QuotaRoutingAccountSnapshot> = routableProviders.map((provider) => {
+      const evaluated = routableProviders.map((provider) => {
         const ordinal = (driverOrdinals.get(provider.driver) ?? 0) + 1;
         driverOrdinals.set(provider.driver, ordinal);
         const prefix = DRIVER_DISPLAY_PREFIX[provider.driver] ?? "Provider";
@@ -3566,7 +3704,9 @@ const make = Effect.gen(function* () {
         const instanceConfig = settings.providerInstances[provider.instanceId];
         const billingKind = resolveProviderBillingKind(instanceConfig, provider.driver);
         const routingPriority = instanceConfig?.routingPriority ?? null;
-        const identity = resolveProviderAccountIdentity(provider, sources);
+        const identity =
+          identityByInstance.get(provider.instanceId) ??
+          resolveProviderAccountIdentity(provider, sources);
         const currentProfileId = provider.auth.profileId?.trim() || undefined;
         const instancePrefix = `instance:${provider.instanceId}\0`;
 
@@ -3578,6 +3718,8 @@ const make = Effect.gen(function* () {
             consecutiveFailures: number;
           }
         >();
+        let hasBurstPauseCooldown = false;
+        let hasQuotaResetCooldown = false;
         for (const [key, entry] of effectiveCooldowns) {
           const isInstanceKey = key.startsWith(instancePrefix);
           if (
@@ -3606,6 +3748,14 @@ const make = Effect.gen(function* () {
               ))
           ) {
             continue;
+          }
+          if (entry.failureKind !== "auth") {
+            const resetMs = Date.parse(entry.resetAt ?? "");
+            if (entry.scope === "*" && Number.isFinite(resetMs) && resetMs > entry.failedAtMs) {
+              hasQuotaResetCooldown = true;
+            } else {
+              hasBurstPauseCooldown = true;
+            }
           }
           const mapped = mapCooldownScope(entry.scope);
           const prev = scopeMap.get(mapped.scope);
@@ -3636,6 +3786,137 @@ const make = Effect.gen(function* () {
           maxUntilMs > nowMs ? DateTime.formatIso(DateTime.makeUnsafe(maxUntilMs)) : null;
         const cooldownRemainingMs =
           maxUntilMs > nowMs ? Math.max(0, Math.round(maxUntilMs - nowMs)) : 0;
+
+        const circuitKey = circuitKeyForIdentity(provider.instanceId, identity);
+        const circuitEntry =
+          circuits.get(circuitKey) ?? circuits.get(`instance:${provider.instanceId}`);
+        const circuitBlocking =
+          circuitEntry !== undefined &&
+          ((circuitEntry.state === "open" && nowMs < circuitEntry.cooldownUntilMs) ||
+            circuitEntry.halfOpenProbeRunId !== undefined ||
+            (circuitEntry.halfOpenProbeLeaseUntilMs !== undefined &&
+              nowMs < circuitEntry.halfOpenProbeLeaseUntilMs));
+
+        const activeConcurrency =
+          identity.kind === "single"
+            ? Math.max(
+                activeByAccount.get(identity.key) ?? 0,
+                activeByInstance.get(provider.instanceId) ?? 0,
+              )
+            : (activeByInstance.get(provider.instanceId) ?? 0);
+        const maxConcurrency =
+          billingKind === "subscription" && identity.kind === "single"
+            ? DEFAULT_MAX_CONCURRENT_TURNS_PER_NATIVE_ACCOUNT
+            : undefined;
+        const concurrencyCapped =
+          maxConcurrency !== undefined && activeConcurrency >= maxConcurrency;
+
+        const modelSlugs = provider.models.map((model) => model.slug);
+
+        // Resolve 5h window summary using the live router's authoritative quota source precedence
+        // and model-scoped routability (hubRoutes + applicableWindows), then take the best
+        // remaining percentage across routable models so partial exhaustion stays consistent.
+        const httpQuota = assessHttpRelayQuota(
+          provider,
+          sources,
+          settings,
+          nowMs,
+          DEFAULT_MAX_AGE_MS,
+        );
+        let fiveHourWindow: QuotaRoutingFiveHourWindowSummary | null = null;
+        if (
+          httpQuota === null &&
+          provider.quotaMode !== "off" &&
+          provider.quotaMode !== "local_estimate"
+        ) {
+          const hubs = instanceHubs(provider, sources);
+          const readingPairs: Array<{
+            readonly limits: ServerProviderUsageLimits | undefined;
+            readonly modelSlug: string;
+            readonly driver: ProviderDriverKind;
+          }> = [];
+          if (hubs.length > 0) {
+            for (const modelSlug of modelSlugs) {
+              for (const hub of hubs) {
+                for (const account of hub.accounts.filter(
+                  hubRoutes([hub], provider.driver, modelSlug),
+                )) {
+                  readingPairs.push({
+                    limits: account.usageLimits,
+                    modelSlug,
+                    driver: account.driver,
+                  });
+                }
+              }
+            }
+          } else if (provider.quotaMode !== "linked_source") {
+            for (const modelSlug of modelSlugs) {
+              readingPairs.push({
+                limits: provider.usageLimits,
+                modelSlug,
+                driver: provider.driver,
+              });
+            }
+          }
+
+          for (const { limits, modelSlug, driver } of readingPairs) {
+            const limitsCheckedAtMs = Date.parse(limits?.checkedAt ?? "");
+            const limitsFresh =
+              limits !== undefined &&
+              limits.unavailable === undefined &&
+              Number.isFinite(limitsCheckedAtMs) &&
+              limitsCheckedAtMs <= nowMs + MINUTE_MS &&
+              nowMs - limitsCheckedAtMs <= DEFAULT_MAX_AGE_MS;
+            if (!limitsFresh) continue;
+            const matchingFiveHour = applicableWindows(limits, driver, modelSlug).filter(
+              (window) =>
+                !(window.id.startsWith("seven_day_") && window.id !== "seven_day") &&
+                (window.id === "five_hour" ||
+                  (window.windowDurationMins !== undefined &&
+                    window.windowDurationMins >= 240 &&
+                    window.windowDurationMins <= 360) ||
+                  (window.kind === "session" &&
+                    window.windowDurationMins === undefined &&
+                    window.id === "primary" &&
+                    driver === "codex")),
+            );
+            for (const candidate of matchingFiveHour) {
+              const resetMs = Date.parse(candidate.resetsAt ?? "");
+              const resetPassed = Number.isFinite(resetMs) && resetMs <= nowMs;
+              const used = resetPassed ? 0 : candidate.usedPercent;
+              const remainingPercent = Math.max(0, Math.min(100, Math.round(100 - used)));
+              const resetsAt =
+                candidate.resetsAt !== undefined && Number.isFinite(resetMs)
+                  ? DateTime.formatIso(DateTime.makeUnsafe(resetMs))
+                  : null;
+              if (fiveHourWindow === null || remainingPercent > fiveHourWindow.remainingPercent) {
+                fiveHourWindow = { remainingPercent, resetsAt };
+              }
+            }
+          }
+        }
+
+        // Reuse the live router's quota assessment (source precedence + quotaMode + model scoping):
+        // mark account-wide quota_exhausted only when every advertised model is exhausted or an
+        // account-wide (*) reset cooldown is active.
+        const allModelsExhausted =
+          modelSlugs.length > 0 &&
+          modelSlugs.every((modelSlug) => {
+            const assessed = assessProviderQuota(
+              provider,
+              sources,
+              settings,
+              modelSlug,
+              nowMs,
+              DEFAULT_MAX_AGE_MS,
+            );
+            return assessed === "empty_pool" || assessed.status === "exhausted";
+          });
+        const quotaExhausted = allModelsExhausted || hasQuotaResetCooldown;
+        const softThresholdModels = quotaExhausted
+          ? []
+          : modelSlugs.filter((modelSlug) => isSessionAtSoftThreshold(provider, modelSlug, nowMs));
+
         const ready =
           provider.enabled &&
           provider.installed &&
@@ -3643,7 +3924,7 @@ const make = Effect.gen(function* () {
           provider.status === "ready";
         const state: QuotaRoutingAccountState = !provider.enabled
           ? "disabled"
-          : activeCooldowns.length > 0
+          : activeCooldowns.length > 0 || circuitBlocking
             ? "cooling_down"
             : !ready
               ? "unavailable"
@@ -3653,22 +3934,175 @@ const make = Effect.gen(function* () {
           totalRecentAssignments > 0
             ? Math.round((recent.count * 100) / totalRecentAssignments)
             : 0;
+
         return {
+          provider,
+          identity,
+          modelSlugSet: new Set(modelSlugs),
           slotId,
           accountLabel,
-          driverKind: provider.driver,
           billingKind,
           routingPriority,
           state,
           coolingDownUntil,
           cooldownRemainingMs,
           activeCooldowns,
-          recentAssignments: recent.count,
+          recent,
           recentAssignmentSharePct,
+          circuitBlocking,
+          concurrencyCapped,
+          quotaExhausted,
+          softThresholdModels,
+          hasBurstPauseCooldown,
+          activeConcurrency,
+          maxConcurrency,
+          fiveHourWindow,
+        };
+      });
+
+      const liveProjectIds: ReadonlyArray<ProjectId> = Option.isSome(sqlOption)
+        ? yield* sqlOption.value<{ readonly project_id: string }>`
+            SELECT project_id FROM projection_projects WHERE deleted_at IS NULL
+          `.pipe(
+            Effect.map((rows) => rows.map((row) => row.project_id as ProjectId)),
+            Effect.orElseSucceed(() => [] as ReadonlyArray<ProjectId>),
+          )
+        : [];
+      const globallyReferencedInstances = new Set<ProviderInstanceId>();
+      if (settings.defaultModelSelection !== null) {
+        globallyReferencedInstances.add(settings.defaultModelSelection.instanceId);
+      }
+      if (settings.modelOrchestration.enabled) {
+        if (settings.modelOrchestration.primaryOrchestrator !== null) {
+          globallyReferencedInstances.add(
+            settings.modelOrchestration.primaryOrchestrator.instanceId,
+          );
+        }
+        for (const binding of Object.values(settings.modelOrchestration.roleBindings)) {
+          if (binding === undefined) continue;
+          globallyReferencedInstances.add(binding.primary.instanceId);
+          for (const fallback of binding.fallbacks ?? []) {
+            globallyReferencedInstances.add(fallback.instanceId);
+          }
+        }
+      }
+      const overrideProjectEntries = Object.entries(settings.projectSettingsOverrides);
+      const accounts: Array<QuotaRoutingAccountSnapshot> = evaluated.map((item) => {
+        // Match rankQuotaCandidates + QuotaFailoverWorker hard admission rules across all
+        // eligible live projects (or override projects + global scope when no project table).
+        const evalProjectIds: Array<ProjectId | null> = [];
+        if (liveProjectIds.length > 0) {
+          for (const pid of liveProjectIds) {
+            if (resolveProjectProviderInstanceEnabled(settings, pid, item.provider.instanceId)) {
+              evalProjectIds.push(pid);
+            }
+          }
+        } else {
+          for (const [rawPid] of overrideProjectEntries) {
+            const pid = rawPid as ProjectId;
+            if (resolveProjectProviderInstanceEnabled(settings, pid, item.provider.instanceId)) {
+              evalProjectIds.push(pid);
+            }
+          }
+          if (
+            overrideProjectEntries.length === 0 ||
+            globallyReferencedInstances.has(item.provider.instanceId)
+          ) {
+            evalProjectIds.push(null);
+          }
+        }
+
+        const hasHandoffTarget =
+          orchestrationCapableInstanceIds.has(item.provider.instanceId) &&
+          item.softThresholdModels.length > 0 &&
+          evalProjectIds.some(
+            (pid) =>
+              (settings.modelOrchestration.enabled ||
+                resolveProjectAutoResumeLimitedThreads(
+                  settings,
+                  pid,
+                  serverSettings.managedPolicy,
+                )) &&
+              resolveProjectProviderInstanceEnabled(settings, pid, item.provider.instanceId) &&
+              item.softThresholdModels.some((modelSlug) =>
+                evaluated.some((other) => {
+                  if (
+                    other.provider.instanceId === item.provider.instanceId ||
+                    other.provider.driver !== item.provider.driver ||
+                    !other.provider.enabled ||
+                    !other.provider.installed ||
+                    !isProviderAvailable(other.provider) ||
+                    other.provider.status === "error" ||
+                    other.provider.status === "disabled" ||
+                    other.provider.auth.status === "unauthenticated" ||
+                    !orchestrationCapableInstanceIds.has(other.provider.instanceId) ||
+                    !resolveProjectProviderInstanceEnabled(
+                      settings,
+                      pid,
+                      other.provider.instanceId,
+                    ) ||
+                    other.billingKind === "balance_relay" ||
+                    other.circuitBlocking ||
+                    other.concurrencyCapped ||
+                    other.activeCooldowns.length > 0 ||
+                    (item.identity.kind === "single" &&
+                      other.identity.kind === "single" &&
+                      other.identity.key === item.identity.key) ||
+                    !other.modelSlugSet.has(modelSlug)
+                  ) {
+                    return false;
+                  }
+                  const assessed = assessProviderQuota(
+                    other.provider,
+                    sources,
+                    settings,
+                    modelSlug,
+                    nowMs,
+                    DEFAULT_MAX_AGE_MS,
+                  );
+                  return (
+                    assessed !== "empty_pool" &&
+                    assessed.status !== "exhausted" &&
+                    hasPlentifulSessionHeadroom(other.provider, modelSlug, nowMs)
+                  );
+                }),
+              ),
+          );
+        const skipReasons: Array<QuotaRoutingSkipReason> = [];
+        if (item.circuitBlocking) skipReasons.push("circuit_open");
+        if (item.concurrencyCapped) skipReasons.push("concurrency_capped");
+        if (item.quotaExhausted) {
+          skipReasons.push("quota_exhausted");
+        } else if (hasHandoffTarget) {
+          skipReasons.push("soft_threshold_handoff");
+        }
+        if (item.hasBurstPauseCooldown && !item.quotaExhausted) {
+          skipReasons.push("burst_pause");
+        }
+        if (reviewIsolatedInstances.has(item.provider.instanceId)) {
+          skipReasons.push("review_isolated");
+        }
+
+        return {
+          slotId: item.slotId,
+          accountLabel: item.accountLabel,
+          driverKind: item.provider.driver,
+          billingKind: item.billingKind,
+          routingPriority: item.routingPriority,
+          state: item.state,
+          coolingDownUntil: item.coolingDownUntil,
+          cooldownRemainingMs: item.cooldownRemainingMs,
+          activeCooldowns: item.activeCooldowns,
+          recentAssignments: item.recent.count,
+          recentAssignmentSharePct: item.recentAssignmentSharePct,
           lastRecentAssignmentAt:
-            recent.lastAssignedMs !== null
-              ? DateTime.formatIso(DateTime.makeUnsafe(recent.lastAssignedMs))
+            item.recent.lastAssignedMs !== null
+              ? DateTime.formatIso(DateTime.makeUnsafe(item.recent.lastAssignedMs))
               : null,
+          skipReasons,
+          activeConcurrency: item.activeConcurrency,
+          ...(item.maxConcurrency === undefined ? {} : { maxConcurrency: item.maxConcurrency }),
+          fiveHourWindow: item.fiveHourWindow,
         };
       });
 
