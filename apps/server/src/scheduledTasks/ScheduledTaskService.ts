@@ -34,10 +34,12 @@ import * as Digest from "effect/crypto/Digest";
 import * as Mac from "effect/crypto/Mac";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
 import * as Metric from "effect/Metric";
 import * as Layer from "effect/Layer";
@@ -154,13 +156,58 @@ interface RateWindow {
   readonly rejectedLogged: boolean;
 }
 
+export type SubjectConflictPolicy = "queue" | "cancel_previous" | "ignore";
+
 export interface WebhookTriggerRequest extends WebhookRequest {
   readonly hookId: string;
   readonly token: string;
   readonly body: Uint8Array;
   readonly relayDeliveryId?: string;
   readonly receivedAt?: string;
+  readonly subjectKey?: string;
+  readonly subjectConflictPolicy?: SubjectConflictPolicy;
 }
+
+const headerValueCaseInsensitive = (
+  headers: Readonly<Record<string, string>>,
+  target: string,
+): string | undefined => {
+  const lower = target.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lower) return value;
+  }
+  return undefined;
+};
+
+const parseSubjectConflictPolicy = (
+  value: string | undefined,
+): SubjectConflictPolicy | undefined => {
+  if (value === undefined) return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "queue" || normalized === "cancel_previous" || normalized === "ignore") {
+    return normalized;
+  }
+  return undefined;
+};
+
+export const resolveWebhookSubjectConflict = (
+  request: WebhookTriggerRequest,
+): {
+  readonly subjectKey: string | undefined;
+  readonly policy: SubjectConflictPolicy;
+} => {
+  const rawKey =
+    request.subjectKey ?? headerValueCaseInsensitive(request.headers, "x-zxcz-subject-key");
+  const trimmedKey = rawKey?.trim();
+  const subjectKey = trimmedKey !== undefined && trimmedKey.length > 0 ? trimmedKey : undefined;
+  const policy =
+    request.subjectConflictPolicy ??
+    parseSubjectConflictPolicy(
+      headerValueCaseInsensitive(request.headers, "x-zxcz-subject-conflict-policy"),
+    ) ??
+    "queue";
+  return { subjectKey, policy };
+};
 
 export type WebhookDeliveryOutcome =
   | "accepted"
@@ -554,6 +601,13 @@ export const layer = Layer.effect(
     const webhookPermits = yield* Ref.make<ReadonlyMap<ScheduledTaskId, Semaphore.Semaphore>>(
       new Map(),
     );
+    type SubjectSlotEntry = {
+      readonly deliveryId: ScheduledTaskWebhookDeliveryId;
+      readonly fiber: Fiber.Fiber<boolean, ScheduledTaskError> | null;
+    };
+    const webhookSubjectInFlight = yield* Ref.make<
+      ReadonlyMap<string, ReadonlyArray<SubjectSlotEntry>>
+    >(new Map());
     // Include creation time so late deliveries cannot decrement a recreated task's count.
     const webhookQueued = yield* Ref.make<ReadonlyMap<string, number>>(new Map());
     const webhookRateWindows = yield* Ref.make<ReadonlyMap<ScheduledTaskId, RateWindow>>(new Map());
@@ -2383,6 +2437,23 @@ export const layer = Layer.effect(
       // held on the relay, so it must give up its claim or the next pass
       // would treat it as already delivered.
       let claimAcquired = false;
+      let subjectReservedKey: string | undefined;
+      const removeSubjectEntry = (slotKey: string) =>
+        Ref.update(webhookSubjectInFlight, (current) => {
+          const entries = current.get(slotKey);
+          if (entries === undefined) return current;
+          const remaining = entries.filter((entry) => entry.deliveryId !== deliveryId);
+          const next = new Map(current);
+          if (remaining.length === 0) next.delete(slotKey);
+          else next.set(slotKey, remaining);
+          return next;
+        });
+      const releaseUnownedSubjectReservation = Effect.suspend(() => {
+        if (subjectReservedKey === undefined) return Effect.void;
+        const slotKey = subjectReservedKey;
+        subjectReservedKey = undefined;
+        return removeSubjectEntry(slotKey);
+      });
       const releaseClaim = <A>(result: A) =>
         !claimAcquired || request.relayDeliveryId === undefined
           ? Effect.succeed(result)
@@ -2510,6 +2581,12 @@ export const layer = Layer.effect(
               outcome: "filtered" as const,
             });
           }
+
+          const subjectConflict = resolveWebhookSubjectConflict(request);
+          const subjectSlotKey =
+            subjectConflict.subjectKey !== undefined
+              ? `${task.id}:${subjectConflict.subjectKey}`
+              : undefined;
 
           const runWindow = (yield* Ref.get(webhookRateWindows)).get(task.id);
           if (
@@ -2686,20 +2763,109 @@ export const layer = Layer.effect(
               outcome: "duplicate",
             } as const);
           }
+          // Admit subject conflict only after rate-limit, dedupe, prompt-size, and capacity checks
+          // pass so rejected cancel_previous requests never erase an active subject's tracking.
+          let previousSubjectEntries: ReadonlyArray<SubjectSlotEntry> = [];
+          if (subjectSlotKey !== undefined) {
+            const admission = yield* Ref.modify<
+              ReadonlyMap<string, ReadonlyArray<SubjectSlotEntry>>,
+              { readonly ignored: boolean; readonly previous: ReadonlyArray<SubjectSlotEntry> }
+            >(webhookSubjectInFlight, (current) => {
+              const existing = current.get(subjectSlotKey) ?? [];
+              if (subjectConflict.policy === "ignore" && existing.length > 0) {
+                return [{ ignored: true, previous: [] }, current];
+              }
+              const placeholder: SubjectSlotEntry = { deliveryId, fiber: null };
+              const next = new Map(current);
+              if (subjectConflict.policy === "cancel_previous") {
+                next.set(subjectSlotKey, [placeholder]);
+                return [{ ignored: false, previous: existing }, next];
+              }
+              next.set(subjectSlotKey, [...existing, placeholder]);
+              return [{ ignored: false, previous: [] }, next];
+            });
+            if (admission.ignored) {
+              yield* release;
+              if (yield* takeFilteredLogSlot(task.id, DateTime.toEpochMillis(now))) {
+                yield* log("filtered", {
+                  signatureVerified: signature !== null,
+                  error: `Ignored due to active webhook delivery for subject "${subjectConflict.subjectKey}".`,
+                });
+              }
+              yield* observe("filtered");
+              return yield* releaseClaim({
+                _tag: "accepted" as const,
+                deliveryId,
+                outcome: "filtered" as const,
+              });
+            }
+            subjectReservedKey = subjectSlotKey;
+            previousSubjectEntries = admission.previous;
+          }
           yield* observe("accepted");
           const permit = yield* webhookPermit(task.id);
-          yield* runWebhookDelivery(task, deliveryId, rendered.prompt).pipe(
-            permit.withPermits(1),
-            Effect.ensuring(release),
+          for (const previous of previousSubjectEntries) {
+            if (previous.fiber !== null) {
+              yield* Fiber.interrupt(previous.fiber).pipe(Effect.forkIn(serviceScope));
+            }
+          }
+          const registered = yield* Deferred.make<void>();
+          const fiber = yield* Deferred.await(registered).pipe(
+            Effect.andThen(
+              Effect.gen(function* () {
+                if (subjectSlotKey !== undefined) {
+                  const stillActive = (yield* Ref.get(webhookSubjectInFlight))
+                    .get(subjectSlotKey)
+                    ?.some((entry) => entry.deliveryId === deliveryId);
+                  if (stillActive !== true) {
+                    yield* markDeliveryFailed(
+                      deliveryId,
+                      "Superseded by a newer webhook delivery.",
+                    );
+                    yield* releaseFailedDelivery(deliveryId);
+                    return false;
+                  }
+                }
+                return yield* runWebhookDelivery(task, deliveryId, rendered.prompt).pipe(
+                  permit.withPermits(1),
+                  Effect.onInterrupt(() =>
+                    markDeliveryFailed(deliveryId, "Cancelled by a newer webhook delivery.").pipe(
+                      Effect.andThen(releaseFailedDelivery(deliveryId)),
+                      Effect.ignore,
+                    ),
+                  ),
+                );
+              }),
+            ),
+            Effect.ensuring(
+              Effect.all([
+                release,
+                subjectSlotKey === undefined ? Effect.void : removeSubjectEntry(subjectSlotKey),
+              ]),
+            ),
             // A relay-delivered webhook is traced to the relay; the run it starts is local work
             // whose spans carry workspace paths.
             withLocalTracing,
             Effect.forkIn(serviceScope),
           );
+          if (subjectSlotKey !== undefined) {
+            yield* Ref.update(webhookSubjectInFlight, (current) => {
+              const entries = current.get(subjectSlotKey);
+              if (entries === undefined) return current;
+              const updated = entries.map((entry) =>
+                entry.deliveryId === deliveryId ? { ...entry, fiber } : entry,
+              );
+              return new Map(current).set(subjectSlotKey, updated);
+            });
+          }
+          // Forked fiber owns cleanup of the subject reservation now.
+          subjectReservedKey = undefined;
+          yield* Deferred.succeed(registered, undefined);
           // Dispatch owns the accepted delivery now; retries must keep its claim.
           claimAcquired = false;
           return { _tag: "accepted" as const, deliveryId, outcome: "accepted" as const };
         }).pipe(
+          Effect.ensuring(releaseUnownedSubjectReservation),
           Effect.onError(() =>
             Effect.all([
               releaseClaim(undefined),

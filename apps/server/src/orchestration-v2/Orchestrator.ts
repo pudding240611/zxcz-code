@@ -1,4 +1,5 @@
 import { resolveProjectAutoResumeLimitedThreads } from "@t3tools/shared/projectSettings";
+import { detectDelegationWaitCycle, evaluateDelegationStrikeBreaker } from "./DelegationGuard.ts";
 import {
   quotaLineage,
   quotaScheduleDue,
@@ -5272,7 +5273,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: "A thread cannot watch itself.",
+          cause: "deadlock_detected: A thread cannot watch itself.",
         });
       }
       const targetThread = yield* projectionStore
@@ -5292,28 +5293,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const allWatchers = yield* projectionStore
         .getThreadsWithThreadWatches()
         .pipe(mapDispatchError(command));
-      const adjacency = new Map<ThreadId, ReadonlyArray<ThreadId>>(
+      const waitEdges = new Map<ThreadId, ReadonlySet<ThreadId>>(
         allWatchers.map((entry) => [
           entry.id,
-          entry.threadWatches.map((watch) => watch.targetThreadId),
+          new Set(entry.threadWatches.map((watch) => watch.targetThreadId)),
         ]),
       );
-      const visited = new Set<ThreadId>();
-      const queue: Array<ThreadId> = [command.targetThreadId];
-      while (queue.length > 0) {
-        const current = queue.shift()!;
-        if (current === command.threadId) {
-          return yield* new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause: "Cannot create a circular thread watch.",
-          });
-        }
-        if (visited.has(current)) continue;
-        visited.add(current);
-        for (const next of adjacency.get(current) ?? []) {
-          if (!visited.has(next)) queue.push(next);
-        }
+      const cycleCheck = detectDelegationWaitCycle({
+        waitEdges,
+        watcherThreadId: command.threadId,
+        targetThreadId: command.targetThreadId,
+      });
+      if (cycleCheck.detected) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `${cycleCheck.code}: Cannot create a circular thread watch (${cycleCheck.cycle.join(" -> ")}).`,
+        });
       }
       const targetRuns = yield* projectionStore
         .getThreadRecords(command.targetThreadId, ["runs"])
@@ -11253,6 +11249,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
+  const delegationOutcomesByParent = new Map<
+    ThreadId,
+    Array<{ readonly id: string; readonly status: string; readonly updatedAtMs: number }>
+  >();
+  const recordDelegationOutcome = (event: OrchestrationV2DomainEvent) => {
+    if (event.type !== "subagent.updated" || event.payload.origin !== "app_owned") return;
+    const status = event.payload.status;
+    if (status !== "failed" && status !== "completed") return;
+    const parentThreadId = event.payload.threadId;
+    const existing = delegationOutcomesByParent.get(parentThreadId) ?? [];
+    const filtered = existing.filter((entry) => entry.id !== event.payload.id);
+    filtered.push({
+      id: event.payload.id,
+      status,
+      updatedAtMs: DateTime.toEpochMillis(event.payload.completedAt ?? event.payload.updatedAt),
+    });
+    if (filtered.length > 12) filtered.splice(0, filtered.length - 12);
+    delegationOutcomesByParent.delete(parentThreadId);
+    delegationOutcomesByParent.set(parentThreadId, filtered);
+    if (delegationOutcomesByParent.size > 512) {
+      const oldestKey = delegationOutcomesByParent.keys().next().value;
+      if (oldestKey !== undefined) delegationOutcomesByParent.delete(oldestKey);
+    }
+  };
+
   const dispatchDelegatedTaskRequest = Effect.fn("orchestrationV2.dispatch.delegatedTaskRequest")(
     function* (
       command: Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>,
@@ -11299,6 +11320,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: command.type,
           cause: `Parent node ${command.parentNodeId} is not part of active run ${parentRun.id}.`,
         });
+      }
+      const recentDelegations = delegationOutcomesByParent.get(command.parentThreadId);
+      if (recentDelegations !== undefined && recentDelegations.length > 0) {
+        const delegationNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        const strikeCheck = evaluateDelegationStrikeBreaker({
+          outcomes: recentDelegations,
+          nowMs: delegationNowMs,
+        });
+        if (strikeCheck.tripped) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `${strikeCheck.code}: parent thread ${command.parentThreadId} hit ${strikeCheck.consecutiveFailures} consecutive delegated task failures within the circuit window.`,
+          });
+        }
       }
 
       const childProjectId = command.targetProjectId ?? parentProjection.thread.projectId;
@@ -19789,6 +19825,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         startNextQueuedRun(command.threadId, { latestRunEnded: true }),
       );
     }
+    for (const stored of committed.storedEvents) {
+      recordDelegationOutcome(stored.event);
+    }
 
     return {
       sequence: committed.receipt.resultSequence,
@@ -20133,6 +20172,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const holdingTaskIdsByProviderThread = new Map<string, ReadonlySet<string>>();
   const settlesChildWork = (stored: OrchestrationV2StoredEvent) => {
     const { event } = stored;
+    recordDelegationOutcome(event);
     if (event.type === "subagent.updated")
       return !isOrchestrationV2WorkActive(event.payload.status);
     if (event.type !== "provider-thread.updated") return false;

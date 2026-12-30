@@ -117,19 +117,44 @@ const make = Effect.gen(function* () {
     Effect.catch((cause) => Effect.logWarning("Database storage inspection failed", { cause })),
   );
 
+  const hasActiveStreamingRuns = Effect.fn("DatabaseStorage.hasActiveStreamingRuns")(function* () {
+    const rows = yield* sql<{ readonly present: number }>`
+        SELECT 1 AS present
+        FROM orchestration_v2_projection_runs
+        WHERE status IN ('preparing', 'starting', 'running')
+        LIMIT 1
+      `.pipe(
+      // Fail-safe: defer vacuum if active-run state cannot be inspected.
+      Effect.orElseSucceed(() => [{ present: 1 }] as ReadonlyArray<{ readonly present: number }>),
+    );
+    return rows.length > 0;
+  });
+
   const reclaim = Effect.suspend(() => {
     let page = 0;
+    let deferredByActiveRun = false;
     return Effect.gen(function* () {
       if (!(yield* readLayout).incrementalVacuum) return;
       // The driver steps once per statement; incremental_vacuum frees one page per step. Yield between pages.
       for (; page < RECLAIM_PAGES_PER_PASS; page++) {
+        if (page % 32 === 0 && (yield* hasActiveStreamingRuns())) {
+          deferredByActiveRun = true;
+          break;
+        }
         const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
         if ((free[0]?.freelist_count ?? 0) === 0) break;
         yield* sql`PRAGMA incremental_vacuum(1)`;
         yield* Effect.yieldNow;
       }
     }).pipe(
-      Effect.ensuring(Effect.suspend(() => Effect.annotateCurrentSpan("db.reclaimed_pages", page))),
+      Effect.ensuring(
+        Effect.suspend(() =>
+          Effect.annotateCurrentSpan({
+            "db.reclaimed_pages": page,
+            "db.reclaim_deferred_active_run": deferredByActiveRun,
+          }),
+        ),
+      ),
       Effect.catch((cause) => Effect.logWarning("Database space reclamation failed", { cause })),
       // The pass owns the span; tracing each page's two PRAGMAs floods the server trace.
       Effect.withTracerEnabled(false),

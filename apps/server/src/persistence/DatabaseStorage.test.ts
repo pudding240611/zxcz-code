@@ -265,3 +265,56 @@ it.effect(
       );
     }).pipe(Effect.provide(testConfig.pipe(Layer.provideMerge(NodeServices.layer)))),
 );
+
+it.effect("configures bounded SQLite cache_size pragma and defers reclaim during active runs", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const [cacheRow] = yield* sql<{ cache_size: number }>`PRAGMA cache_size`;
+    assert.equal(cacheRow?.cache_size, -16384);
+
+    // Create freelist pages so incremental_vacuum has real pages to reclaim.
+    yield* sql`CREATE TABLE reclaim_defer_scratch (id INTEGER PRIMARY KEY, blob TEXT)`;
+    const payload = "x".repeat(4000);
+    for (let i = 0; i < 20; i++) {
+      yield* sql`INSERT INTO reclaim_defer_scratch (blob) VALUES (${payload})`;
+    }
+    yield* sql`DROP TABLE reclaim_defer_scratch`;
+    const freeCount = sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`.pipe(
+      Effect.map((rows) => rows[0]?.freelist_count ?? 0),
+    );
+    const beforeFree = yield* freeCount;
+    assert.isAbove(beforeFree, 0);
+
+    // Insert a minimal running projection run to simulate an active streaming peak.
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runs (
+        run_id, thread_id, ordinal, provider, status, requested_at, payload_json
+      ) VALUES (
+        'run-active-reclaim-test', 'thread-active-reclaim-test', 1, 'codex', 'running',
+        '2026-01-01T00:00:00.000Z', '{}'
+      )
+    `;
+
+    // Reclaim must defer while an active run is streaming: freelist count stays unchanged.
+    const storage = yield* DatabaseStorage.DatabaseStorage;
+    yield* storage.reclaim;
+    assert.equal(yield* freeCount, beforeFree);
+
+    // Once the run completes, reclaim frees pages normally.
+    yield* sql`
+      UPDATE orchestration_v2_projection_runs
+      SET status = 'completed'
+      WHERE run_id = 'run-active-reclaim-test'
+    `;
+    yield* storage.reclaim;
+    assert.isBelow(yield* freeCount, beforeFree);
+  }).pipe(
+    Effect.provide(
+      DatabaseStorage.layer.pipe(
+        Layer.provide(ProjectionMaintenance.layer),
+        Layer.provideMerge(Sqlite.layerMemory),
+        Layer.provide(testConfig.pipe(Layer.provideMerge(NodeServices.layer))),
+      ),
+    ),
+  ),
+);

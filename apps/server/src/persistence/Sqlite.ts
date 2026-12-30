@@ -16,6 +16,8 @@ import { readServiceUpdateLedger } from "../serviceLauncher.ts";
 import { PROBATION_CAPABILITY, SERVICE_STATE_FILE } from "../cloud/serviceProtocol.ts";
 
 const WAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
+const SQLITE_CACHE_SIZE_KIB = 16 * 1024;
+const SQLITE_MMAP_SIZE_BYTES = 64 * 1024 * 1024;
 
 export class ServerOwnsDatabaseError extends Schema.TaggedError<ServerOwnsDatabaseError>()(
   "ServerOwnsDatabaseError",
@@ -102,6 +104,9 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
       // Keep statement journals and sort spills off the disk.
       // Large statements and open savepoints can increase peak memory use.
       yield* sql`PRAGMA temp_store = MEMORY;`;
+      // Bounded page cache and mmap improve read throughput without risking container OOM.
+      yield* sql.unsafe(`PRAGMA cache_size = -${SQLITE_CACHE_SIZE_KIB};`);
+      yield* sql.unsafe(`PRAGMA mmap_size = ${SQLITE_MMAP_SIZE_BYTES};`);
       // PASSIVE checkpoints retain peak WAL size until the last connection closes.
       yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
       yield* migrate;
