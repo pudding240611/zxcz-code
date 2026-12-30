@@ -247,14 +247,94 @@ function escapeProse(text: string): string {
   });
 }
 
+const TRACKING_QUERY_PARAMS = new Set([
+  "fbclid",
+  "gclid",
+  "dclid",
+  "gbraid",
+  "wbraid",
+  "msclkid",
+  "yclid",
+  "twclid",
+  "ttclid",
+  "mc_cid",
+  "mc_eid",
+  "igshid",
+  "igsh",
+  "spm",
+  "spm_id_from",
+  "vd_source",
+  "_hsenc",
+  "_hsmi",
+  "ref_src",
+  "ref_url",
+  "vero_id",
+  "wickedid",
+  "oly_enc_id",
+  "oly_anon_id",
+]);
+
+function isTrackingQueryParam(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.startsWith("utm_") || TRACKING_QUERY_PARAMS.has(lower);
+}
+
+/** Strips `file://` links and common click/campaign tracking parameters from a pasted URL. */
+export function sanitizePastedUrl(rawHref: string): string | null {
+  const trimmed = rawHref.trim();
+  if (/^file:/i.test(trimmed)) return null;
+  if (!/^(?:https?:\/\/|mailto:)/i.test(trimmed)) return null;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (url.protocol === "mailto:") return url.href;
+  for (const key of Array.from(url.searchParams.keys())) {
+    if (isTrackingQueryParam(key)) {
+      url.searchParams.delete(key);
+    }
+  }
+  return url.href;
+}
+
+const BARE_HTTP_URL_PATTERN = /\bhttps?:\/\/[^\s<>()[\]"']+/gi;
+const MARKDOWN_FILE_LINK_PATTERN = /\[([^\]]+)\]\(\s*file:\/\/[^)]*\)/gi;
+
+/** Strips `file://` markdown link destinations and tracking params from pasted plain text. */
+export function sanitizePastedPlainTextUrls(text: string): string {
+  const withoutFileLinks = text.replace(MARKDOWN_FILE_LINK_PATTERN, "$1");
+  return withoutFileLinks.replace(BARE_HTTP_URL_PATTERN, (match) => {
+    // Keep trailing sentence punctuation outside the URL.
+    let trailing = "";
+    let candidate = match;
+    while (/[.,;:!?]$/.test(candidate)) {
+      trailing = candidate.slice(-1) + trailing;
+      candidate = candidate.slice(0, -1);
+    }
+    const sanitized = sanitizePastedUrl(candidate);
+    if (sanitized === null) return match;
+    // Preserve original bare URL string when no tracking parameters were stripped.
+    let originalHref: string;
+    try {
+      originalHref = new URL(candidate).href;
+    } catch {
+      return match;
+    }
+    return (sanitized === originalHref ? candidate : sanitized) + trailing;
+  });
+}
+
 /** Restores link destinations only when the HTML and plain clipboard describe the same text. */
 export function restorePastedMarkdownLinks(plain: string, html: string): string {
-  if (!plain || !/<a[\s>]/i.test(html)) return plain;
+  if (!plain) return plain;
+  if (!/<a[\s>]/i.test(html)) return sanitizePastedPlainTextUrls(plain);
   // Template contents stay inert, including resources and custom elements.
   const template = document.createElement("template");
   template.innerHTML = html;
   const fragment = template.content;
-  const destinations = new Map<Node, string>();
+  const destinations = new Map<Node, { readonly raw: string; readonly clean: string }>();
   for (const element of fragment.querySelectorAll("script, style, [hidden]")) element.remove();
   for (const element of fragment.querySelectorAll<HTMLElement | SVGElement>("[style]")) {
     if (element.style.display === "none") element.remove();
@@ -284,19 +364,14 @@ export function restorePastedMarkdownLinks(plain: string, html: string): string 
   for (const anchor of fragment.querySelectorAll("a[href]")) {
     // Linked identifiers in API docs code samples must stay literal code.
     if (anchor.closest("pre, code")) continue;
-    const href = anchor.getAttribute("href")?.trim() ?? "";
-    if (!/^(?:https?:\/\/|mailto:)/i.test(href)) continue;
-    let url: URL;
-    try {
-      url = new URL(href);
-    } catch {
-      continue;
-    }
+    const rawHref = anchor.getAttribute("href")?.trim() ?? "";
+    const cleanHref = sanitizePastedUrl(rawHref);
+    if (cleanHref === null) continue;
     const label = document.createTextNode(anchor.textContent ?? "");
     anchor.replaceWith(label);
-    destinations.set(label, url.href);
+    destinations.set(label, { raw: rawHref, clean: cleanHref });
   }
-  if (destinations.size === 0) return plain;
+  if (destinations.size === 0) return sanitizePastedPlainTextUrls(plain);
 
   // Match visible characters in order. The plain rendition owns line breaks and spacing.
   const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
@@ -308,16 +383,23 @@ export function restorePastedMarkdownLinks(plain: string, html: string): string 
     let end = 0;
     for (const character of (node.textContent ?? "").matchAll(/\S/g)) {
       const match = characters.next().value;
-      if (match?.[0] !== character[0]) return plain;
+      if (match?.[0] !== character[0]) return sanitizePastedPlainTextUrls(plain);
       start ??= match.index;
       end = match.index + 1;
     }
-    const href = destinations.get(node);
-    if (href === undefined || start === undefined) continue;
+    const target = destinations.get(node);
+    if (target === undefined || start === undefined) continue;
     const label = plain.slice(start, end);
-    if (label === href) continue;
-    const prefix = plain.slice(resultEnd, start).replace(/(?<!\\)((?:\\\\)*)([!\\])$/, "$1\\$2");
-    const destination = href.replaceAll("&", "&amp;");
+    if (label === target.raw || label === target.clean) {
+      parts.push(sanitizePastedPlainTextUrls(plain.slice(resultEnd, start)), target.clean);
+      resultEnd = end;
+      continue;
+    }
+    const prefix = sanitizePastedPlainTextUrls(plain.slice(resultEnd, start)).replace(
+      /(?<!\\)((?:\\\\)*)([!\\])$/,
+      "$1\\$2",
+    );
+    const destination = target.clean.replaceAll("&", "&amp;");
     parts.push(
       prefix,
       label.replace(/\S(?:[^\n]*\S)?/g, (line) =>
@@ -326,8 +408,8 @@ export function restorePastedMarkdownLinks(plain: string, html: string): string 
     );
     resultEnd = end;
   }
-  if (!characters.next().done || parts.length === 0) return plain;
-  return parts.join("") + plain.slice(resultEnd);
+  if (!characters.next().done || parts.length === 0) return sanitizePastedPlainTextUrls(plain);
+  return parts.join("") + sanitizePastedPlainTextUrls(plain.slice(resultEnd));
 }
 
 function markdownAnchor(label: string, href: string, inTableCell: boolean): string {

@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  sanitizePastedPlainTextUrls,
+  sanitizePastedUrl,
   serializeCodeBlockToMarkdown,
   serializeRenderedMarkdownFragment,
   serializeTableElementToCsv,
@@ -858,5 +860,22 @@ describe("copying a table as CSV", () => {
     expect(serializeTableElementToCsv(table as unknown as Element)).toBe(
       'Col A,Col B\nline 1 line 2,para 1 para 2\nvisible,"a, b"',
     );
+  });
+});
+
+describe("pasted URL privacy sanitization", () => {
+  it("strips file:// hrefs and tracking query parameters while keeping benign params", () => {
+    expect(sanitizePastedUrl("file:///Users/alice/secret.pdf")).toBeNull();
+    expect(
+      sanitizePastedUrl(
+        "https://example.com/item?id=7&utm_source=x&utm_medium=y&fbclid=1&gclid=2&spm=3",
+      ),
+    ).toBe("https://example.com/item?id=7");
+    expect(sanitizePastedUrl("mailto:user@example.com")).toBe("mailto:user@example.com");
+    expect(
+      sanitizePastedPlainTextUrls(
+        "Open [doc](file:///Users/alice/doc.pdf) and https://example.com/p?utm_campaign=a&fbclid=b&tab=1.",
+      ),
+    ).toBe("Open doc and https://example.com/p?tab=1.");
   });
 });

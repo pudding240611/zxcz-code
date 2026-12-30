@@ -3,10 +3,12 @@ import {
   PDFArray,
   PDFDict,
   PDFDocument,
+  PDFHexString,
   PDFName,
   PDFNumber,
   PDFRawStream,
   PDFRef,
+  PDFString,
 } from "@cantoo/pdf-lib";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -207,6 +209,57 @@ function isSignedPdf(doc: PDFDocument): boolean {
   return false;
 }
 
+// Matches OS-identifying CJK font names across macOS/iOS, Windows, and Linux.
+const OS_CJK_FONT_FAMILY_PATTERN =
+  /(?:^|[\s"'_-])(?:pingfang(?:\s*(?:sc|tc|hk))?|hiragino(?:\s*(?:sans(?:\s*gb)?|kaku\s*gothic|maru\s*gothic|mincho))?|st(?:heiti|song|kaiti|fangsong)|(?:heiti|songti|kaiti)\s*(?:sc|tc)|apple\s*(?:sd\s*gothic\s*neo|ligothic|myungjo)|microsoft\s*(?:yahei|jhenghei)|(?:n)?simsun|simhei|fangsong|kaiti|dengxian|malgun\s*gothic|meiryo|ms\s*p?(?:gothic|mincho)|yu\s*(?:gothic|mincho)|p?mingliu|batang|gulim|dotum|noto\s*(?:sans|serif)\s*cjk(?:\s*(?:sc|tc|jp|kr|hk))?|source\s*han\s*(?:sans|serif)|wenquanyi|wqy|droid\s*sans\s*fallback|ar\s*pl\s*(?:uming|ukai))/i;
+
+const OS_CJK_FONT_PDF_PATTERN =
+  /(?:pingfang|hiragino|stheiti|stsong|stkaiti|stfangsong|heitisc|heititc|songtisc|songtitc|kaitisc|applesdgothicneo|appleligothic|applemyungjo|microsoftyahei|microsoftjhenghei|nsimsun|simsun|simhei|fangsong|kaiti|dengxian|malgungothic|meiryo|mspgothic|msgothic|mspmincho|msmincho|yugothic|yumincho|pmingliu|mingliu|batang|gulim|dotum|notosanscjk|notoserifcjk|sourcehansans|sourcehanserif|wenquanyi|wqy|droidsansfallback|arpluming|arplukai)/i;
+
+function hasOsCjkFontFingerprint(fontName: string): boolean {
+  const collapsed = fontName.replace(/[\s_-]+/g, "");
+  return OS_CJK_FONT_FAMILY_PATTERN.test(fontName) || OS_CJK_FONT_PDF_PATTERN.test(collapsed);
+}
+
+function neutralizePdfFontName(name: PDFName): PDFName | null {
+  const decoded = name.decodeText();
+  const subsetMatch = /^([A-Z]{6}\+)(.+)$/.exec(decoded);
+  const subsetPrefix = subsetMatch?.[1] ?? "";
+  const baseName = subsetMatch?.[2] ?? decoded;
+  if (!hasOsCjkFontFingerprint(baseName)) return null;
+  return PDFName.of(`${subsetPrefix}Sans`);
+}
+
+function neutralizeSvgFontFamilyList(value: string): string {
+  const families: Array<string> = [];
+  for (const part of value.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed.length === 0) continue;
+    const unquoted = trimmed.replace(/^['"]|['"]$/g, "").trim();
+    const next = hasOsCjkFontFingerprint(unquoted) ? "sans-serif" : trimmed;
+    if (next === "sans-serif" && families.includes("sans-serif")) continue;
+    families.push(next);
+  }
+  return families.length > 0 ? families.join(", ") : "sans-serif";
+}
+
+function neutralizeSvgFontShorthand(value: string): string {
+  // Replace quoted or bare OS CJK font family lists in CSS `font:` declarations.
+  const quoted = value.replace(/(['"])([^'"]+)\1/g, (match, _quote, inner: string) =>
+    hasOsCjkFontFingerprint(inner) ? "sans-serif" : match,
+  );
+  if (!hasOsCjkFontFingerprint(quoted)) return quoted;
+  const sizeMatch = /\b\d+(?:\.\d+)?(?:px|pt|em|rem|%|ex|ch|vw|vh)(?:\s*\/\s*[^\s,]+)?\s+/i.exec(
+    quoted,
+  );
+  if (sizeMatch) {
+    const familyStart = sizeMatch.index + sizeMatch[0].length;
+    const prefix = quoted.slice(0, familyStart);
+    const familyPart = quoted.slice(familyStart);
+    return `${prefix}${neutralizeSvgFontFamilyList(familyPart)}`;
+  }
+  return neutralizeSvgFontFamilyList(quoted);
+}
 function isDctDecodeImageStream(stream: PDFRawStream): boolean {
   const subtype = stream.dict.get(PDFName.of("Subtype"));
   if (subtype !== PDFName.of("Image")) return false;
@@ -268,13 +321,52 @@ async function stripPdfMetadata(input: Buffer): Promise<Uint8Array> {
   const subtypeKey = PDFName.of("Subtype");
   const authorKey = PDFName.of("T");
   const lengthKey = PDFName.of("Length");
+  const baseFontKey = PDFName.of("BaseFont");
+  const fontNameKey = PDFName.of("FontName");
+  const fontFamilyKey = PDFName.of("FontFamily");
+  const visited = new WeakSet<object>();
 
   const stripDict = (dict: PDFDict) => {
+    if (visited.has(dict)) return;
+    visited.add(dict);
     dict.delete(metadataKey);
     dict.delete(pieceInfoKey);
     dict.delete(embeddedFilesKey);
     if (dict.get(typeKey) === annotName || (dict.has(subtypeKey) && dict.has(authorKey))) {
       dict.delete(authorKey);
+    }
+    for (const key of [baseFontKey, fontNameKey]) {
+      const value = dict.get(key);
+      if (value instanceof PDFName) {
+        const neutral = neutralizePdfFontName(value);
+        if (neutral !== null) dict.set(key, neutral);
+      }
+    }
+    const fontFamily = dict.get(fontFamilyKey);
+    if (fontFamily instanceof PDFString || fontFamily instanceof PDFHexString) {
+      if (hasOsCjkFontFingerprint(fontFamily.decodeText())) {
+        dict.delete(fontFamilyKey);
+      }
+    }
+    for (const [, entry] of dict.entries()) {
+      if (entry instanceof PDFDict) {
+        stripDict(entry);
+      } else if (entry instanceof PDFArray) {
+        stripArray(entry);
+      }
+    }
+  };
+
+  const stripArray = (array: PDFArray) => {
+    if (visited.has(array)) return;
+    visited.add(array);
+    for (let i = 0; i < array.size(); i++) {
+      const item = array.get(i);
+      if (item instanceof PDFDict) {
+        stripDict(item);
+      } else if (item instanceof PDFArray) {
+        stripArray(item);
+      }
     }
   };
 
@@ -725,7 +817,15 @@ function sanitizeCssText(css: string): string {
   return css
     .replace(/@import\b[^;]*;?/gi, "")
     .replace(/url\(\s*['"]?(?!#)[^)]*\)/gi, "none")
-    .replace(/expression\s*\([^)]*\)/gi, "");
+    .replace(/expression\s*\([^)]*\)/gi, "")
+    .replace(
+      /(font-family\s*:\s*)([^;{}]+)/gi,
+      (_match, prefix: string, value: string) => `${prefix}${neutralizeSvgFontFamilyList(value)}`,
+    )
+    .replace(
+      /((?:^|[;{\s])font\s*:\s*)([^;{}]+)/gi,
+      (_match, prefix: string, value: string) => `${prefix}${neutralizeSvgFontShorthand(value)}`,
+    );
 }
 
 async function sanitizeSvgUriValue(value: string): Promise<string | null> {
@@ -810,7 +910,14 @@ async function stripSvgMetadata(input: Buffer): Promise<Uint8Array> {
         attrTokens.push({ kind: "uriAttr", name: outputName, value: attrValue });
         continue;
       }
-      const cleanVal = attrLocalLower === "style" ? sanitizeCssText(attrValue) : attrValue;
+      const cleanVal =
+        attrLocalLower === "style"
+          ? sanitizeCssText(attrValue)
+          : attrLocalLower === "font-family"
+            ? neutralizeSvgFontFamilyList(attrValue)
+            : attrLocalLower === "font"
+              ? neutralizeSvgFontShorthand(attrValue)
+              : attrValue;
       attrTokens.push({
         kind: "raw",
         value: ` ${outputName}="${escapeXmlAttr(cleanVal)}"`,

@@ -1206,6 +1206,18 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
     }
   }
 
+  private static let iconSession: URLSession = {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.httpShouldSetCookies = false
+    configuration.httpCookieAcceptPolicy = .never
+    configuration.httpCookieStorage = nil
+    configuration.urlCache = nil
+    configuration.urlCredentialStorage = nil
+    configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+    configuration.multipathServiceType = .none
+    return URLSession(configuration: configuration)
+  }()
+
   private func iconImage(for uri: String) -> UIImage? {
     if let image = iconImages[uri] {
       return image
@@ -1220,7 +1232,9 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
     }
 
     pendingIconUris.insert(uri)
-    URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+    var request = URLRequest(url: url)
+    request.assumesHTTP3Capable = false
+    Self.iconSession.dataTask(with: request) { [weak self] data, _, _ in
       guard let self, let data, let image = UIImage(data: data) else {
         DispatchQueue.main.async {
           self?.pendingIconUris.remove(uri)

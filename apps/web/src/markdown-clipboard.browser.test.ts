@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { markdownTree } from "./markdown/wordsHast";
-import { restorePastedMarkdownLinks } from "./markdown-clipboard";
+import {
+  restorePastedMarkdownLinks,
+  sanitizePastedPlainTextUrls,
+  sanitizePastedUrl,
+} from "./markdown-clipboard";
 
 describe("restoring pasted Markdown links", () => {
   it.each([
@@ -71,5 +75,34 @@ describe("restoring pasted Markdown links", () => {
         },
       ],
     });
+  });
+
+  it("strips file:// hrefs and tracking query parameters from pasted links and bare URLs", () => {
+    expect(sanitizePastedUrl("file:///Users/alice/secret.txt")).toBeNull();
+    expect(
+      sanitizePastedUrl(
+        "https://example.com/post?id=42&utm_source=twitter&utm_medium=social&fbclid=abc&gclid=def&spm=1001.2014",
+      ),
+    ).toBe("https://example.com/post?id=42");
+
+    expect(
+      restorePastedMarkdownLinks(
+        "Secret doc and Article",
+        '<a href="file:///Users/alice/secret.pdf">Secret doc</a> and <a href="https://example.com/a?utm_campaign=launch&amp;fbclid=xyz&amp;page=2">Article</a>',
+      ),
+    ).toBe("Secret doc and [Article](https://example.com/a?page=2)");
+
+    expect(
+      restorePastedMarkdownLinks(
+        "https://example.com/p?utm_source=mail&gclid=123&k=v",
+        '<a href="https://example.com/p?utm_source=mail&amp;gclid=123&amp;k=v">https://example.com/p?utm_source=mail&amp;gclid=123&amp;k=v</a>',
+      ),
+    ).toBe("https://example.com/p?k=v");
+
+    expect(
+      sanitizePastedPlainTextUrls(
+        "See [local](file:///Users/alice/doc.md) and https://example.com/item?spm=a1b2&id=9.",
+      ),
+    ).toBe("See local and https://example.com/item?id=9.");
   });
 });

@@ -207,6 +207,18 @@ final class T3NativeFilePresentation: NSObject, QLPreviewControllerDataSource,
     try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
   }
 
+  nonisolated private static let ephemeralSession: URLSession = {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.httpShouldSetCookies = false
+    configuration.httpCookieAcceptPolicy = .never
+    configuration.httpCookieStorage = nil
+    configuration.urlCache = nil
+    configuration.urlCredentialStorage = nil
+    configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+    configuration.multipathServiceType = .none
+    return URLSession(configuration: configuration)
+  }()
+
   /// Writes the bytes behind a file, data or http(s) URL to `destination`, returning the MIME type it declares.
   nonisolated private static func copyOriginal(_ url: URL, to destination: URL) async throws -> String? {
     if url.isFileURL {
@@ -218,7 +230,9 @@ final class T3NativeFilePresentation: NSObject, QLPreviewControllerDataSource,
       return url.absoluteString.lowercased().hasPrefix("data:image/svg+xml") ? "image/svg+xml" : nil
     }
     guard ["https", "http"].contains(url.scheme?.lowercased() ?? "") else { throw URLError(.unsupportedURL) }
-    let (temporaryFile, response) = try await URLSession.shared.download(from: url)
+    var request = URLRequest(url: url)
+    request.assumesHTTP3Capable = false
+    let (temporaryFile, response) = try await Self.ephemeralSession.download(for: request)
     guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else {
       throw URLError(.badServerResponse)
     }

@@ -515,11 +515,25 @@ final class AppUpdater {
     /// Ephemeral session with constant neutral headers so macOS never leaks OS version or system locale.
     private static func makeNeutralSession(delegate: URLSessionDelegate? = nil) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.httpAdditionalHeaders = [
             "User-Agent": neutralUserAgent,
             "Accept-Language": neutralAcceptLanguage,
         ]
         return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
+    private static func makeNeutralRequest(url: URL, timeoutInterval: TimeInterval) -> URLRequest {
+        var request = URLRequest(url: url, timeoutInterval: timeoutInterval)
+        request.assumesHTTP3Capable = false
+        request.setValue(neutralUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(neutralAcceptLanguage, forHTTPHeaderField: "Accept-Language")
+        return request
     }
 
     private static func fetchLatestMacRelease(repo: String, localVersion: String) async throws -> MacAppReleaseInfo? {
@@ -530,10 +544,8 @@ final class AppUpdater {
         }
         let session = makeNeutralSession()
         defer { session.finishTasksAndInvalidate() }
-        var req = URLRequest(url: url, timeoutInterval: 20)
+        var req = makeNeutralRequest(url: url, timeoutInterval: 20)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue(neutralUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue(neutralAcceptLanguage, forHTTPHeaderField: "Accept-Language")
 
         let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -579,9 +591,7 @@ final class AppUpdater {
            let manifestUrl = URL(string: manifestAsset.browser_download_url),
            isTrustedGitHubHttpsUrl(manifestUrl)
         {
-            var mReq = URLRequest(url: manifestUrl, timeoutInterval: 15)
-            mReq.setValue(neutralUserAgent, forHTTPHeaderField: "User-Agent")
-            mReq.setValue(neutralAcceptLanguage, forHTTPHeaderField: "Accept-Language")
+            let mReq = makeNeutralRequest(url: manifestUrl, timeoutInterval: 15)
             if let (mData, mResp) = try? await session.data(for: mReq),
                let http = mResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                let manifest = try? JSONDecoder().decode(MacLatestManifestDTO.self, from: mData),
@@ -618,9 +628,7 @@ final class AppUpdater {
            let sumUrl = URL(string: sumAsset.browser_download_url),
            isTrustedGitHubHttpsUrl(sumUrl)
         {
-            var sumReq = URLRequest(url: sumUrl, timeoutInterval: 15)
-            sumReq.setValue(neutralUserAgent, forHTTPHeaderField: "User-Agent")
-            sumReq.setValue(neutralAcceptLanguage, forHTTPHeaderField: "Accept-Language")
+            let sumReq = makeNeutralRequest(url: sumUrl, timeoutInterval: 15)
             if let (sumData, sumResp) = try? await session.data(for: sumReq),
                let sumHttp = sumResp as? HTTPURLResponse,
                (200...299).contains(sumHttp.statusCode),
@@ -731,7 +739,11 @@ final class AppUpdater {
             completionHandler: @escaping (URLRequest?) -> Void
         ) {
             if request.url?.scheme?.lowercased() == "https" {
-                completionHandler(request)
+                var sanitized = request
+                sanitized.assumesHTTP3Capable = false
+                sanitized.setValue(AppUpdater.neutralUserAgent, forHTTPHeaderField: "User-Agent")
+                sanitized.setValue(AppUpdater.neutralAcceptLanguage, forHTTPHeaderField: "Accept-Language")
+                completionHandler(sanitized)
             } else {
                 completionHandler(nil)
             }
@@ -781,9 +793,7 @@ final class AppUpdater {
         let session = makeNeutralSession(delegate: delegate)
         defer { session.finishTasksAndInvalidate() }
 
-        var req = URLRequest(url: url, timeoutInterval: 300)
-        req.setValue(neutralUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue(neutralAcceptLanguage, forHTTPHeaderField: "Accept-Language")
+        let req = makeNeutralRequest(url: url, timeoutInterval: 300)
         let task = session.downloadTask(with: req)
 
         return try await withTaskCancellationHandler {

@@ -38,14 +38,20 @@ final class T3TunnelWebView: ExpoView, WKNavigationDelegate {
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = T3EnvironmentProxy.forEnvironment(environmentId)
       .store(proxyPort: proxyPort)
+    configuration.preferences.isFraudulentWebsiteWarningEnabled = false
     let webView = WKWebView(frame: bounds, configuration: configuration)
     webView.navigationDelegate = self
     webView.allowsBackForwardNavigationGestures = true
+    webView.allowsLinkPreview = false
     // The page scrolls under the browser bar, like Safari; `topInset` keeps its top clear.
     webView.scrollView.contentInsetAdjustmentBehavior = .never
     webView.isOpaque = false
     applyTopInset(to: webView)
+    #if DEBUG
     webView.isInspectable = true
+    #else
+    webView.isInspectable = false
+    #endif
     addSubview(webView)
     self.webView = webView
     observations = [
@@ -82,17 +88,30 @@ final class T3TunnelWebView: ExpoView, WKNavigationDelegate {
     }
   }
 
+  private static func makeRequest(for url: URL) -> URLRequest {
+    var request = URLRequest(url: url)
+    request.assumesHTTP3Capable = false
+    return request
+  }
+
+  private static func isStandInTarget(_ url: URL) -> Bool {
+    url.host(percentEncoded: false)?.lowercased() == T3Loopback.standInHost
+  }
+
   func load(_ url: String) {
     guard let webView else {
       pendingUrl = url
       return
     }
     pendingUrl = nil
-    guard let target = URL(string: url).map(T3Loopback.standIn), webView.url != target else {
+    guard let target = URL(string: url).map(T3Loopback.standIn),
+      Self.isStandInTarget(target),
+      webView.url != target
+    else {
       return
     }
     requestedUrl = target
-    webView.load(URLRequest(url: target))
+    webView.load(Self.makeRequest(for: target))
   }
 
   /// Opens `url`, even when it is the address already showing.
@@ -101,9 +120,11 @@ final class T3TunnelWebView: ExpoView, WKNavigationDelegate {
       pendingUrl = url
       return
     }
-    guard let target = URL(string: url).map(T3Loopback.standIn) else { return }
+    guard let target = URL(string: url).map(T3Loopback.standIn), Self.isStandInTarget(target) else {
+      return
+    }
     requestedUrl = target
-    webView.load(URLRequest(url: target))
+    webView.load(Self.makeRequest(for: target))
   }
 
   func setTopInset(_ inset: CGFloat) {
@@ -135,7 +156,7 @@ final class T3TunnelWebView: ExpoView, WKNavigationDelegate {
     guard let webView else { return }
     if let target = failedUrl ?? (webView.url == nil ? requestedUrl : nil) {
       failedUrl = nil
-      webView.load(URLRequest(url: target))
+      webView.load(Self.makeRequest(for: target))
     } else {
       webView.reload()
     }
@@ -196,21 +217,27 @@ final class T3TunnelWebView: ExpoView, WKNavigationDelegate {
     reportError(error)
   }
 
-  /// Links and redirects to loopback go to the stand-in host, which is the one the proxy carries.
+  /// Only main-frame stand-in host navigations are allowed; subframes and external hosts are blocked.
   func webView(
     _ webView: WKWebView,
     decidePolicyFor navigationAction: WKNavigationAction,
     decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
   ) {
-    let url = navigationAction.request.url
-    guard let url, navigationAction.targetFrame?.isMainFrame ?? true,
-      T3Loopback.standIn(url) != url
-    else { return decisionHandler(.allow) }
+    guard let targetFrame = navigationAction.targetFrame, targetFrame.isMainFrame,
+      let url = navigationAction.request.url
+    else { return decisionHandler(.cancel) }
+    let target = T3Loopback.standIn(url)
+    guard Self.isStandInTarget(target) else {
+      return decisionHandler(.cancel)
+    }
+    if target == url {
+      return decisionHandler(.allow)
+    }
     decisionHandler(.cancel)
     // The same request at the stand-in host, so a form keeps its method, headers and body.
     var request = navigationAction.request
-    let target = T3Loopback.standIn(url)
     request.url = target
+    request.assumesHTTP3Capable = false
     requestedUrl = target
     webView.load(request)
   }
@@ -273,8 +300,8 @@ private final class T3EnvironmentProxy {
     var proxy = ProxyConfiguration(
       socksv5Proxy: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: proxyPort)!)
     )
-    // Only the stand-in host belongs to the environment; everything else loads directly.
-    proxy.matchDomains = [T3Loopback.standInHost]
+    // Route all requests through the loopback SOCKS listener without failover so third-party
+    // assets cannot bypass the tunnel and leak the device's real IP.
     proxy.allowFailover = false
     store.proxyConfigurations = [proxy]
     dataStore = store

@@ -81,21 +81,17 @@ public final class T3WebSocketModule: Module {
     let session = self.session ?? self.makeSession()
     self.session = session
     let hasHeaders = headers.map { !$0.isEmpty } ?? false
-    let task: URLSessionWebSocketTask
+    var request = URLRequest(url: url)
+    request.assumesHTTP3Capable = false
     if let headers, !headers.isEmpty {
-      var request = URLRequest(url: url)
       for (name, value) in headers {
         request.setValue(value, forHTTPHeaderField: name)
       }
-      if !protocols.isEmpty {
-        request.setValue(protocols.joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol")
-      }
-      task = session.webSocketTask(with: request)
-    } else {
-      task = protocols.isEmpty
-        ? session.webSocketTask(with: url)
-        : session.webSocketTask(with: url, protocols: protocols)
     }
+    if !protocols.isEmpty {
+      request.setValue(protocols.joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol")
+    }
+    let task = session.webSocketTask(with: request)
     // The app splits frames at 48 KiB, but older servers and the outdated-host probe send whole
     // messages, so stay well above URLSession's 1 MiB default.
     task.maximumMessageSize = 128 * 1024 * 1024
@@ -109,7 +105,14 @@ public final class T3WebSocketModule: Module {
   }
 
   private func makeSession() -> URLSession {
-    let configuration = URLSessionConfiguration.default
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.httpShouldSetCookies = false
+    configuration.httpCookieAcceptPolicy = .never
+    configuration.httpCookieStorage = nil
+    configuration.urlCache = nil
+    configuration.urlCredentialStorage = nil
+    configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+    configuration.multipathServiceType = .none
     // Dev clients register URLProtocol classes that intercept the upgrade and drop the socket.
     configuration.protocolClasses = []
     return URLSession(configuration: configuration, delegate: SessionDelegate(module: self), delegateQueue: delegateQueue)

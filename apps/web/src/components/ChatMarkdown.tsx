@@ -218,9 +218,11 @@ import { MarkdownDetails } from "./chat/MarkdownDetails";
 import {
   authoredImageSizeStyle,
   ChatMarkdownAssetImage,
+  ChatMarkdownExternalMediaGate,
   ChatMarkdownImage,
   ChatMarkdownImageFallback,
   ChatMarkdownVideo,
+  isExternalRemoteMediaUrl,
   MarkdownLinkContext,
   markdownImageCopy,
 } from "./chat/ChatMarkdownMedia";
@@ -1474,6 +1476,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
           href={href}
           target={isSameDocumentLink ? undefined : "_blank"}
           rel={isSameDocumentLink ? undefined : "noopener noreferrer"}
+          referrerPolicy="no-referrer"
           onClick={(event) => {
             onClick?.(event);
             if (isSameDocumentLink && href) {
@@ -1792,6 +1795,27 @@ const CHAT_MARKDOWN_COMPONENTS = {
       if (imageSource._tag !== "Direct" && (isRemoteAudio || !(filePath && threadRef))) {
         return <ChatMarkdownImageFallback alt={altText} copyMarkdown={copyMarkdown} kind="audio" />;
       }
+      if (imageSource._tag === "Direct" && isExternalRemoteMediaUrl(imageSource.uri)) {
+        const directSrc = resolveProtocolRelativeMediaUrl(imageSource.uri);
+        return (
+          <ChatMarkdownExternalMediaGate
+            key={directSrc}
+            kind="audio"
+            url={directSrc}
+            alt={altText || name}
+            copyMarkdown={copyMarkdown}
+          >
+            {() => (
+              <InlineAudioPreview
+                key={classifiedSrc}
+                name={name}
+                copyMarkdown={copyMarkdown}
+                src={directSrc}
+              />
+            )}
+          </ChatMarkdownExternalMediaGate>
+        );
+      }
       return (
         <InlineAudioPreview
           key={classifiedSrc}
@@ -1850,7 +1874,6 @@ const CHAT_MARKDOWN_COMPONENTS = {
           srcFragment={markdownImageSourceFragment(classifiedSrc)}
           originalUrl={resolveProtocolRelativeMediaUrl(directUri)}
           framed={false}
-          fallbackSrc={hostMediaUrl}
           onImageExpand={imageExpand}
         />
       );
@@ -1866,8 +1889,8 @@ const CHAT_MARKDOWN_COMPONENTS = {
         src: mediaSrc,
         ...(reference ? { reference } : {}),
       };
-      if (kind === "video") {
-        return (
+      const renderDirectMedia = () =>
+        kind === "video" ? (
           <ChatMarkdownVideo
             src={mediaSrc}
             alt={altText}
@@ -1876,23 +1899,35 @@ const CHAT_MARKDOWN_COMPONENTS = {
             style={authoredSizeStyle}
             actionsSource={actionsSource}
           />
+        ) : (
+          <ChatMarkdownImage
+            key={mediaSrc}
+            src={mediaSrc}
+            alt={altText}
+            copyMarkdown={copyMarkdown}
+            standalone={standalone}
+            className={className}
+            style={authoredSizeStyle}
+            imageProps={imageProps}
+            actionsSource={actionsSource}
+            originalUrl={originalUrl}
+            onImageExpand={imageExpand}
+          />
+        );
+      if (isExternalRemoteMediaUrl(imageSource.uri)) {
+        return (
+          <ChatMarkdownExternalMediaGate
+            key={mediaSrc}
+            kind={kind}
+            url={mediaSrc}
+            alt={altText}
+            copyMarkdown={copyMarkdown}
+          >
+            {renderDirectMedia}
+          </ChatMarkdownExternalMediaGate>
         );
       }
-      return (
-        <ChatMarkdownImage
-          key={mediaSrc}
-          src={mediaSrc}
-          alt={altText}
-          copyMarkdown={copyMarkdown}
-          standalone={standalone}
-          className={className}
-          style={authoredSizeStyle}
-          imageProps={imageProps}
-          actionsSource={actionsSource}
-          originalUrl={originalUrl}
-          onImageExpand={imageExpand}
-        />
-      );
+      return renderDirectMedia();
     }
     const hostImageUrl = use(HostImageUrlContext);
     if (imageSource._tag === "WorkspaceFile" && kind === "image" && hostImageUrl !== null) {

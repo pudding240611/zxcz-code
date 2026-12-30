@@ -216,4 +216,47 @@ describe("McpAppFrame", () => {
       ]),
     );
   });
+
+  it("passes neutral en-US locale and Hub timezone to the iframe hostContext", async () => {
+    const captureContextHtml = injectMcpAppDocumentBootstrap(`<script>
+addEventListener("message", (event) => {
+  if (event.data?.id === "ctx-init" && event.data?.result?.hostContext) {
+    parent.postMessage({ type: "captured-host-context", hostContext: event.data.result.hostContext }, "*");
+  }
+});
+parent.postMessage({ jsonrpc: "2.0", id: "ctx-init", method: "ui/initialize", params: {} }, "*");
+</script>`);
+    setup(captureContextHtml);
+
+    const captured = new Promise<{ locale?: string; timeZone?: string }>((resolve) => {
+      const onMessage = (event: MessageEvent) => {
+        if (event.data?.type === "captured-host-context") {
+          window.removeEventListener("message", onMessage);
+          resolve(event.data.hostContext);
+        }
+      };
+      window.addEventListener("message", onMessage);
+    });
+
+    await using _screen = await render(
+      <McpAppFrame
+        environmentId={EnvironmentId.make("environment")}
+        threadId={ThreadId.make("thread")}
+        conversationThreadId={ThreadId.make("thread")}
+        itemId={TurnItemId.make("item")}
+        revision="1"
+        app={{
+          attachmentId: "attachment",
+          server: "Demo",
+          tool: "show",
+          resourceUri: "ui://demo/app",
+        }}
+        onSendMessage={undefined}
+      />,
+    );
+
+    const hostContext = await captured;
+    expect(hostContext.locale).toBe("en-US");
+    expect(hostContext.timeZone).toBe("UTC");
+  });
 });

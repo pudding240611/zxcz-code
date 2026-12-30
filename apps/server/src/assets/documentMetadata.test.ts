@@ -4,7 +4,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
 
-import { PDFDocument, PDFName } from "@cantoo/pdf-lib";
+import { PDFDocument, PDFName, PDFString } from "@cantoo/pdf-lib";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fflate from "fflate";
@@ -443,6 +443,67 @@ describe("documentMetadata", () => {
       expect(text).not.toContain("Alice");
       expect(text).toContain('width="100" height="100" viewBox="0 0 100 100"');
       expect(text).toContain('<rect width="100" height="100" fill="#00aa88"');
+    }),
+  );
+
+  it.effect("neutralizes OS-identifying CJK font fingerprints in PDF and SVG attachments", () =>
+    Effect.gen(function* () {
+      const pdfBytes = yield* Effect.promise(async () => {
+        const doc = await PDFDocument.create({ updateMetadata: false });
+        const page = doc.addPage([200, 200]);
+        const descriptor = doc.context.obj({
+          Type: PDFName.of("FontDescriptor"),
+          FontName: PDFName.of("ABCDEF+PingFangSC-Regular"),
+          FontFamily: PDFString.of("PingFang SC"),
+        });
+        const descriptorRef = doc.context.register(descriptor);
+        const fontDict = doc.context.obj({
+          Type: PDFName.of("Font"),
+          Subtype: PDFName.of("Type0"),
+          BaseFont: PDFName.of("ABCDEF+PingFangSC-Regular"),
+          DescendantFonts: [
+            doc.context.obj({
+              Type: PDFName.of("Font"),
+              Subtype: PDFName.of("CIDFontType2"),
+              BaseFont: PDFName.of("MicrosoftYaHei-Bold"),
+              FontDescriptor: descriptorRef,
+            }),
+          ],
+        });
+        const fontRef = doc.context.register(fontDict);
+        const resources = doc.context.obj({
+          Font: doc.context.obj({ F1: fontRef }),
+        });
+        page.node.set(PDFName.of("Resources"), resources);
+        return await doc.save({ useObjectStreams: false });
+      });
+
+      const strippedPdf = yield* stripDocumentMetadata(pdfBytes, {
+        mimeType: "application/pdf",
+        extension: ".pdf",
+      });
+      const pdfText = Buffer.from(strippedPdf).toString("latin1");
+      expect(pdfText).not.toContain("PingFang");
+      expect(pdfText).not.toContain("MicrosoftYaHei");
+      expect(pdfText).toContain("/ABCDEF+Sans");
+      expect(pdfText).toContain("/Sans");
+
+      const svg =
+        '<svg xmlns="http://www.w3.org/2000/svg">' +
+        '<style>.a { font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimSun, sans-serif; } .b { font: 14px "Noto Sans CJK SC", STHeiti; }</style>' +
+        '<text font-family="PingFangSC-Regular, HiraginoSansGB-W3, NotoSansCJK" style="font-family: MicrosoftYaHei, SimSun; fill: #111">Hi</text>' +
+        "</svg>";
+      const strippedSvg = yield* stripDocumentMetadata(new TextEncoder().encode(svg), {
+        mimeType: "image/svg+xml",
+        extension: ".svg",
+      });
+      const svgText = new TextDecoder().decode(strippedSvg);
+      for (const forbidden of ["PingFang", "Hiragino", "Microsoft", "SimSun", "STHeiti", "Noto"]) {
+        expect(svgText).not.toContain(forbidden);
+      }
+      expect(svgText).toContain("font-family: sans-serif");
+      expect(svgText).toContain('font-family="sans-serif"');
+      expect(svgText).toContain("font: 14px sans-serif");
     }),
   );
 });

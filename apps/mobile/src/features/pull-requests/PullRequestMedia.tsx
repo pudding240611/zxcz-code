@@ -21,7 +21,7 @@ import { tryOpenWebLink } from "../../lib/openExternalUrl";
 import { MediaVideoPlayer } from "../../components/MediaVideoPlayer";
 import { VideoAttachmentTile } from "../../components/VideoAttachmentTile";
 import { VideoPreviewModal, type VideoPreviewSource } from "../../components/ui/VideoPreviewModal";
-import { ThreadMarkdownImageView } from "../threads/ThreadMarkdownImage";
+import { isExternalRemoteMediaUri, ThreadMarkdownImageView } from "../threads/ThreadMarkdownImage";
 import {
   FilePreviewModal,
   type FilePreviewSource,
@@ -66,14 +66,21 @@ export function PullRequestMedia(props: {
   const [video, setVideo] = useState<VideoPreviewSource | null>(null);
   const [knownKind, setKnownKind] = useState<"image" | "video" | null>(null);
   const kind = props.kind === "unknown" ? knownKind : props.kind;
-  const detected = useAtomValue(pullRequestMediaKind(kind === null ? media.uri : null));
+  const isUntrustedExternal =
+    media.trustedEnvironmentId === null && isExternalRemoteMediaUri(media.uri);
+  const detected = useAtomValue(
+    pullRequestMediaKind(kind === null && !isUntrustedExternal ? media.uri : null),
+  );
   const detectedKind = detected._tag === "Success" ? detected.value : null;
   if (kind === null && detectedKind !== null) setKnownKind(detectedKind);
   const name =
     props.caption || mediaReferenceFileName({ kind: "url", url: props.url }) || gt("Attachment");
+  const [approvedExternal, setApprovedExternal] = useState(false);
+  const gatedExternalVideo =
+    kind === "video" && isUntrustedExternal && !approvedExternal && media.uri !== null;
   const { uri: safeCompactThumbnailUri } = useGatewaySafeUri(
     media.trustedEnvironmentId,
-    kind === "video" && props.compact && visible ? media.uri : null,
+    kind === "video" && props.compact && visible && !gatedExternalVideo ? media.uri : null,
   );
   if (kind === null) {
     return (
@@ -121,6 +128,18 @@ export function PullRequestMedia(props: {
         <FilePreviewModal source={image} onRequestClose={() => setImage(null)} />
       </>
     );
+  if (gatedExternalVideo) {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={gt("Load external video")}
+        onPress={() => setApprovedExternal(true)}
+        className="items-center justify-center rounded-2xl border border-border-subtle bg-grouped-card px-3 py-4"
+      >
+        <AppText className="text-xs text-foreground-muted">{gt("Load external video")}</AppText>
+      </Pressable>
+    );
+  }
   return (
     <View style={props.compact ? { width: 176 } : undefined}>
       {props.compact ? (
@@ -166,28 +185,49 @@ export function PullRequestImageAttachment(props: {
   const media = usePullRequestMediaUrl(props.url);
   const gt = useGT();
   const [preview, setPreview] = useState<FilePreviewSource | null>(null);
+  const [approvedExternal, setApprovedExternal] = useState(false);
+  const gatedExternal =
+    media.trustedEnvironmentId === null && isExternalRemoteMediaUri(media.uri) && !approvedExternal;
   const { uri: safeMediaUri } = useGatewaySafeUri(
     media.trustedEnvironmentId,
-    media.uri,
+    gatedExternal ? null : media.uri,
     media.cacheKey,
   );
 
   return (
     <>
       <Pressable
-        accessibilityRole="imagebutton"
-        accessibilityLabel={gt("View attachment: {caption}", { caption: props.caption })}
-        onPress={() => setPreview({ ...props.source, gallery: props.gallery })}
+        accessibilityRole={gatedExternal ? "button" : "imagebutton"}
+        accessibilityLabel={
+          gatedExternal
+            ? gt("Load external image")
+            : gt("View attachment: {caption}", { caption: props.caption })
+        }
+        onPress={() => {
+          if (gatedExternal) {
+            setApprovedExternal(true);
+            return;
+          }
+          setPreview({ ...props.source, gallery: props.gallery });
+        }}
         className="gap-2 active:opacity-70"
         style={{ width: 176 }}
       >
         <View className="overflow-hidden rounded-2xl border border-border-subtle bg-grouped-card">
-          <Image
-            source={safeMediaUri ? { uri: safeMediaUri, cacheKey: media.cacheKey } : null}
-            style={{ width: 174, height: 112 }}
-            contentFit="contain"
-            cachePolicy="memory-disk"
-          />
+          {gatedExternal ? (
+            <View style={{ width: 174, height: 112 }} className="items-center justify-center px-2">
+              <AppText className="text-center text-xs text-foreground-muted">
+                {gt("Load external image")}
+              </AppText>
+            </View>
+          ) : (
+            <Image
+              source={safeMediaUri ? { uri: safeMediaUri, cacheKey: media.cacheKey } : null}
+              style={{ width: 174, height: 112 }}
+              contentFit="contain"
+              cachePolicy="memory-disk"
+            />
+          )}
         </View>
         <AppText numberOfLines={1} className="text-xs text-foreground-muted">
           {props.caption}

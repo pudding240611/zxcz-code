@@ -2,9 +2,16 @@ import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { markdownTree } from "~/markdown/wordsHast";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
-import { ChatMarkdownAssetImage, markdownImageCopy } from "./ChatMarkdownMedia";
+import ChatMarkdown from "../ChatMarkdown";
+import {
+  ChatMarkdownAssetImage,
+  ChatMarkdownExternalMediaGate,
+  isExternalRemoteMediaUrl,
+  markdownImageCopy,
+} from "./ChatMarkdownMedia";
 
 // Every evaluation of the URL query is one mint: the first read, then one per refresh.
 const assetQuery = vi.hoisted(() => ({ mints: 0 }));
@@ -98,5 +105,63 @@ describe("markdownImageCopy", () => {
     expect(
       images.map((image) => image.type === "element" && decodeURI(String(image.properties.src))),
     ).toEqual(["/work/my shot.png"]);
+  });
+});
+
+describe("external markdown media privacy gate", () => {
+  it("classifies http(s) and protocol-relative URLs as remote external media", () => {
+    expect(isExternalRemoteMediaUrl("https://tracker.example/pixel.png")).toBe(true);
+    expect(isExternalRemoteMediaUrl("http://tracker.example/pixel.png")).toBe(true);
+    expect(isExternalRemoteMediaUrl("//tracker.example/pixel.png")).toBe(true);
+    expect(isExternalRemoteMediaUrl("data:image/png;base64,AAAA")).toBe(false);
+    expect(isExternalRemoteMediaUrl("blob:https://hub.example/1234")).toBe(false);
+    expect(isExternalRemoteMediaUrl("/api/assets/abc")).toBe(false);
+  });
+
+  it("blocks zero-click rendering of external markdown images until explicitly clicked and sets no-referrer", async () => {
+    await using screen = await render(
+      <ChatMarkdown
+        cwd="/repo"
+        text={"![Tracker](https://tracker.example/pixel.png)\n\n[Docs](https://docs.example/guide)"}
+      />,
+    );
+
+    expect(screen.container.querySelectorAll("img")).toHaveLength(0);
+    expect(screen.container.querySelector('[data-external-media-gate="image"]')).toHaveAttribute(
+      "data-external-media-host",
+      "tracker.example",
+    );
+
+    const anchor = screen.container.querySelector('a[href="https://docs.example/guide"]');
+    expect(anchor).not.toBeNull();
+    expect(anchor?.getAttribute("referrerpolicy")).toBe("no-referrer");
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Load external image from tracker.example" }),
+    );
+    await vi.waitFor(() => {
+      const img = screen.container.querySelector("img");
+      expect(img).not.toBeNull();
+      expect(img?.getAttribute("referrerpolicy")).toBe("no-referrer");
+    });
+  });
+
+  it("renders gate children only after click", async () => {
+    await using screen = await render(
+      <ChatMarkdownExternalMediaGate
+        kind="video"
+        url="https://cdn.example/demo.mp4"
+        alt="Demo video"
+      >
+        {() => <span data-loaded="yes">Loaded</span>}
+      </ChatMarkdownExternalMediaGate>,
+    );
+    expect(screen.container.querySelector('[data-loaded="yes"]')).toBeNull();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Load external video from cdn.example" }),
+    );
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector('[data-loaded="yes"]')).not.toBeNull();
+    });
   });
 });

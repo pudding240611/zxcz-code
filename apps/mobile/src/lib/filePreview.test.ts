@@ -511,6 +511,12 @@ describe("ThreadInlineFilePreview playback", () => {
         button.textContent?.startsWith("open target.ts"),
       )!;
       const playLabel = kind === "audio" ? "Play audio" : `Play ${name}`;
+      const externalGate = container.querySelector<HTMLButtonElement>(
+        '[aria-label="Load external video"]',
+      );
+      if (externalGate) {
+        await act(async () => externalGate.click());
+      }
       const play = () =>
         container.querySelector<HTMLButtonElement>(`[aria-label="${playLabel}"]`)!.click();
       if (playback !== "initial play") {
