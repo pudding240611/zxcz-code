@@ -1,7 +1,6 @@
 import * as NodeDns from "node:dns";
 import * as NodeNet from "node:net";
 
-import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import {
   DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL,
   HttpQuotaResponse,
@@ -47,6 +46,7 @@ import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
 import * as Settings from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
+import { isBlockedTransitionalOrHostIp, makeControlledFetch } from "../outboundHttp.ts";
 import { windowLimitsModel } from "../provider/claudeUsageLimits.ts";
 import { makeCliproxyApi } from "./cliproxyApi.ts";
 import { canReadCpaQuota, resolveLinkedQuotaSourceId } from "./quotaPolicy.ts";
@@ -133,9 +133,16 @@ export const makeSafeHttpQuotaLookup = (
 
 export const makeHttpQuotaClientLayer = (
   lookup: NodeNet.LookupFunction = makeSafeHttpQuotaLookup(),
+  options?: { readonly env?: NodeJS.ProcessEnv | undefined },
 ) =>
   Layer.effect(HttpQuotaClient, HttpClient.HttpClient).pipe(
-    Layer.provide(NodeHttpClient.layerNodeHttpOptions({ lookup, keepAlive: false })),
+    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(
+      Layer.succeed(
+        FetchHttpClient.Fetch,
+        makeControlledFetch({ lookup, redirect: "error", keepAlive: false, env: options?.env }),
+      ),
+    ),
   );
 
 export class HttpQuotaHostResolver extends Context.Reference<{
@@ -162,6 +169,7 @@ const isBlockedIpv4 = (host: string): boolean => {
 };
 
 const isBlockedMetadataOrUnspecifiedIp = (rawAddress: string): boolean => {
+  if (isBlockedTransitionalOrHostIp(rawAddress)) return true;
   const zoneIndex = rawAddress.indexOf("%");
   const address = (zoneIndex === -1 ? rawAddress : rawAddress.slice(0, zoneIndex)).toLowerCase();
   const ipType = NodeNet.isIP(address);

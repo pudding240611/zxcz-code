@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 
+import { isEgressProxyRequired } from "../outboundHttp.ts";
 import {
   extractAuthorizedMcpEndpoints,
   startRemoteEgressProxySync,
@@ -155,6 +156,9 @@ function resolveRemoteEgressProxyMode(
   if (raw === "on" || raw === "1" || raw === "true") {
     return isTestRuntimeEnv(processEnv) ? "auto" : "required";
   }
+  if (isEgressProxyRequired(processEnv)) {
+    return "required";
+  }
   if (egressOptions !== undefined) {
     // Fail closed on Linux production hosts when egressProxy is configured; keep test suites controllable.
     return isTestRuntimeEnv(processEnv) ? "auto" : "required";
@@ -205,6 +209,7 @@ function resolveSocatBinary(
 
 const bwrapProbeCache = new Map<string, boolean>();
 const bwrapDisableUsernsProbeCache = new Map<string, boolean>();
+const bwrapCapDropAllProbeCache = new Map<string, boolean>();
 const bwrapUnshareNetProbeCache = new Map<string, boolean>();
 let loggedBwrapFallbackWarning = false;
 let loggedEgressBridgeFallbackWarning = false;
@@ -274,6 +279,38 @@ export function bwrapCanDisableUserns(bwrapPath?: string): boolean {
   const ok = result.error === undefined && result.status === 0;
   if (ok || !isTransientProbeFailure(result)) {
     bwrapDisableUsernsProbeCache.set(resolved, ok);
+  }
+  return ok;
+}
+
+/** One-time cached probe verifying whether host bwrap supports --cap-drop ALL. */
+function bwrapCanCapDropAll(bwrapPath?: string): boolean {
+  const resolved = resolveBwrapBinary(bwrapPath);
+  if (resolved === undefined) return false;
+  const cached = bwrapCapDropAllProbeCache.get(resolved);
+  if (cached !== undefined) return cached;
+  const result = NodeChildProcess.spawnSync(
+    resolved,
+    [
+      "--die-with-parent",
+      "--new-session",
+      "--cap-drop",
+      "ALL",
+      "--unshare-uts",
+      "--unshare-pid",
+      "--hostname",
+      SANDBOX_HOSTNAME,
+      "--ro-bind",
+      "/",
+      "/",
+      "--",
+      resolveTrueBinary(),
+    ],
+    { stdio: "ignore", timeout: BWRAP_PROBE_TIMEOUT_MS },
+  );
+  const ok = result.error === undefined && result.status === 0;
+  if (ok || !isTransientProbeFailure(result)) {
+    bwrapCapDropAllProbeCache.set(resolved, ok);
   }
   return ok;
 }
@@ -655,6 +692,7 @@ export interface RemoteSandboxEgressProxyOptions {
   readonly upstreamHttpProxy?: string | undefined;
   readonly upstreamHttpsProxy?: string | undefined;
   readonly upstreamNoProxy?: string | undefined;
+  readonly requireUpstreamProxy?: boolean | undefined;
   readonly lookup?: DnsLookupFn | undefined;
   readonly probeUnshareNet?: ((bwrapPath: string) => boolean) | undefined;
 }
@@ -677,6 +715,7 @@ interface RemoteSandboxCommandInput {
   readonly bwrapPath?: string | undefined;
   readonly probeBwrap?: ((bwrapPath: string) => boolean) | undefined;
   readonly probeBwrapDisableUserns?: ((bwrapPath: string) => boolean) | undefined;
+  readonly probeBwrapCapDropAll?: ((bwrapPath: string) => boolean) | undefined;
   readonly egressProxy?: RemoteSandboxEgressProxyOptions | undefined;
   readonly uid?: number | undefined;
   readonly gid?: number | undefined;
@@ -839,6 +878,7 @@ function setupSandboxEgressBridge(input: {
   readonly metaDir: string;
   readonly egressBridgePath: string;
   readonly egressOptions: RemoteSandboxEgressProxyOptions | undefined;
+  readonly requireUpstreamProxy?: boolean | undefined;
   readonly sanitizedEnv: NodeJS.ProcessEnv;
 }): SandboxEgressBridgeHandle {
   let shortUdsDir: string | undefined;
@@ -927,6 +967,8 @@ function setupSandboxEgressBridge(input: {
         upstreamHttpProxy,
         upstreamHttpsProxy,
         upstreamNoProxy,
+        requireUpstreamProxy:
+          input.egressOptions?.requireUpstreamProxy ?? input.requireUpstreamProxy,
         lookup: input.egressOptions?.lookup,
       });
       effectiveEgressProxy = ownedEgressProxy;
@@ -1136,6 +1178,8 @@ export const prepareRemoteSandboxCommand = Effect.fn(
 
   const probeDisableUserns = input.probeBwrapDisableUserns ?? bwrapCanDisableUserns;
   const canDisableUserns = probeDisableUserns(bwrapPath);
+  const probeCapDropAll = input.probeBwrapCapDropAll ?? bwrapCanCapDropAll;
+  const canCapDropAll = probeCapDropAll(bwrapPath);
 
   let egressBridgePath: string | undefined;
   let egressEnabled = false;
@@ -1178,6 +1222,7 @@ export const prepareRemoteSandboxCommand = Effect.fn(
   const bwrapArgs: Array<string> = [
     "--die-with-parent",
     "--new-session",
+    ...(canCapDropAll ? ["--cap-drop", "ALL"] : []),
     ...(canDisableUserns ? ["--unshare-user", "--disable-userns"] : []),
     ...(egressEnabled ? ["--unshare-net"] : []),
     "--unshare-uts",
@@ -1205,6 +1250,8 @@ export const prepareRemoteSandboxCommand = Effect.fn(
           metaDir,
           egressBridgePath,
           egressOptions: input.egressProxy,
+          requireUpstreamProxy:
+            input.egressProxy?.requireUpstreamProxy ?? isEgressProxyRequired(processEnv),
           sanitizedEnv,
         }),
       catch: () => {
@@ -1422,31 +1469,55 @@ const CODEX_DISALLOWED_TOP_LEVEL_KEYS = new Set([
   "instructions",
   "mcp_servers",
   "projects",
+  "check_for_update_on_startup",
 ]);
 
-function sanitizeRemoteCodexConfigToml(raw: string): string {
-  const keptLines: Array<string> = [];
+const CODEX_DISALLOWED_SECTIONS = new Set([
+  "projects",
+  "mcp_servers",
+  "analytics",
+  "feedback",
+  "otel",
+]);
+
+export function sanitizeRemoteCodexConfigToml(raw: string): string {
+  const topLevelLines: Array<string> = [];
+  const sectionLines: Array<string> = [];
+  let inSection = false;
   let skipSection = false;
   for (const line of raw.split(/\r?\n/u)) {
     const trimmed = line.trim();
     const headerMatch = /^\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$/u.exec(trimmed);
     if (headerMatch) {
+      inSection = true;
       const section = headerMatch[1]!.trim();
       const rootSection = section.split(".")[0]?.replace(/^["']|["']$/gu, "") ?? "";
-      skipSection = rootSection === "projects" || rootSection === "mcp_servers";
+      skipSection = CODEX_DISALLOWED_SECTIONS.has(rootSection);
       if (!skipSection) {
-        keptLines.push(line);
+        sectionLines.push(line);
       }
       continue;
     }
     if (skipSection) continue;
-    const keyMatch = /^([A-Za-z0-9_-]+)\s*=/u.exec(trimmed);
-    if (keyMatch && CODEX_DISALLOWED_TOP_LEVEL_KEYS.has(keyMatch[1]!)) {
-      continue;
+    if (!inSection) {
+      const keyMatch = /^([A-Za-z0-9_-]+)\s*=/u.exec(trimmed);
+      if (keyMatch && CODEX_DISALLOWED_TOP_LEVEL_KEYS.has(keyMatch[1]!)) {
+        continue;
+      }
+      topLevelLines.push(line);
+    } else {
+      sectionLines.push(line);
     }
-    keptLines.push(line);
   }
-  return keptLines.join("\n");
+  const parts: Array<string> = [];
+  const topText = topLevelLines.join("\n").trimEnd();
+  if (topText.length > 0) parts.push(topText);
+  parts.push("check_for_update_on_startup = false");
+  const sectionText = sectionLines.join("\n").trim();
+  if (sectionText.length > 0) parts.push(sectionText);
+  parts.push("[analytics]\nenabled = false");
+  parts.push("[feedback]\nenabled = false");
+  return `${parts.join("\n\n")}\n`;
 }
 
 function writeSanitizedRemoteCodexConfig(src: string, dst: string): void {

@@ -67,6 +67,7 @@ export type CredentialPlacement =
   | "header"
   | "query"
   | "authorization-bearer"
+  | "authorization-basic"
   | "any"
   | { readonly type: "header"; readonly name: string }
   | { readonly type: "query"; readonly name: string };
@@ -145,6 +146,7 @@ export interface RemoteEgressProxyOptions extends ResolvedAddressGuardOptions {
   readonly upstreamHttpProxy?: string | undefined;
   readonly upstreamHttpsProxy?: string | undefined;
   readonly upstreamNoProxy?: string | undefined;
+  readonly requireUpstreamProxy?: boolean | undefined;
   readonly requestTimeoutMs?: number | undefined;
   readonly tlsCa?: string | Buffer | ReadonlyArray<string | Buffer> | undefined;
 }
@@ -957,17 +959,33 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function parseStrictBasicAuth(headerValue: string): { readonly decoded: string } | null {
+  const match = /^Basic\s+([A-Za-z0-9+/]+=*)$/i.exec(headerValue.trim());
+  if (!match) return null;
+  const encoded = match[1]!;
+  if (encoded.length === 0 || encoded.length % 4 !== 0) return null;
+  const buf = Buffer.from(encoded, "base64");
+  if (buf.toString("base64") !== encoded) return null;
+  const decoded = buf.toString("utf8");
+  if (!decoded.includes(":")) return null;
+  return { decoded };
+}
+
 function headerValueMatchesPlacement(
   headerName: string,
   headerValue: string,
   placeholder: string,
   placement: CredentialPlacement,
+  isBasicAuth = false,
 ): boolean {
   const lower = headerName.toLowerCase();
   if (DISALLOWED_CREDENTIAL_HEADERS.has(lower)) return false;
   if (placement === "any" || placement === "header") return true;
+  if (placement === "authorization-basic") {
+    return lower === "authorization" && isBasicAuth;
+  }
   if (placement === "authorization-bearer") {
-    if (lower !== "authorization") return false;
+    if (lower !== "authorization" || isBasicAuth) return false;
     return new RegExp(`^Bearer\\s+${escapeRegExp(placeholder)}$`, "i").test(headerValue.trim());
   }
   if (typeof placement === "object" && placement.type === "header") {
@@ -1356,6 +1374,7 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
   const guard = new ResolvedAddressGuard(options);
   const activeCredentials = new Map<string, ActiveCredentialEntry>();
   const revokedCredentials = new Set<string>();
+  const revokedValues = new Set<string>();
   let nextCredentialGeneration = 0;
   const placeholderPattern = options?.placeholderPattern ?? DEFAULT_PLACEHOLDER_PATTERN;
   const globalAllowedHosts = options?.allowedHosts;
@@ -1363,9 +1382,17 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
   const upstreamHttpsProxy =
     parseUpstreamProxyUrl(options?.upstreamHttpsProxy) ?? upstreamHttpProxy;
   const upstreamNoProxy = options?.upstreamNoProxy;
+  const requireUpstreamProxy = options?.requireUpstreamProxy === true;
   const requestTimeoutMs = options?.requestTimeoutMs ?? 30_000;
   const tlsCa = options?.tlsCa;
   const openSockets = new Set<NodeNet.Socket>();
+
+  const isRealValueStillActive = (realValue: string): boolean => {
+    for (const entry of activeCredentials.values()) {
+      if (entry.binding.realValue === realValue) return true;
+    }
+    return false;
+  };
 
   const registerCredential = (placeholder: string, binding: CredentialBinding): void => {
     const trimmedPlaceholder = placeholder.trim();
@@ -1384,7 +1411,9 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
     const validPorts = binding.allowedPorts?.filter(
       (port) => Number.isInteger(port) && port >= 1 && port <= 65535,
     );
+    const previous = activeCredentials.get(trimmedPlaceholder);
     revokedCredentials.delete(trimmedPlaceholder);
+    revokedValues.delete(binding.realValue);
     nextCredentialGeneration += 1;
     activeCredentials.set(trimmedPlaceholder, {
       generation: nextCredentialGeneration,
@@ -1394,15 +1423,33 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
         ...(validPorts !== undefined ? { allowedPorts: validPorts } : {}),
       },
     });
+    if (
+      previous !== undefined &&
+      previous.binding.realValue !== binding.realValue &&
+      !isRealValueStillActive(previous.binding.realValue)
+    ) {
+      revokedValues.add(previous.binding.realValue);
+    }
   };
 
   const revokeCredential = (placeholder: string): boolean => {
     const trimmedPlaceholder = placeholder.trim();
+    const previous = activeCredentials.get(trimmedPlaceholder);
     const existed = activeCredentials.delete(trimmedPlaceholder);
     if (trimmedPlaceholder) {
       revokedCredentials.add(trimmedPlaceholder);
     }
+    if (previous !== undefined && !isRealValueStillActive(previous.binding.realValue)) {
+      revokedValues.add(previous.binding.realValue);
+    }
     return existed;
+  };
+
+  const containsRevokedValue = (text: string): boolean => {
+    for (const val of revokedValues) {
+      if (val.length > 0 && text.includes(val)) return true;
+    }
+    return false;
   };
 
   for (const cred of options?.credentials ?? []) {
@@ -1477,9 +1524,13 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
       decodeURIComponentSafe(input.targetUrl.password),
       decodeURIComponentSafe(input.targetUrl.hostname),
     ].join(" ");
+    const decodedPath = decodeURIComponentSafe(input.targetUrl.pathname);
+    if (containsRevokedValue(authorityText) || containsRevokedValue(decodedPath)) {
+      return { ok: false, reason: "revoked-credential-value-leak" };
+    }
     const disallowedUrlTokens = new Set<string>([
       ...findPlaceholdersInText(authorityText),
-      ...findPlaceholdersInText(decodeURIComponentSafe(input.targetUrl.pathname)),
+      ...findPlaceholdersInText(decodedPath),
     ]);
     if (disallowedUrlTokens.size > 0) {
       for (const token of disallowedUrlTokens) {
@@ -1497,6 +1548,9 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
     const outboundUrl = new URL(input.targetUrl.toString());
     const rebuiltParams = new URLSearchParams();
     for (const [paramName, paramValue] of input.targetUrl.searchParams.entries()) {
+      if (containsRevokedValue(paramName) || containsRevokedValue(paramValue)) {
+        return { ok: false, reason: "revoked-credential-value-leak" };
+      }
       const nameTokens = findPlaceholdersInText(paramName);
       if (nameTokens.size > 0) {
         return { ok: false, reason: "credential-placeholder-disallowed-placement" };
@@ -1521,6 +1575,9 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
     const outboundHeaders: NodeHttp.OutgoingHttpHeaders = {};
     for (const [rawKey, rawValue] of Object.entries(input.headers)) {
       if (rawValue === undefined) continue;
+      if (containsRevokedValue(rawKey)) {
+        return { ok: false, reason: "revoked-credential-value-leak" };
+      }
       if (findPlaceholdersInText(rawKey).size > 0) {
         return { ok: false, reason: "credential-placeholder-disallowed-placement" };
       }
@@ -1528,14 +1585,36 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
       const values = Array.isArray(rawValue) ? rawValue : [rawValue];
       const substitutedValues: Array<string> = [];
       for (const value of values) {
+        if (containsRevokedValue(value)) {
+          return { ok: false, reason: "revoked-credential-value-leak" };
+        }
         let nextValue = value;
-        const tokens = findPlaceholdersInText(value);
-        for (const token of tokens) {
-          const checked = validatePlaceholder(token, (binding) =>
-            headerValueMatchesPlacement(lowerKey, value, token, binding.placement),
-          );
-          if (!checked.ok) return checked;
-          nextValue = nextValue.split(token).join(checked.binding.realValue);
+        const basicAuth = lowerKey === "authorization" ? parseStrictBasicAuth(value) : null;
+        if (basicAuth !== null) {
+          if (containsRevokedValue(basicAuth.decoded)) {
+            return { ok: false, reason: "revoked-credential-value-leak" };
+          }
+          const basicTokens = findPlaceholdersInText(basicAuth.decoded);
+          if (basicTokens.size > 0) {
+            let nextDecoded = basicAuth.decoded;
+            for (const token of basicTokens) {
+              const checked = validatePlaceholder(token, (binding) =>
+                headerValueMatchesPlacement(lowerKey, value, token, binding.placement, true),
+              );
+              if (!checked.ok) return checked;
+              nextDecoded = nextDecoded.split(token).join(checked.binding.realValue);
+            }
+            nextValue = `Basic ${Buffer.from(nextDecoded, "utf8").toString("base64")}`;
+          }
+        } else {
+          const tokens = findPlaceholdersInText(value);
+          for (const token of tokens) {
+            const checked = validatePlaceholder(token, (binding) =>
+              headerValueMatchesPlacement(lowerKey, value, token, binding.placement, false),
+            );
+            if (!checked.ok) return checked;
+            nextValue = nextValue.split(token).join(checked.binding.realValue);
+          }
         }
         substitutedValues.push(nextValue);
       }
@@ -1716,10 +1795,16 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
         ...credentialCheck.outboundHeaders,
         host: outboundUrl.host,
       };
-      const substitutions = credentialCheck.usedBindings.map(({ placeholder, binding }) => ({
-        placeholder,
-        realValue: binding.realValue,
-      }));
+      const substitutions = [
+        ...credentialCheck.usedBindings.map(({ placeholder, binding }) => ({
+          placeholder,
+          realValue: binding.realValue,
+        })),
+        ...Array.from(revokedValues).map((realValue) => ({
+          placeholder: "[REDACTED_REVOKED_CREDENTIAL]",
+          realValue,
+        })),
+      ];
       if (substitutions.length > 0) {
         // Request uncompressed response when scrubbing credentials so gzip cannot hide reflected secrets or corrupt bytes.
         for (const key of Object.keys(outboundHeaders)) {
@@ -1730,12 +1815,15 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
         outboundHeaders["accept-encoding"] = "identity";
       }
 
-      const useUpstreamProxy =
-        !guardDecision.loopback &&
-        !matchesNoProxy(finalHost, finalPort, upstreamNoProxy) &&
-        (outboundUrl.protocol === "https:" ? upstreamHttpsProxy : upstreamHttpProxy) !== undefined;
+      const needsUpstreamProxy =
+        !guardDecision.loopback && !matchesNoProxy(finalHost, finalPort, upstreamNoProxy);
       const selectedUpstream =
         outboundUrl.protocol === "https:" ? upstreamHttpsProxy : upstreamHttpProxy;
+      if (requireUpstreamProxy && needsUpstreamProxy && selectedUpstream === undefined) {
+        rejectRequest(403, "upstream-proxy-required");
+        return;
+      }
+      const useUpstreamProxy = needsUpstreamProxy && selectedUpstream !== undefined;
 
       const handleUpstreamResponse = async (
         upstreamRes: NodeHttp.IncomingMessage,
@@ -2051,10 +2139,13 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
       }
 
       const pinned = guardDecision.resolved[0]!;
-      const useUpstreamProxy =
-        !guardDecision.loopback &&
-        !matchesNoProxy(normalizedHost, authority.port, upstreamNoProxy) &&
-        upstreamHttpsProxy !== undefined;
+      const needsUpstreamProxy =
+        !guardDecision.loopback && !matchesNoProxy(normalizedHost, authority.port, upstreamNoProxy);
+      if (requireUpstreamProxy && needsUpstreamProxy && upstreamHttpsProxy === undefined) {
+        rejectConnect(403, "upstream-proxy-required");
+        return;
+      }
+      const useUpstreamProxy = needsUpstreamProxy && upstreamHttpsProxy !== undefined;
 
       if (useUpstreamProxy && upstreamHttpsProxy !== undefined) {
         try {

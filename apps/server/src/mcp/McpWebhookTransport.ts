@@ -1,11 +1,14 @@
 import * as NodeDns from "node:dns";
 import * as NodeNet from "node:net";
 
-import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import { zxczConfigWithDefault } from "@t3tools/shared/zxczEnv";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { FetchHttpClient } from "effect/http";
+
+import { isBlockedTransitionalOrHostIp, makeControlledFetch } from "../outboundHttp.ts";
 
 /**
  * Hosts that may receive webhooks although they are private or plain `http:`, for testing
@@ -60,6 +63,7 @@ for (const [network, prefix] of [
 }
 
 export const isGloballyRoutable = (address: string): boolean => {
+  if (isBlockedTransitionalOrHostIp(address)) return false;
   const family = NodeNet.isIP(address);
   if (family === 4) return !notGlobalV4.check(address, "ipv4");
   return (
@@ -81,7 +85,10 @@ const resolveAll = (host: string) =>
  * as it connects, to the address it checks, so DNS rebinding cannot reach a private address;
  * TLS still sees the host name. Undici's dispatcher never follows redirects.
  */
-export const make = (hosts: ReadonlyArray<string>) => {
+export const make = (
+  hosts: ReadonlyArray<string>,
+  options?: { readonly env?: NodeJS.ProcessEnv | undefined },
+) => {
   const allowed = new Set(hosts.map((host) => host.trim().toLowerCase()));
   const check = Effect.fn("McpWebhookTransport.check")(function* (url: URL) {
     const host = hostOf(url);
@@ -124,7 +131,15 @@ export const make = (hosts: ReadonlyArray<string>) => {
   return {
     check,
     allowsPlaintext: (url: URL) => allowed.has(hostOf(url)),
-    // The Undici client statically imports undici, which a single-executable cannot load.
-    layerClient: NodeHttpClient.layerNodeHttpOptions({ lookup }),
+    // Uses undici's controlled HTTP/1.1 dispatcher (loaded via createRequire for SEA) so
+    // HTTP(S)_PROXY / NO_PROXY and ZXCZ_EGRESS_REQUIRE_PROXY are enforced without following redirects.
+    layerClient: FetchHttpClient.layer.pipe(
+      Layer.provide(
+        Layer.succeed(
+          FetchHttpClient.Fetch,
+          makeControlledFetch({ lookup, redirect: "manual", env: options?.env }),
+        ),
+      ),
+    ),
   };
 };
