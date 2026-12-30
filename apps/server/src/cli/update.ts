@@ -383,7 +383,7 @@ export const manageUpdateQuarantine = Effect.fn("CliUpdate.manageQuarantine")(fu
       }),
   });
   yield* Console.log(
-    removed ? `Cleared quarantine for t3@${version}.` : `t3@${version} is not quarantined.`,
+    removed ? `Cleared quarantine for zxcz@${version}.` : `zxcz@${version} is not quarantined.`,
   );
 });
 
@@ -550,7 +550,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
   }
   if (!input.allowDowngrade && compareExactServiceVersions(targetVersion, newestInstalled) < 0) {
     return yield* new CliUpdateError({
-      reason: `t3@${targetVersion} is older than the installed ${newestInstalled}. Pass --allow-downgrade to install it anyway.`,
+      reason: `zxcz@${targetVersion} is older than the installed ${newestInstalled}. Pass --allow-downgrade to install it anyway.`,
     });
   }
 
@@ -627,7 +627,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
                 ? error
                 : new PinnedRuntimePreflightBlockedError({
                     version: targetVersion,
-                    reason: `t3@${targetVersion} could not confirm it supports this database (its check exited with code ${error.exitCode}), so t3 did not switch to it.`,
+                    reason: `zxcz@${targetVersion} could not confirm it supports this database (its check exited with code ${error.exitCode}), so zxcz did not switch to it.`,
                   }),
             ),
         }),
@@ -644,8 +644,8 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
         new CliUpdateError({
           reason:
             mirror === undefined
-              ? `No release archive was published for t3@${targetVersion}.`
-              : `${mirror.organization}'s update mirror has no t3@${targetVersion} for this machine.`,
+              ? `No release archive was published for zxcz@${targetVersion}.`
+              : `${mirror.organization}'s update mirror has no zxcz@${targetVersion} for this machine.`,
         }),
       ),
     ),
@@ -667,7 +667,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
     ) {
       const updateId = yield* input.requestGuardedHandoff(running.value.origin, targetVersion);
       yield* Console.log(
-        `Accepted server update ${updateId} for t3@${targetVersion}. The launcher will activate it after probation.`,
+        `Accepted server update ${updateId} for zxcz@${targetVersion}. The launcher will activate it after probation.`,
       );
       return;
     }
@@ -701,7 +701,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
       Effect.mapError(
         (error) =>
           new CliUpdateError({
-            reason: `t3@${targetVersion} is installed but the background service could not be ${restartService ? "updated" : "pointed at it"}: ${error.message}`,
+            reason: `zxcz@${targetVersion} is installed but the background service could not be ${restartService ? "updated" : "pointed at it"}: ${error.message}`,
           }),
       ),
     );
