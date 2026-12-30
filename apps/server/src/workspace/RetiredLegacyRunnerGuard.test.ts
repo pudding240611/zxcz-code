@@ -6,15 +6,15 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
-import { loadBindings, prepareRemote, normalizedBinding } from "./RemoteBinding.ts";
 import { ServerConfig } from "../config.ts";
+import { loadBindings, normalizedBinding, prepareRemote } from "./RemoteBinding.ts";
 import {
-  cleanupRetiredWebCodexArtifacts,
-  isRetiredWebCodexProject,
-} from "./RetiredWebCodexGuard.ts";
+  cleanupRetiredLegacyRunnerArtifacts,
+  isRetiredLegacyRunnerProject,
+} from "./RetiredLegacyRunnerGuard.ts";
 
 const makeTestLayer = (baseDir: string) =>
-  ServerConfig.layerTest(baseDir, { prefix: "retired-webcodex-" }).pipe(
+  ServerConfig.layerTest(baseDir, { prefix: "retired-legacy-runner-" }).pipe(
     Layer.provideMerge(NodeServices.layer),
   );
 
@@ -22,7 +22,7 @@ it.effect("detects projects recorded in leftover remote-workspace.json", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "retired-webcodex-" });
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "retired-legacy-runner-" });
 
     yield* Effect.gen(function* () {
       const { stateDir } = yield* ServerConfig;
@@ -32,7 +32,7 @@ it.effect("detects projects recorded in leftover remote-workspace.json", () =>
         JSON.stringify({
           url: "https://hub.example.test",
           projects: {
-            "project-bound": "wc-proj-1",
+            "project-bound": "legacy-proj-1",
             "project-remote": {
               workspaceKind: "remote",
               backend: "mcp",
@@ -46,9 +46,9 @@ it.effect("detects projects recorded in leftover remote-workspace.json", () =>
       );
 
       const bindings = yield* loadBindings();
-      assert.isTrue(isRetiredWebCodexProject(bindings, ProjectId.make("project-bound")));
-      assert.isFalse(isRetiredWebCodexProject(bindings, ProjectId.make("project-native")));
-      assert.isFalse(isRetiredWebCodexProject(bindings, ProjectId.make("project-remote")));
+      assert.isTrue(isRetiredLegacyRunnerProject(bindings, ProjectId.make("project-bound")));
+      assert.isFalse(isRetiredLegacyRunnerProject(bindings, ProjectId.make("project-native")));
+      assert.isFalse(isRetiredLegacyRunnerProject(bindings, ProjectId.make("project-remote")));
       const binding = normalizedBinding(bindings["project-remote"]);
       assert.isDefined(binding);
       const placeholder = path.join(baseDir, ".zxcz-remote", "project-remote");
@@ -72,7 +72,9 @@ it.effect(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "retired-webcodex-clean-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({
+        prefix: "retired-legacy-runner-clean-",
+      });
 
       yield* Effect.gen(function* () {
         const { stateDir, secretsDir, baseDir: configBaseDir } = yield* ServerConfig;
@@ -85,13 +87,16 @@ it.effect(
         yield* fs.makeDirectory(secretsDir, { recursive: true });
         yield* fs.makeDirectory(hubDir, { recursive: true });
         yield* fs.makeDirectory(toolsDir, { recursive: true });
-        yield* fs.writeFileString(bindingFile, JSON.stringify({ projects: { "proj-1": "wc-1" } }));
+        yield* fs.writeFileString(
+          bindingFile,
+          JSON.stringify({ projects: { "proj-1": "legacy-1" } }),
+        );
         yield* fs.writeFileString(patFile, "secret-pat");
         yield* fs.writeFileString(signingFile, "secret-signing");
         yield* fs.writeFileString(path.join(hubDir, "hub-config.json"), "{}");
         yield* fs.writeFileString(path.join(toolsDir, "current.json"), "{}");
 
-        yield* cleanupRetiredWebCodexArtifacts();
+        yield* cleanupRetiredLegacyRunnerArtifacts();
 
         assert.isTrue(yield* fs.exists(bindingFile));
         assert.isFalse(yield* fs.exists(patFile));

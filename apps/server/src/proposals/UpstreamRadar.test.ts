@@ -201,16 +201,18 @@ it.effect(
       yield* git(localRepo, [
         "remote",
         "add",
-        "webcodex",
-        "https://octocat:ghp_1234567890abcdefghijklmnop@example.com/org/webcodex.git?custom_secret=abc123#frag",
+        "runner-upstream",
+        "https://octocat:ghp_1234567890abcdefghijklmnop@example.com/org/runner-upstream.git?custom_secret=abc123#frag",
       ]);
       const sanitized = yield* radar.listSources({ projectId });
-      const webcodex = sanitized.sources.find((source) => source.sourceKey === "webcodex");
-      assert.isDefined(webcodex);
-      assert.notInclude(webcodex?.remoteUrl ?? "", "ghp_1234567890abcdefghijklmnop");
-      assert.notInclude(webcodex?.remoteUrl ?? "", "octocat");
-      assert.notInclude(webcodex?.remoteUrl ?? "", "custom_secret");
-      assert.notInclude(webcodex?.remoteUrl ?? "", "frag");
+      const runnerUpstream = sanitized.sources.find(
+        (source) => source.sourceKey === "runner-upstream",
+      );
+      assert.isDefined(runnerUpstream);
+      assert.notInclude(runnerUpstream?.remoteUrl ?? "", "ghp_1234567890abcdefghijklmnop");
+      assert.notInclude(runnerUpstream?.remoteUrl ?? "", "octocat");
+      assert.notInclude(runnerUpstream?.remoteUrl ?? "", "custom_secret");
+      assert.notInclude(runnerUpstream?.remoteUrl ?? "", "frag");
 
       // 6. Bounded maxCommits advances cursor oldest-first without dropping commits, and partial remote failure does not block healthy remotes.
       for (let i = 1; i <= 3; i++) {
@@ -227,7 +229,7 @@ it.effect(
       const batch1 = yield* radar.scan({ projectId, maxCommits: 2 });
       assert.equal(batch1.createdCount, 2);
       assert.isTrue(batch1.truncated);
-      assert.deepEqual(batch1.failedSources, ["webcodex"]);
+      assert.deepEqual(batch1.failedSources, ["runner-upstream"]);
       assert.equal(batch1.candidates[0]?.subject, "fix(usage): batch commit 1");
       assert.equal(batch1.candidates[1]?.subject, "fix(usage): batch commit 2");
 

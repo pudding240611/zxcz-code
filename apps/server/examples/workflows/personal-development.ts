@@ -200,7 +200,7 @@ const retryLimited = Effect.fn("personal-development.retryLimited")(function* <A
 const writingRun = (project: string) =>
   store.entry(`personal-development/workspace/${NodePath.resolve(project)}`, Schema.String);
 const remoteWorkspaceUnsupported =
-  "Development stopped because local verification cannot validate WebCodex changes. Use review mode for a plan, then make and verify changes in a WebCodex thread.";
+  "Development stopped because local verification cannot validate remote workspace changes. Use review mode for a plan, then make and verify changes in a remote workspace thread.";
 
 const logTail = async (logPath: string) => {
   await using file = await NodeFSP.open(logPath, "r");
@@ -298,7 +298,7 @@ const developmentBody = (version: 4 | 5) =>
       const bound = yield* step(
         "check-workspace-binding",
         { returns: Schema.Boolean },
-        project.isWebCodexBound(input.project),
+        project.isRemoteWorkspaceBound(input.project),
       );
       if (bound) return yield* stop(remoteWorkspaceUnsupported);
       // oxlint-disable-next-line t3code/no-global-process-runtime -- Installed workflow files can only import Node built-ins for host information.
@@ -470,7 +470,7 @@ const developmentBody = (version: 4 | 5) =>
       { returns: Schema.Literals(["remote", "claimed", "busy"]) },
       Effect.gen(function* () {
         // Approval can span a server restart with a different binding.
-        if (yield* project.isWebCodexBound(input.project)) return "remote" as const;
+        if (yield* project.isRemoteWorkspaceBound(input.project)) return "remote" as const;
         const lease = writingRun(input.project);
         const owner = yield* lease.update((current) => Option.getOrElse(current, () => run.id));
         return Option.contains(owner, run.id) ? ("claimed" as const) : ("busy" as const);
@@ -592,7 +592,7 @@ const developmentBody = (version: 4 | 5) =>
         `verify-${pass}`,
         { returns: Schema.NullOr(Verification) },
         Effect.gen(function* () {
-          if (yield* project.isWebCodexBound(input.project)) return null;
+          if (yield* project.isRemoteWorkspaceBound(input.project)) return null;
           return yield* verify(input.project, tempRoot, input.verification, pass);
         }),
       );
@@ -614,7 +614,7 @@ const developmentBody = (version: 4 | 5) =>
           name,
           { returns: Schema.Boolean },
           Effect.gen(function* () {
-            if (yield* project.isWebCodexBound(input.project)) return false;
+            if (yield* project.isRemoteWorkspaceBound(input.project)) return false;
             return sameRevision(verification, yield* workspaceRevision(input.project));
           }),
         );
@@ -896,7 +896,7 @@ const developmentV3 = workflow(
       const bound = yield* step(
         "check-workspace-binding",
         { returns: Schema.Boolean },
-        project.isWebCodexBound(input.project),
+        project.isRemoteWorkspaceBound(input.project),
       );
       if (bound) return yield* stop(remoteWorkspaceUnsupported);
       // oxlint-disable-next-line t3code/no-global-process-runtime -- Installed workflow files can only import Node built-ins for host information.
@@ -1052,7 +1052,7 @@ const developmentV3 = workflow(
       { returns: Schema.Literals(["remote", "claimed", "busy"]) },
       Effect.gen(function* () {
         // Approval can span a server restart with a different binding.
-        if (yield* project.isWebCodexBound(input.project)) return "remote" as const;
+        if (yield* project.isRemoteWorkspaceBound(input.project)) return "remote" as const;
         const lease = writingRun(input.project);
         const owner = yield* lease.update((current) => Option.getOrElse(current, () => run.id));
         return Option.contains(owner, run.id) ? ("claimed" as const) : ("busy" as const);
@@ -1134,7 +1134,7 @@ const developmentV3 = workflow(
         `verify-${pass}`,
         { returns: Schema.NullOr(VerificationV3) },
         Effect.gen(function* () {
-          if (yield* project.isWebCodexBound(input.project)) return null;
+          if (yield* project.isRemoteWorkspaceBound(input.project)) return null;
           return yield* verifyV3(input.project, tempRoot, input.verification);
         }),
       );

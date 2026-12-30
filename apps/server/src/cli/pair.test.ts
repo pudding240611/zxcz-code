@@ -316,7 +316,7 @@ describe("t3 pair", () => {
           readonly scopes: ReadonlyArray<string>;
         }>;
         assert.equal(credentials.length, 1);
-        assert.equal(credentials[0]?.label, "t3 pair");
+        assert.equal(credentials[0]?.label, "zxcz pair");
         assert.deepEqual(credentials[0]?.scopes, AuthStandardClientScopes);
       }),
     ).pipe(
@@ -500,7 +500,7 @@ describe("t3 pair", () => {
           if (Exit.isFailure(exit)) {
             assert.include(
               String(Cause.squash(exit.cause)),
-              `Use the CLI that started this server (version 0.0.45) to run \`t3 pair --base-dir ${baseDir}\``,
+              `Use the CLI that started this server (version 0.0.45) to run \`zxcz pair --base-dir ${baseDir}\``,
             );
           }
         }),

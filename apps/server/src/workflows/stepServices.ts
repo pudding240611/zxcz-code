@@ -154,7 +154,7 @@ export class Runs extends Context.Service<
 
 class ProjectBindings extends Context.Service<
   ProjectBindings,
-  Pick<WorkflowAgents["Service"], "isWebCodexBound">
+  Pick<WorkflowAgents["Service"], "isRemoteWorkspaceBound">
 >()("t3/workflows/stepServices/ProjectBindings") {}
 
 class AgentSteps extends Context.Service<
@@ -398,7 +398,7 @@ export const forStep = (
       submit: (input) => proposalSteps?.submit(workflow, input) ?? unavailable,
       pullMuse: (input) => proposalSteps?.pullMuse(input) ?? unavailable,
     }),
-    Context.add(ProjectBindings, { isWebCodexBound: agents.isWebCodexBound }),
+    Context.add(ProjectBindings, { isRemoteWorkspaceBound: agents.isRemoteWorkspaceBound }),
     Context.add(AgentSteps, {
       isSettled: Effect.fn("AgentSteps.isSettled")(function* (step) {
         const attempts = (yield* store.steps(runId)).filter(
@@ -596,8 +596,8 @@ export const store = { entry, entries, transaction };
 
 /** Read the current server's project binding inside a step, which records its result for replay. */
 export const project = {
-  isWebCodexBound: (reference: string) =>
-    Effect.flatMap(ProjectBindings, (bindings) => bindings.isWebCodexBound(reference)),
+  isRemoteWorkspaceBound: (reference: string) =>
+    Effect.flatMap(ProjectBindings, (bindings) => bindings.isRemoteWorkspaceBound(reference)),
 };
 
 /** A workflow by its name or its definition, wherever one is named. */

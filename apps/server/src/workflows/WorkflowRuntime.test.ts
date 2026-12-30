@@ -520,7 +520,7 @@ it.effect(
       const started = yield* Deferred.make<void>();
       const { fileSystem, at, runtime } = yield* setup(undefined, undefined, {
         isSettled: () => Effect.succeed(true),
-        isWebCodexBound: () => Effect.succeed(false),
+        isRemoteWorkspaceBound: () => Effect.succeed(false),
         start: (input) =>
           Effect.as(Deferred.succeed(started, undefined), {
             threadId: "thread",

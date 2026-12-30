@@ -457,7 +457,7 @@ describe("secretScrubber", () => {
     });
   });
 
-  it("matches WebCodex token alphabet including leading dot and 257-char suffixes while preserving trailing punctuation", () => {
+  it("matches legacy runner token alphabet including leading dot and 257-char suffixes while preserving trailing punctuation", () => {
     const leadingDot = ["wc", "pat", ".abc123DEF"].join("_");
     const minLenLeadingDot = ["wc", "pat", ".1234567"].join("_");
     const tooShort = ["wc", "pat", ".123456"].join("_");
