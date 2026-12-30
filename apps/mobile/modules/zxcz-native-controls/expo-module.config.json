@@ -1,0 +1,21 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["ZxczNativeControlsModule", "ZxczKeyboardCommandsModule"],
+    "appDelegateSubscribers": [
+      "ZxczEphemeralFetchSubscriber",
+      "ZxczWorkspaceOrientationSubscriber",
+      "ZxczMenuDismissTouchGateSubscriber",
+      "ZxczBackgroundGraceSubscriber"
+    ]
+  },
+  "android": {
+    "modules": [
+      "expo.modules.zxcznativecontrols.ZxczNativeControlsModule",
+      "expo.modules.zxcznativecontrols.ZxczWorkspaceNavigationModule",
+      "expo.modules.zxcznativecontrols.ZxczKeyboardCommandsModule",
+      "expo.modules.zxcznativecontrols.ZxczFoldPostureModule",
+      "expo.modules.zxcznativecontrols.ZxczSecretInputModule"
+    ]
+  }
+}

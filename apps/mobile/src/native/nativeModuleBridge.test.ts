@@ -552,23 +552,23 @@ describe("mobile native module bridge contracts", () => {
     }
 
     // Verify constant-bound and dual-platform .native lookups are strictly checked on both OSes.
-    expect(dualChecked.has("T3ComposerEditor")).toBe(true);
-    expect(dualChecked.has("T3KeyboardCommands")).toBe(true);
-    expect(dualChecked.has("T3WebSocket")).toBe(true);
-    expect(dualChecked.has("T3NativeControls")).toBe(true);
+    expect(dualChecked.has("ZxczComposerEditor")).toBe(true);
+    expect(dualChecked.has("ZxczKeyboardCommands")).toBe(true);
+    expect(dualChecked.has("ZxczWebSocket")).toBe(true);
+    expect(dualChecked.has("ZxczNativeControls")).toBe(true);
     expect(missing).toEqual([]);
   });
 
   it("enforces manifest platform filtering, Android FQCN package matching, and Babel Scope guard analysis", () => {
     const kotlinSource = `
       package expo.modules.t3composereditor
-      class T3ComposerEditorModule : Module() {
-        override fun definition() = ModuleDefinition { Name("T3ComposerEditor") }
+      class ZxczComposerEditorModule : Module() {
+        override fun definition() = ModuleDefinition { Name("ZxczComposerEditor") }
       }
     `;
     const swiftSource = `
-      public final class T3ComposerEditorModule: Module {
-        public func definition() -> ModuleDefinition { Name("T3ComposerEditor") }
+      public final class ZxczComposerEditorModule: Module {
+        public func definition() -> ModuleDefinition { Name("ZxczComposerEditor") }
       }
     `;
 
@@ -576,26 +576,26 @@ describe("mobile native module bridge contracts", () => {
     const iosOnlyManifest = collectRegisteredModulesForManifest({
       config: {
         platforms: ["apple"],
-        apple: { modules: ["T3ComposerEditorModule"] },
-        android: { modules: ["expo.modules.t3composereditor.T3ComposerEditorModule"] },
+        apple: { modules: ["ZxczComposerEditorModule"] },
+        android: { modules: ["expo.modules.t3composereditor.ZxczComposerEditorModule"] },
       },
       swiftSources: [swiftSource],
       kotlinSources: [kotlinSource],
     });
-    expect(iosOnlyManifest.ios.has("T3ComposerEditor")).toBe(true);
-    expect(iosOnlyManifest.android.has("T3ComposerEditor")).toBe(false);
+    expect(iosOnlyManifest.ios.has("ZxczComposerEditor")).toBe(true);
+    expect(iosOnlyManifest.android.has("ZxczComposerEditor")).toBe(false);
 
     // A mismatched Android package name in the manifest must not register the module.
     const wrongPackageManifest = collectRegisteredModulesForManifest({
       config: {
         platforms: ["apple", "android"],
-        apple: { modules: ["T3ComposerEditorModule"] },
-        android: { modules: ["expo.modules.wrongpackage.T3ComposerEditorModule"] },
+        apple: { modules: ["ZxczComposerEditorModule"] },
+        android: { modules: ["expo.modules.wrongpackage.ZxczComposerEditorModule"] },
       },
       swiftSources: [swiftSource],
       kotlinSources: [kotlinSource],
     });
-    expect(wrongPackageManifest.android.has("T3ComposerEditor")).toBe(false);
+    expect(wrongPackageManifest.android.has("ZxczComposerEditor")).toBe(false);
 
     // Disjunctive guards (`cond || Platform.OS === "android"`) can run on iOS too -> must stay "both".
     expect(
@@ -604,16 +604,16 @@ describe("mobile native module bridge contracts", () => {
         `
         import { Platform } from "react-native";
         const native = Constants.expoConfig !== null || Platform.OS === "android"
-          ? requireOptionalNativeModule("T3AgentNotifications")
+          ? requireOptionalNativeModule("ZxczAgentNotifications")
           : null;
         if (Constants.expoConfig !== null || Platform.OS === "android") {
-          requireNativeViewManager("T3AgentNotifications");
+          requireNativeViewManager("ZxczAgentNotifications");
         }
         `,
       ),
     ).toEqual([
-      { moduleName: "T3AgentNotifications", expected: "both" },
-      { moduleName: "T3AgentNotifications", expected: "both" },
+      { moduleName: "ZxczAgentNotifications", expected: "both" },
+      { moduleName: "ZxczAgentNotifications", expected: "both" },
     ]);
 
     // Hoisted nested-block `var Platform`, switch-case destructuring, class private method parameter,
@@ -627,7 +627,7 @@ describe("mobile native module bridge contracts", () => {
           var Platform = { OS: "android" };
         }
         if (Platform.OS === "android") {
-          requireOptionalNativeModule("T3AgentNotifications");
+          requireOptionalNativeModule("ZxczAgentNotifications");
         }
       }
       function switchDestructureShadow(kind: number, input: { Platform: { OS: string } }) {
@@ -635,7 +635,7 @@ describe("mobile native module bridge contracts", () => {
           case 1: {
             const { Platform } = input;
             if (Platform.OS === "android") {
-              requireOptionalNativeModule("T3AgentNotifications");
+              requireOptionalNativeModule("ZxczAgentNotifications");
             }
             break;
           }
@@ -644,20 +644,20 @@ describe("mobile native module bridge contracts", () => {
       class PrivateMethodShadow {
         #invoke(Platform: { OS: string }) {
           if (Platform.OS === "android") {
-            requireOptionalNativeModule("T3AgentNotifications");
+            requireOptionalNativeModule("ZxczAgentNotifications");
           }
         }
-        [String(requireNativeModule("T3AgentNotifications"))]() {}
+        [String(requireNativeModule("ZxczAgentNotifications"))]() {}
       }
       `,
     );
     expect(trickyShadowingLookups).toEqual([
-      { moduleName: "T3AgentNotifications", expected: "both" },
-      { moduleName: "T3AgentNotifications", expected: "both" },
-      { moduleName: "T3AgentNotifications", expected: "both" },
-      { moduleName: "T3AgentNotifications", expected: "both" },
+      { moduleName: "ZxczAgentNotifications", expected: "both" },
+      { moduleName: "ZxczAgentNotifications", expected: "both" },
+      { moduleName: "ZxczAgentNotifications", expected: "both" },
+      { moduleName: "ZxczAgentNotifications", expected: "both" },
     ]);
-    // Confirming against real manifests: T3AgentNotifications is Android-only, so every shadowed/computed lookup flags missing iOS.
+    // Confirming against real manifests: ZxczAgentNotifications is Android-only, so every shadowed/computed lookup flags missing iOS.
     const registered = discoverRegisteredExpoModuleNames();
     expect(
       trickyShadowingLookups.every(
@@ -671,11 +671,11 @@ describe("mobile native module bridge contracts", () => {
         "src/native/noImport.ts",
         `
         if (Platform.OS === "android") {
-          requireOptionalNativeModule("T3AgentNotifications");
+          requireOptionalNativeModule("ZxczAgentNotifications");
         }
         `,
       ),
-    ).toEqual([{ moduleName: "T3AgentNotifications", expected: "both" }]);
+    ).toEqual([{ moduleName: "ZxczAgentNotifications", expected: "both" }]);
 
     // Commented-out guards and completed if-blocks must not narrow a subsequent lookup.
     expect(
@@ -685,10 +685,10 @@ describe("mobile native module bridge contracts", () => {
         import { Platform } from "react-native";
         // Platform.OS === "android" ?
         if (Platform.OS === "android") { console.log("android"); }
-        const native = requireOptionalNativeModule("T3ComposerEditor");
+        const native = requireOptionalNativeModule("ZxczComposerEditor");
         `,
       ),
-    ).toEqual([{ moduleName: "T3ComposerEditor", expected: "both" }]);
+    ).toEqual([{ moduleName: "ZxczComposerEditor", expected: "both" }]);
 
     // Valid react-native named, aliased, and namespace imports narrow only their guarded branch.
     expect(
@@ -697,18 +697,18 @@ describe("mobile native module bridge contracts", () => {
         `
         import { Platform, Platform as RNPlatform } from "react-native";
         import * as RN from "react-native";
-        const a = Platform.OS === "android" ? requireOptionalNativeModule("T3AgentNotifications") : null;
-        const b = Constants.expoConfig !== null && RNPlatform.OS === "android" && requireNativeModule("T3AgentNotifications");
+        const a = Platform.OS === "android" ? requireOptionalNativeModule("ZxczAgentNotifications") : null;
+        const b = Constants.expoConfig !== null && RNPlatform.OS === "android" && requireNativeModule("ZxczAgentNotifications");
         function run() {
           if (RN.Platform.OS !== "android") return;
-          return requireNativeModule("T3AgentNotifications");
+          return requireNativeModule("ZxczAgentNotifications");
         }
         `,
       ),
     ).toEqual([
-      { moduleName: "T3AgentNotifications", expected: "android" },
-      { moduleName: "T3AgentNotifications", expected: "android" },
-      { moduleName: "T3AgentNotifications", expected: "android" },
+      { moduleName: "ZxczAgentNotifications", expected: "android" },
+      { moduleName: "ZxczAgentNotifications", expected: "android" },
+      { moduleName: "ZxczAgentNotifications", expected: "android" },
     ]);
   });
 
@@ -782,7 +782,7 @@ describe("mobile native module bridge contracts", () => {
 
   it("preserves legacy clipboard, thread-link, paste-cache, and notification-store upgrade compatibility", () => {
     const iosClipboard = NodeFS.readFileSync(
-      NodePath.join(modulesRoot, "t3-composer-editor/ios/T3ComposerClipboard.swift"),
+      NodePath.join(modulesRoot, "zxcz-composer-editor/ios/ZxczComposerClipboard.swift"),
       "utf8",
     );
     expect(iosClipboard).toContain('static let fragmentType = "de.zxcz.context-fragment"');
@@ -793,7 +793,7 @@ describe("mobile native module bridge contracts", () => {
     expect(iosClipboard).toContain('text.contains("https://app.t3.codes/threads/")');
 
     const iosEditor = NodeFS.readFileSync(
-      NodePath.join(modulesRoot, "t3-composer-editor/ios/T3ComposerEditorView.swift"),
+      NodePath.join(modulesRoot, "zxcz-composer-editor/ios/ZxczComposerEditorView.swift"),
       "utf8",
     );
     expect(iosEditor).toContain(
@@ -806,7 +806,7 @@ describe("mobile native module bridge contracts", () => {
     const androidClipboard = NodeFS.readFileSync(
       NodePath.join(
         modulesRoot,
-        "t3-composer-editor/android/src/main/java/expo/modules/t3composereditor/T3ComposerEditorModule.kt",
+        "zxcz-composer-editor/android/src/main/java/expo/modules/zxczcomposereditor/ZxczComposerEditorModule.kt",
       ),
       "utf8",
     );
@@ -818,7 +818,7 @@ describe("mobile native module bridge contracts", () => {
     const androidNotifications = NodeFS.readFileSync(
       NodePath.join(
         modulesRoot,
-        "t3-agent-notifications/android/src/main/java/expo/modules/t3agentnotifications/AgentNotifications.kt",
+        "zxcz-agent-notifications/android/src/main/java/expo/modules/zxczagentnotifications/AgentNotifications.kt",
       ),
       "utf8",
     );

@@ -39,7 +39,7 @@ const NativeControls = requireNativeModule<{
     event: "videoPlaybackChange",
     listener: (event: { identifier: string; isPlaying: boolean }) => void,
   ): { remove(): void };
-}>("T3NativeControls");
+}>("ZxczNativeControls");
 
 function NativeVideoPreview(props: {
   readonly source: VideoPreviewSource;
