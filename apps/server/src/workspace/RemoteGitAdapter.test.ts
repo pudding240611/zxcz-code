@@ -32,7 +32,10 @@ import {
   MAX_REMOTE_FILE_PREVIEW_BYTES,
 } from "./RemoteGitAdapter.ts";
 import type { RemoteDiagEventInput, RemoteDiagSink } from "./RemoteDiagnostics.ts";
-import { invalidateRemoteGitCacheForProject } from "./RemoteGitCache.ts";
+import {
+  invalidateRemoteGitCacheForProject,
+  rememberRemoteReviewSnapshot,
+} from "./RemoteGitCache.ts";
 import { connectWorkspace } from "./RemotePolicy.ts";
 
 const EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -831,7 +834,7 @@ effectIt.effect(
                     index: 0,
                     path: filePath,
                     success: true,
-                    output: { text: "a".repeat(180 * 1024 + 1), has_more: false },
+                    output: { text: "a".repeat(1536 * 1024 + 1), has_more: false },
                   },
                 ],
               },
@@ -2841,10 +2844,15 @@ effectIt.effect(
           { cwd: fixture.placeholder, sourceKind: "working-tree", completionToken: "tok-1" },
           { transport, enableReadCache: true },
         );
+        const validSnapCompletionToken = `h@snap:${Buffer.from(
+          JSON.stringify([null, null, null, null, "a".repeat(40), null, null, "feat"]),
+          "utf8",
+        ).toString("base64url")}`;
         yield* readRemoteDiffPreviewIfRemote(
           {
             cwd: fixture.placeholder,
             sourceKind: "working-tree",
+            completionToken: validSnapCompletionToken,
             file: { path: "b.ts", previousPath: "a.ts", sourceKind: "working-tree" },
           },
           { transport, enableReadCache: true },
@@ -2853,6 +2861,7 @@ effectIt.effect(
           {
             cwd: fixture.placeholder,
             sourceKind: "working-tree",
+            completionToken: validSnapCompletionToken,
             file: { path: "b.ts", previousPath: null, sourceKind: "working-tree" },
           },
           { transport, enableReadCache: true },
@@ -4668,6 +4677,864 @@ effectIt.effect(
           expect(thrownMessage).toContain("http://192.0.2.10:8080/health");
           expect(thrownMessage).toContain("[2001:db8::1]:443");
         }
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "hydrates >4 pages and >512 KB remote diffs with snapshotId, guards looping continuations, and chunks >180 KB context expansion",
+  () =>
+    Effect.gen(function* () {
+      const headSha = "a".repeat(40);
+      const baseSha = "b".repeat(40);
+      const seenReviewPages: Array<string | undefined> = [];
+      const seenReadFilesArgs: Array<Record<string, unknown>> = [];
+      const line120 = `${"x".repeat(119)}\n`;
+      // 6 pages x ~110 KB = ~660 KB (>4 pages and >512 KB).
+      const bigHunkPayload = (page: number) =>
+        `@@ -${page * 1000 + 1},1 +${page * 1000 + 1},900 @@\n` +
+        Array.from({ length: 900 }, (_, i) => `+p${page}_l${i}_${line120.slice(10)}`).join("");
+
+      const transport = makeMcpFetch((tool, args) => {
+        if (tool === "review_changes") {
+          const paths = args.paths as string[] | undefined;
+          const continuation = args.continuation as string | undefined;
+          seenReviewPages.push(continuation);
+          const allFiles = [
+            {
+              path: "src/huge.ts",
+              status: "modified",
+              kind: "tracked",
+              additions: 5400,
+              deletions: 6,
+            },
+            {
+              path: "src/other.ts",
+              status: "modified",
+              kind: "tracked",
+              additions: 2,
+              deletions: 1,
+            },
+          ];
+          const hugeSnapshot = {
+            snapshot_id: "snap_frozen_001",
+            source: {
+              kind: "workspace",
+              head_commit: headSha,
+              frozen_tree: "a".repeat(40),
+              status_fingerprint: "fp_huge_v1",
+            },
+          };
+          if (paths?.includes("__zxcz_stat_only__")) {
+            return {
+              output: {
+                snapshot: hugeSnapshot,
+                summary: { branch: "feat", head: { commit: headSha } },
+                files: allFiles,
+                diff: { files: [], has_more: true, truncated: false },
+                continuation: "page_1",
+              },
+            };
+          }
+          if (paths?.includes("src/loop.ts")) {
+            return {
+              output: {
+                snapshot: hugeSnapshot,
+                summary: { branch: "feat", head: { commit: headSha } },
+                files: [
+                  {
+                    path: "src/loop.ts",
+                    status: "modified",
+                    kind: "tracked",
+                    additions: 1,
+                    deletions: 0,
+                  },
+                ],
+                diff: {
+                  files: [
+                    {
+                      path: "src/loop.ts",
+                      status: "modified",
+                      hunks: [{ diff: "@@ -1,1 +1,1 @@\n-a\n+b", header: "@@ -1,1 +1,1 @@" }],
+                    },
+                  ],
+                  has_more: true,
+                  truncated: false,
+                },
+                continuation: "stuck_cursor",
+              },
+            };
+          }
+          const pageIndex = continuation ? Number(continuation.replace("page_", "")) : 0;
+          const hasMore = pageIndex < 5;
+          // Page 1 simulates a continued fragment of page 0's large hunk (`continued: true`, body only).
+          const isContinuedFragment = pageIndex === 1;
+          const hunkHeader =
+            pageIndex <= 1
+              ? "@@ -1,1 +1,1800 @@"
+              : `@@ -${pageIndex * 1000 + 1},1 +${pageIndex * 1000 + 1},900 @@`;
+          const hunkDiff = isContinuedFragment
+            ? Array.from({ length: 900 }, (_, i) => `+p1_cont_l${i}_${line120.slice(15)}`).join("")
+            : bigHunkPayload(pageIndex);
+          return {
+            output: {
+              snapshot: {
+                snapshot_id: "snap_frozen_001",
+                source: {
+                  kind: "workspace",
+                  head_commit: headSha,
+                  frozen_tree: "a".repeat(40),
+                  status_fingerprint: "fp_huge_v1",
+                },
+              },
+              // Real runner omits `summary` (including `branch`) on continuation pages (pageIndex > 0).
+              ...(pageIndex === 0
+                ? { summary: { branch: "feat", head: { commit: headSha } } }
+                : {}),
+              files: allFiles,
+              diff: {
+                files: [
+                  {
+                    path: "src/huge.ts",
+                    status: "modified",
+                    hunks: [
+                      {
+                        diff: hunkDiff,
+                        header: hunkHeader,
+                        truncated: pageIndex === 0,
+                        ...(isContinuedFragment ? { continued: true } : {}),
+                      },
+                    ],
+                  },
+                ],
+                has_more: hasMore,
+                // Real runner sets page-level truncated=true when has_more=true (page_hunk_limit / page_byte_budget).
+                truncated: hasMore,
+              },
+              ...(hasMore ? { continuation: `page_${pageIndex + 1}` } : {}),
+            },
+          };
+        }
+        if (tool === "read_files") {
+          seenReadFilesArgs.push(args);
+          const item = ((args.items as Array<Record<string, unknown>>)[0] ?? {}) as {
+            path?: string;
+            start_line?: number;
+            limit?: number;
+            max_lines?: number;
+            expected_read_revision?: number;
+          };
+          if (item.max_lines !== undefined) {
+            throw new Error("unknown field `max_lines`");
+          }
+          if (item.path === "src/huge-context.ts") {
+            const start = item.start_line ?? 1;
+            if (start === 1 && item.limit === 400) {
+              // Chunk 1 ends with a blank line (`\n` at end when runner joins lines with '\n').
+              const chunk1 = `${Array.from({ length: 399 }, (_, i) => `line_${i + 1}_${"a".repeat(300)}`).join("\n")}\n`;
+              return {
+                output: {
+                  items: [
+                    {
+                      index: 0,
+                      path: item.path,
+                      success: true,
+                      output: {
+                        text: chunk1,
+                        has_more: true,
+                        end_line: 400,
+                        next_start_line: 401,
+                        read_revision: 77,
+                      },
+                    },
+                  ],
+                },
+              };
+            }
+            if (start === 401) {
+              // Chunk 2: another ~120 KB -> total ~240 KB (>180 KB)
+              const chunk2 = Array.from(
+                { length: 400 },
+                (_, i) => `line_${i + 401}_${"b".repeat(300)}`,
+              ).join("\n");
+              return {
+                output: {
+                  items: [
+                    {
+                      index: 0,
+                      path: item.path,
+                      success: true,
+                      output: { text: chunk2, has_more: false, end_line: 800, read_revision: 77 },
+                    },
+                  ],
+                },
+              };
+            }
+            // Explicit lineRange request
+            const count = item.limit ?? 10;
+            const ranged = Array.from({ length: count }, (_, i) => `ranged_${start + i}`).join(
+              "\n",
+            );
+            return {
+              output: {
+                items: [
+                  {
+                    index: 0,
+                    path: item.path,
+                    success: true,
+                    output: { text: ranged, has_more: false, end_line: start + count - 1 },
+                  },
+                ],
+              },
+            };
+          }
+          return { output: { items: [] } };
+        }
+        if (tool === "read_git_blob") {
+          const startLine = typeof args.start_line === "number" ? args.start_line : undefined;
+          const endLine = typeof args.end_line === "number" ? args.end_line : undefined;
+          const totalLines = 900;
+          if (startLine === undefined || endLine === undefined) {
+            // Simulate runner clamping full >180 KiB blob to truncated=true.
+            return {
+              output: {
+                text: "blob_line_1_truncated",
+                truncated: true,
+                total_lines: totalLines,
+              },
+            };
+          }
+          const clampedEnd = Math.min(endLine, totalLines);
+          // Real runner's read_git_blob preserves per-line '\n' and sets truncated=true whenever start>1 || end<total.
+          const slice = Array.from(
+            { length: Math.max(0, clampedEnd - startLine + 1) },
+            (_, i) => `blob_line_${startLine + i}_${"z".repeat(250)}\n`,
+          ).join("");
+          return {
+            output: {
+              text: slice,
+              truncated: startLine > 1 || clampedEnd < totalLines,
+              start_line: startLine,
+              end_line: clampedEnd,
+              total_lines: totalLines,
+            },
+          };
+        }
+        return {
+          output: {
+            commits: [{ hash: headSha, parents: [baseSha], subject: "s", refs: ["HEAD -> feat"] }],
+            truncated: false,
+          },
+        };
+      });
+
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        // Stage 1: metadataOnly returns full file manifest in 1 call; parser captures snapshotId.
+        const manifest = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree", metadataOnly: true },
+          { transport, enableReadCache: false },
+        );
+        expect(manifest?.sources[0]?.patchesDeferred).toBe(true);
+        expect(manifest?.sources[0]?.files?.map((f) => f.path)).toEqual([
+          "src/huge.ts",
+          "src/other.ts",
+        ]);
+        expect(
+          parseReviewChangesOutput(
+            JSON.stringify({ snapshot: { snapshot_id: "snap_frozen_001" }, files: [] }),
+          ).snapshotId,
+        ).toBe("snap_frozen_001");
+
+        // Stage 2: on-demand single-file hydration pulls all 6 pages (>4 pages, >512 KB) without false truncation,
+        // carrying Phase 1 completionToken even when continuation pages omit `summary.branch`.
+        const manifestToken = manifest?.sources[0]?.diffHash ?? "";
+        expect(manifestToken).toContain("@snap:");
+        seenReviewPages.length = 0;
+        const hydrated = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            completionToken: manifestToken,
+            file: { path: "src/huge.ts", previousPath: null, sourceKind: "working-tree" },
+          },
+          { transport, enableReadCache: false },
+        );
+        expect(seenReviewPages).toEqual([
+          undefined,
+          "page_1",
+          "page_2",
+          "page_3",
+          "page_4",
+          "page_5",
+        ]);
+        expect(hydrated?.sources[0]?.truncated).toBe(false);
+        expect(Buffer.byteLength(hydrated?.sources[0]?.diff ?? "", "utf8")).toBeGreaterThan(
+          512 * 1024,
+        );
+
+        // Missing or malformed completionToken on Phase 2 fails closed (no `never_recorded` bypass).
+        const missingTokErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              file: { path: "src/huge.ts", previousPath: null, sourceKind: "working-tree" },
+            },
+            { transport, enableReadCache: false },
+          ),
+        );
+        expect(missingTokErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+
+        const malformedTokErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              completionToken: "not-a-snap-token",
+              file: { path: "src/huge.ts", previousPath: null, sourceKind: "working-tree" },
+            },
+            { transport, enableReadCache: false },
+          ),
+        );
+        expect(malformedTokErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+
+        // Looping continuation guard terminates without duplicating hunks.
+        seenReviewPages.length = 0;
+        const looped = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            completionToken: manifestToken,
+            file: { path: "src/loop.ts", previousPath: null, sourceKind: "working-tree" },
+          },
+          { transport, enableReadCache: false },
+        );
+        expect(seenReviewPages).toEqual([undefined, "stuck_cursor"]);
+        expect(looped?.sources[0]?.truncated).toBe(true);
+        expect((looped?.sources[0]?.diff.match(/@@ -1,1 \+1,1 @@/g) ?? []).length).toBe(1);
+
+        // >180 KB working-tree (read_files) and historical blob (read_git_blob) auto-chunk cleanly.
+        seenReadFilesArgs.length = 0;
+        const expanded = yield* readRemoteDiffFileContentsIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            changeType: "change",
+            baseRef: "HEAD",
+            headRef: null,
+            oldPath: "src/huge-context.ts",
+            newPath: "src/huge-context.ts",
+          },
+          { transport },
+        );
+        expect(Buffer.byteLength(expanded?.newContents ?? "", "utf8")).toBeGreaterThan(180 * 1024);
+        expect(Buffer.byteLength(expanded?.oldContents ?? "", "utf8")).toBeGreaterThan(180 * 1024);
+        expect(expanded?.newContents).toContain("line_399_");
+        // Trailing blank line at end of chunk 1 is preserved as '\n\n' before line_401.
+        expect(expanded?.newContents).toContain("\n\nline_401_");
+        expect(expanded?.oldContents).toContain("blob_line_1_");
+        expect(expanded?.oldContents).toContain("\nblob_line_900_");
+        expect(seenReadFilesArgs).toHaveLength(2);
+        const firstReadItems = seenReadFilesArgs[0]?.items as
+          | Array<Record<string, unknown>>
+          | undefined;
+        const secondReadItems = seenReadFilesArgs[1]?.items as
+          | Array<Record<string, unknown>>
+          | undefined;
+        expect(firstReadItems?.[0]).toMatchObject({
+          start_line: 1,
+          limit: 400,
+        });
+        expect(secondReadItems?.[0]).toMatchObject({
+          start_line: 401,
+          limit: 400,
+          expected_read_revision: 77,
+        });
+
+        // Explicit lineRange passes start_line/limit to read_files and start_line/end_line to read_git_blob.
+        seenReadFilesArgs.length = 0;
+        const ranged = yield* readRemoteDiffFileContentsIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            changeType: "change",
+            baseRef: "HEAD",
+            headRef: null,
+            oldPath: "src/huge-context.ts",
+            newPath: "src/huge-context.ts",
+          },
+          { transport, lineRange: { startLine: 200, endLine: 205 } },
+        );
+        const rangedReadItems = seenReadFilesArgs[0]?.items as
+          | Array<Record<string, unknown>>
+          | undefined;
+        expect(rangedReadItems?.[0]).toMatchObject({
+          start_line: 200,
+          limit: 6,
+        });
+        expect(ranged?.newContents).toBe(
+          "ranged_200\nranged_201\nranged_202\nranged_203\nranged_204\nranged_205",
+        );
+        expect(ranged?.oldContents).toContain("blob_line_200_");
+        expect(ranged?.oldContents).toContain("blob_line_205_");
+        expect(ranged?.oldContents).not.toContain("blob_line_199_");
+        expect(ranged?.oldContents).not.toContain("blob_line_206_");
+
+        // P2-1: Cross-stage hydration succeeds when runner generates distinct projection-dependent
+        // `snapshot_id` values for stage 1 (sentinel) vs stage 2 (paths + max_hunk_lines) while
+        // `snapshot.source` (including `frozen_tree` and `status_fingerprint`) matches, and fails
+        // closed when working-tree `frozen_tree`/`status_fingerprint` changes even with same branch+HEAD.
+        let stageHeadCommit = headSha;
+        let stageFrozenTree = "c".repeat(40);
+        let stageStatusFingerprint = "fp_wt_v1";
+        const driftTransport = makeMcpFetch((tool, args) => {
+          if (tool === "review_changes") {
+            const paths = args.paths as string[] | undefined;
+            const isStage1 = Boolean(paths?.includes("__zxcz_stat_only__"));
+            return {
+              output: {
+                // Real runner hashes `paths` + `max_hunk_lines` into `snapshot_id`, so stage 1 & 2 differ.
+                snapshot: {
+                  snapshot_id: isStage1 ? "snap_proj_stage1" : "snap_proj_stage2",
+                  source: {
+                    kind: "workspace",
+                    head_commit: stageHeadCommit,
+                    frozen_tree: stageFrozenTree,
+                    status_fingerprint: stageStatusFingerprint,
+                  },
+                },
+                summary: { branch: "feat", head: { commit: stageHeadCommit } },
+                files: [
+                  {
+                    path: "src/a.ts",
+                    status: "modified",
+                    kind: "tracked",
+                    additions: 1,
+                    deletions: 0,
+                  },
+                ],
+                diff: {
+                  files: isStage1
+                    ? []
+                    : [
+                        {
+                          path: "src/a.ts",
+                          status: "modified",
+                          hunks: [
+                            { diff: "@@ -1,1 +1,1 @@\n-old\n+new", header: "@@ -1,1 +1,1 @@" },
+                          ],
+                        },
+                      ],
+                  has_more: false,
+                  truncated: false,
+                },
+              },
+            };
+          }
+          return { output: {} };
+        });
+        const stage1ClientA = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree", metadataOnly: true },
+          { transport: driftTransport, enableReadCache: false },
+        );
+        const tokenS1 = stage1ClientA?.sources[0]?.diffHash ?? "";
+        expect(tokenS1).toContain("@snap:");
+
+        // Same snapshot.source (including frozen_tree & status_fingerprint), different projection snapshot_id -> succeeds!
+        const sameSourceOk = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            completionToken: tokenS1,
+            file: {
+              path: "src/a.ts",
+              previousPath: null,
+              sourceKind: "working-tree",
+            },
+          },
+          { transport: driftTransport, enableReadCache: false },
+        );
+        expect(sameSourceOk?.sources[0]?.diff).toContain("+new");
+
+        // 1) Only `frozen_tree` changes (same branch, HEAD, and status_fingerprint) -> fails closed!
+        stageFrozenTree = "d".repeat(40);
+        const frozenTreeDriftErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              completionToken: tokenS1,
+              file: {
+                path: "src/a.ts",
+                previousPath: null,
+                sourceKind: "working-tree",
+              },
+            },
+            { transport: driftTransport, enableReadCache: false },
+          ),
+        );
+        expect(frozenTreeDriftErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+
+        // 2) Only `status_fingerprint` changes (same branch, HEAD, and frozen_tree) -> fails closed!
+        stageFrozenTree = "c".repeat(40);
+        stageStatusFingerprint = "fp_wt_v2";
+        const statusFpDriftErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              completionToken: tokenS1,
+              file: {
+                path: "src/a.ts",
+                previousPath: null,
+                sourceKind: "working-tree",
+              },
+            },
+            { transport: driftTransport, enableReadCache: false },
+          ),
+        );
+        expect(statusFpDriftErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+
+        // 3) Multi-client isolation: Client B loads Phase 1 list S2 (overwriting server single-slot cache),
+        //    then Client A requests Phase 2 carrying stale S1 completionToken -> accurately rejected!
+        stageFrozenTree = "e".repeat(40);
+        stageStatusFingerprint = "fp_wt_v3";
+        const stage1ClientB = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree", metadataOnly: true },
+          { transport: driftTransport, enableReadCache: false },
+        );
+        const tokenS2 = stage1ClientB?.sources[0]?.diffHash ?? "";
+        expect(tokenS2).toContain("@snap:");
+        expect(tokenS2).not.toBe(tokenS1);
+        const clientAStaleErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              completionToken: tokenS1,
+              file: {
+                path: "src/a.ts",
+                previousPath: null,
+                sourceKind: "working-tree",
+              },
+            },
+            { transport: driftTransport, enableReadCache: false },
+          ),
+        );
+        expect(clientAStaleErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+        // Meanwhile Client B with fresh S2 token succeeds!
+        const clientBOk = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            completionToken: tokenS2,
+            file: {
+              path: "src/a.ts",
+              previousPath: null,
+              sourceKind: "working-tree",
+            },
+          },
+          { transport: driftTransport, enableReadCache: false },
+        );
+        expect(clientBOk?.sources[0]?.diff).toContain("+new");
+
+        // Underlying snapshot.source HEAD moves -> also fails closed (legacy caller without snapshotToken)!
+        stageHeadCommit = baseSha;
+        const driftErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              file: { path: "src/a.ts", previousPath: null, sourceKind: "working-tree" },
+            },
+            { transport: driftTransport, enableReadCache: false },
+          ),
+        );
+        expect(driftErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+
+        // Expired stage-1 baseline (TTL elapsed) fails closed instead of silently skipping drift check.
+        rememberRemoteReviewSnapshot({
+          transport: driftTransport,
+          mcpEndpoint: binding.mcpEndpoint,
+          remoteProject: binding.remoteProject,
+          targetKey: JSON.stringify(["", { kind: "workspace" }]),
+          fingerprint: "fp_expired",
+          ttlMs: 0,
+        });
+        const expiredErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              file: { path: "src/a.ts", previousPath: null, sourceKind: "working-tree" },
+            },
+            { transport: driftTransport, enableReadCache: false },
+          ),
+        );
+        expect(expiredErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+
+        // P2-2 & P2-3: read_git_blob pins resolved HEAD SHA across chunks, rejects commit drift,
+        // detects 80 KiB mid-line truncation, and validates whole-file byte_length.
+        const seenPinnedCommits: string[] = [];
+        const pinnedTransport = makeMcpFetch((tool, args) => {
+          if (tool === "read_git_blob") {
+            seenPinnedCommits.push(String(args.commit));
+            if (args.path === "src/pin-ok.ts") {
+              const startLine = typeof args.start_line === "number" ? args.start_line : undefined;
+              const endLine = typeof args.end_line === "number" ? args.end_line : undefined;
+              if (startLine === undefined || endLine === undefined) {
+                return {
+                  output: {
+                    commit: headSha,
+                    text: "x",
+                    truncated: true,
+                    total_lines: 2,
+                    byte_length: 12,
+                  },
+                };
+              }
+              return {
+                output: {
+                  commit: headSha,
+                  text: "line1\nline2\n",
+                  truncated: false,
+                  start_line: 1,
+                  end_line: 2,
+                  total_lines: 2,
+                  byte_length: 12,
+                },
+              };
+            }
+            if (args.path === "src/commit-drift.ts") {
+              const startLine = typeof args.start_line === "number" ? args.start_line : undefined;
+              if (startLine === undefined) {
+                return {
+                  output: { commit: headSha, text: "x", truncated: true, total_lines: 500 },
+                };
+              }
+              return {
+                output: {
+                  commit: baseSha,
+                  text: "drifted\n",
+                  truncated: false,
+                  start_line: 1,
+                  end_line: 1,
+                  total_lines: 1,
+                },
+              };
+            }
+            if (args.path === "src/hex-80k-long-line.ts") {
+              const startLine = typeof args.start_line === "number" ? args.start_line : undefined;
+              if (startLine === undefined) {
+                return { output: { commit: headSha, text: "x", truncated: true, total_lines: 2 } };
+              }
+              // 80 KiB single-line cut without trailing '\n' on non-final line 1.
+              return {
+                output: {
+                  commit: headSha,
+                  text: "a".repeat(80 * 1024),
+                  truncated: true,
+                  start_line: 1,
+                  end_line: 1,
+                  total_lines: 2,
+                },
+              };
+            }
+            if (args.path === "src/byte-len-mismatch.ts") {
+              const startLine = typeof args.start_line === "number" ? args.start_line : undefined;
+              if (startLine === undefined) {
+                return {
+                  output: {
+                    commit: headSha,
+                    text: "x",
+                    truncated: true,
+                    total_lines: 1,
+                    byte_length: 90_000,
+                  },
+                };
+              }
+              return {
+                output: {
+                  commit: headSha,
+                  text: "a".repeat(80_000),
+                  truncated: false,
+                  start_line: 1,
+                  end_line: 1,
+                  total_lines: 1,
+                  byte_length: 90_000,
+                },
+              };
+            }
+          }
+          if (tool === "read_files") {
+            return {
+              output: {
+                items: [
+                  { index: 0, path: "ok", success: true, output: { text: "ok", has_more: false } },
+                ],
+              },
+            };
+          }
+          return { output: {} };
+        });
+
+        const pinnedOk = yield* readRemoteDiffFileContentsIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            changeType: "change",
+            baseRef: "HEAD",
+            headRef: null,
+            oldPath: "src/pin-ok.ts",
+            newPath: "src/pin-ok.ts",
+          },
+          { transport: pinnedTransport },
+        );
+        expect(pinnedOk?.oldContents).toBe("line1\nline2\n");
+        expect(seenPinnedCommits).toEqual(["HEAD", headSha]);
+
+        const commitDriftErr = yield* Effect.flip(
+          readRemoteDiffFileContentsIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              changeType: "change",
+              baseRef: "HEAD",
+              headRef: null,
+              oldPath: "src/commit-drift.ts",
+              newPath: "src/commit-drift.ts",
+            },
+            { transport: pinnedTransport },
+          ),
+        );
+        expect(commitDriftErr.detail).toContain("Remote git commit changed");
+
+        const hex80kErr = yield* Effect.flip(
+          readRemoteDiffFileContentsIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              changeType: "change",
+              baseRef: "HEAD",
+              headRef: null,
+              oldPath: "src/hex-80k-long-line.ts",
+              newPath: "src/hex-80k-long-line.ts",
+            },
+            { transport: pinnedTransport },
+          ),
+        );
+        expect(hex80kErr.detail).toContain("exceeds expansion preview byte limit");
+
+        const byteLenErr = yield* Effect.flip(
+          readRemoteDiffFileContentsIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              changeType: "change",
+              baseRef: "HEAD",
+              headRef: null,
+              oldPath: "src/byte-len-mismatch.ts",
+              newPath: "src/byte-len-mismatch.ts",
+            },
+            { transport: pinnedTransport },
+          ),
+        );
+        expect(byteLenErr.detail).toContain("exceeds expansion preview byte limit");
+
+        // Sub-repo read_workspace_changes truncated Phase 1 encodes @snap: in diffHash;
+        // Phase 2 succeeds with matching token and fails closed after sub-repo state drifts.
+        let subRepoAdditions = 10;
+        const subRepoTransport = makeMcpFetch(
+          (tool) => {
+            if (tool === "read_workspace_changes") {
+              return {
+                output: {
+                  branch: "main",
+                  head: { commit: headSha },
+                  clean: false,
+                  files_truncated: false,
+                  hunks_truncated: true,
+                  files: [
+                    {
+                      path: "pkg/a.ts",
+                      status: "modified",
+                      kind: "tracked",
+                      additions: subRepoAdditions,
+                      deletions: 1,
+                    },
+                  ],
+                  diff: {
+                    files: [
+                      {
+                        path: "pkg/a.ts",
+                        status: "modified",
+                        hunks: [{ diff: "@@ -1,1 +1,1 @@\n-old\n+new", header: "@@ -1,1 +1,1 @@" }],
+                      },
+                    ],
+                    truncated: true,
+                  },
+                },
+              };
+            }
+            return { output: {} };
+          },
+          ["get_git_status", "read_workspace_changes"],
+          {
+            git_snapshot: true,
+            multi_repo: true,
+            sub_repo_git_tools: ["get_git_status", "read_workspace_changes"],
+          },
+        );
+        const subRepoCwd = `${fixture.placeholder}/packages/sub`;
+        const subPhase1 = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: subRepoCwd, sourceKind: "working-tree" },
+          { transport: subRepoTransport, enableReadCache: false },
+        );
+        const subToken = subPhase1?.sources[0]?.diffHash ?? "";
+        expect(subPhase1?.sources[0]?.truncated).toBe(true);
+        expect(subToken).toContain("@snap:");
+
+        const subPhase2Ok = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: subRepoCwd,
+            sourceKind: "working-tree",
+            completionToken: subToken,
+            file: { path: "pkg/a.ts", previousPath: null, sourceKind: "working-tree" },
+          },
+          { transport: subRepoTransport, enableReadCache: false },
+        );
+        expect(subPhase2Ok?.sources[0]?.diff).toContain("+new");
+
+        subRepoAdditions = 25;
+        const subDriftErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: subRepoCwd,
+              sourceKind: "working-tree",
+              completionToken: subToken,
+              file: { path: "pkg/a.ts", previousPath: null, sourceKind: "working-tree" },
+            },
+            { transport: subRepoTransport, enableReadCache: false },
+          ),
+        );
+        expect(subDriftErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
