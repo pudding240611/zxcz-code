@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { readMigratedStorageValue } from "../lib/zxczStorage";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import {
   applyPullRequestSummaryEdits,
@@ -265,8 +266,8 @@ function snapshotStorage(): Storage | undefined {
 
 type ListAnswerStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
 
-const LIST_SCOPE_INDEX_KEY = "t3.pullRequests.listScopes";
-const LIST_SCOPE_KEY_PREFIX = "t3.pullRequests.listScope:";
+const LIST_SCOPE_INDEX_KEY = "zxcz.pullRequests.listScopes";
+const LIST_SCOPE_KEY_PREFIX = "zxcz.pullRequests.listScope:";
 const LEGACY_SNAPSHOT_KEY_PREFIX = "t3.pullRequests.list:";
 const LIST_ANSWER_MAX_ENTRIES = 99;
 /**
@@ -297,7 +298,7 @@ const listScopeKey = ({ projectIds: _projectIds, ...scope }: PullRequestListInpu
 function readListScope(storage: ListAnswerStorage | undefined, key: string) {
   let raw: string | null = null;
   try {
-    raw = storage?.getItem(key) ?? null;
+    raw = storage ? readMigratedStorageValue(storage, key) : null;
   } catch {}
   return Option.getOrElse(decodeListScope(raw), (): Record<string, PullRequestListResult> => ({}));
 }

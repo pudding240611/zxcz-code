@@ -51,4 +51,42 @@ describe("zxczStorage", () => {
     zustandStorage.removeItem("zxcz:diff-panel-state:v1");
     expect(zustandStorage.getItem("zxcz:diff-panel-state:v1")).toBeNull();
   });
+
+  it("migrates legacy t3.* and t3:* keys in place on first read", () => {
+    const storage = createTestStorage({
+      "t3.pullRequests.preferences": '{"sort":"updated"}',
+      "t3.pullRequests.listScope:repo-1": '{"items":[]}',
+      "t3:guest-awaiting-rows": '["row-1"]',
+    });
+
+    expect(readMigratedStorageValue(storage, "zxcz.pullRequests.preferences")).toBe(
+      '{"sort":"updated"}',
+    );
+    expect(storage.map.get("zxcz.pullRequests.preferences")).toBe('{"sort":"updated"}');
+    expect(storage.map.has("t3.pullRequests.preferences")).toBe(false);
+
+    expect(readMigratedStorageValue(storage, "zxcz.pullRequests.listScope:repo-1")).toBe(
+      '{"items":[]}',
+    );
+    expect(storage.map.get("zxcz.pullRequests.listScope:repo-1")).toBe('{"items":[]}');
+    expect(storage.map.has("t3.pullRequests.listScope:repo-1")).toBe(false);
+
+    expect(readMigratedStorageValue(storage, "zxcz:guest-awaiting-rows")).toBe('["row-1"]');
+    expect(storage.map.get("zxcz:guest-awaiting-rows")).toBe('["row-1"]');
+    expect(storage.map.has("t3:guest-awaiting-rows")).toBe(false);
+  });
+
+  it("prefers existing zxcz.* value over legacy t3.* value and removes both on delete", () => {
+    const storage = createTestStorage({
+      "zxcz.issues.preferences": '{"sort":"newest"}',
+      "t3.issues.preferences": '{"sort":"oldest"}',
+    });
+
+    expect(readMigratedStorageValue(storage, "zxcz.issues.preferences")).toBe('{"sort":"newest"}');
+    expect(matchesStorageKey("t3.issues.preferences", "zxcz.issues.preferences")).toBe(true);
+
+    removeMigratedStorageValue(storage, "zxcz.issues.preferences");
+    expect(storage.map.has("zxcz.issues.preferences")).toBe(false);
+    expect(storage.map.has("t3.issues.preferences")).toBe(false);
+  });
 });
