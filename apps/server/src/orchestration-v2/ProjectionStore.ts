@@ -28,6 +28,8 @@ import {
 } from "./modelSwitch.ts";
 import type {
   OrchestrationV2AppThread,
+  OrchestrationV2NeedsYouEntry,
+  OrchestrationV2NeedsYouReason,
   OrchestrationV2Checkpoint,
   OrchestrationV2CheckpointScope,
   OrchestrationV2ExecutionNode,
@@ -1019,6 +1021,10 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<ProjectionLiveRunWatchdogCandidate>,
     ProjectionStoreV2Error
   >;
+  readonly listNeedsYouQueue?: (options?: {
+    readonly includeSnoozed?: boolean;
+    readonly now?: DateTime.Utc;
+  }) => Effect.Effect<ReadonlyArray<OrchestrationV2NeedsYouEntry>, ProjectionStoreV2Error>;
   /**
    * Every nondeleted thread for restore checks, active first in shell order, plus full shells
    * of the other threads whose stored worktree path equals `worktreePath` exactly.
@@ -10881,6 +10887,184 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       });
     }, Effect.mapError(shellSnapshotReadError));
 
+    const listNeedsYouQueue = Effect.fn("ProjectionStore.listNeedsYouQueue")(function* (options?: {
+      readonly includeSnoozed?: boolean;
+      readonly now?: DateTime.Utc;
+    }) {
+      const audience = yield* PrivateThreadAudience;
+      const now = options?.now ?? (yield* DateTime.now);
+      const nowMs = DateTime.toEpochMillis(now);
+      const rows = yield* sql<{
+        readonly thread_id: string;
+        readonly project_id: string;
+        readonly title: string;
+        readonly updated_at: string;
+        readonly snoozed_until: string | null;
+        readonly pending_request_id: string | null;
+        readonly pending_request_kind: string | null;
+        readonly pending_request_capability: string | null;
+        readonly has_pending_approval: number;
+        readonly has_pending_user_input: number;
+        readonly has_stalled_escalation: number;
+        readonly has_human_blocked: number;
+      }>`
+          SELECT
+            t.thread_id,
+            t.project_id,
+            t.title,
+            t.updated_at,
+            CASE WHEN json_valid(t.payload_json)
+              THEN json_extract(t.payload_json, '$.snoozedUntil')
+              ELSE NULL END AS snoozed_until,
+            (
+              SELECT rr.runtime_request_id
+              FROM orchestration_v2_projection_runtime_requests rr
+              WHERE rr.thread_id = t.thread_id AND rr.status = 'pending'
+              ORDER BY rr.created_at DESC, rr.runtime_request_id DESC
+              LIMIT 1
+            ) AS pending_request_id,
+            (
+              SELECT rr.kind
+              FROM orchestration_v2_projection_runtime_requests rr
+              WHERE rr.thread_id = t.thread_id AND rr.status = 'pending'
+              ORDER BY rr.created_at DESC, rr.runtime_request_id DESC
+              LIMIT 1
+            ) AS pending_request_kind,
+            (
+              SELECT CASE WHEN json_valid(rr.payload_json)
+                THEN json_extract(rr.payload_json, '$.responseCapability.type')
+                ELSE NULL END
+              FROM orchestration_v2_projection_runtime_requests rr
+              WHERE rr.thread_id = t.thread_id AND rr.status = 'pending'
+              ORDER BY rr.created_at DESC, rr.runtime_request_id DESC
+              LIMIT 1
+            ) AS pending_request_capability,
+            EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_runtime_requests rr
+              WHERE rr.thread_id = t.thread_id
+                AND rr.status = 'pending'
+                AND rr.kind != 'user_input'
+            ) AS has_pending_approval,
+            EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_runtime_requests rr
+              WHERE rr.thread_id = t.thread_id
+                AND rr.status = 'pending'
+                AND rr.kind = 'user_input'
+            ) AS has_pending_user_input,
+            EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_turn_items ti
+              WHERE ti.thread_id = t.thread_id
+                AND ti.type = 'error'
+                AND ti.status = 'failed'
+                AND json_valid(ti.payload_json)
+                AND json_extract(ti.payload_json, '$.failure.code') = 'stalled_terminal'
+                AND ti.run_id = (
+                  SELECT latest.run_id
+                  FROM orchestration_v2_projection_runs latest
+                  WHERE latest.thread_id = t.thread_id
+                  ORDER BY latest.ordinal DESC
+                  LIMIT 1
+                )
+            ) AS has_stalled_escalation,
+            (
+              EXISTS (
+                SELECT 1
+                FROM orchestration_v2_projection_turn_items secret_ti
+                WHERE secret_ti.thread_id = t.thread_id
+                  AND secret_ti.type = 'secret_request'
+                  AND secret_ti.status IN ('pending', 'waiting')
+                  AND (
+                    NOT json_valid(secret_ti.payload_json)
+                    OR json_extract(secret_ti.payload_json, '$.secretStatus') IS NULL
+                    OR json_extract(secret_ti.payload_json, '$.secretStatus') = 'pending'
+                  )
+              )
+              OR (
+                json_valid(t.payload_json)
+                AND json_extract(t.payload_json, '$.remoteStopStatus.needsAttention') = 1
+              )
+            ) AS has_human_blocked
+          FROM orchestration_v2_projection_threads t
+          WHERE t.deleted_at IS NULL
+            AND t.archived_at IS NULL
+            AND ${visibleThread(sql, "t.thread_id", audience)}
+            AND (
+              EXISTS (
+                SELECT 1
+                FROM orchestration_v2_projection_runtime_requests rr
+                WHERE rr.thread_id = t.thread_id AND rr.status = 'pending'
+              )
+              OR EXISTS (
+                SELECT 1
+                FROM orchestration_v2_projection_turn_items secret_ti
+                WHERE secret_ti.thread_id = t.thread_id
+                  AND secret_ti.type = 'secret_request'
+                  AND secret_ti.status IN ('pending', 'waiting')
+              )
+              OR EXISTS (
+                SELECT 1
+                FROM orchestration_v2_projection_turn_items stall_ti
+                WHERE stall_ti.thread_id = t.thread_id
+                  AND stall_ti.type = 'error'
+                  AND stall_ti.status = 'failed'
+                  AND json_valid(stall_ti.payload_json)
+                  AND json_extract(stall_ti.payload_json, '$.failure.code') = 'stalled_terminal'
+              )
+              OR (
+                json_valid(t.payload_json)
+                AND json_extract(t.payload_json, '$.remoteStopStatus.needsAttention') = 1
+              )
+            )
+          ORDER BY t.updated_at DESC, t.thread_id ASC
+        `;
+      const validCapability = (
+        value: string | null,
+        isApproval: boolean,
+      ): OrchestrationV2NeedsYouEntry["pendingRequestCapability"] => {
+        if (value === "message" && isApproval) return "replay_resume";
+        return value === "live" ||
+          value === "message" ||
+          value === "hub_deferred" ||
+          value === "replay_resume" ||
+          value === "not_resumable"
+          ? value
+          : null;
+      };
+      return rows.flatMap((row): ReadonlyArray<OrchestrationV2NeedsYouEntry> => {
+        const reasons: Array<OrchestrationV2NeedsYouReason> = [];
+        if (row.has_pending_approval === 1) reasons.push("pending_approval");
+        if (row.has_pending_user_input === 1) reasons.push("pending_user_input");
+        if (row.has_stalled_escalation === 1) reasons.push("stalled_escalation");
+        if (row.has_human_blocked === 1) reasons.push("human_blocked");
+        if (reasons.length === 0) return [];
+        const snoozedUntil =
+          row.snoozed_until === null ? null : DateTime.makeUnsafe(Date.parse(row.snoozed_until));
+        const isSnoozed = snoozedUntil !== null && DateTime.toEpochMillis(snoozedUntil) > nowMs;
+        if (!options?.includeSnoozed && isSnoozed) return [];
+        return [
+          {
+            threadId: ThreadId.make(row.thread_id),
+            projectId: ProjectId.make(row.project_id),
+            title: row.title,
+            reasons,
+            pendingRequestId:
+              row.pending_request_id === null
+                ? null
+                : RuntimeRequestId.make(row.pending_request_id),
+            pendingRequestCapability: validCapability(
+              row.pending_request_capability,
+              row.pending_request_kind !== null && row.pending_request_kind !== "user_input",
+            ),
+            snoozedUntil,
+            updatedAt: DateTime.makeUnsafe(Date.parse(row.updated_at)),
+          },
+        ];
+      });
+    }, Effect.mapError(shellSnapshotReadError));
+
     const getRestoreIsolationThreads = Effect.fn("ProjectionStore.getRestoreIsolationThreads")(
       function* (threadId: ThreadId, worktreePath: string) {
         const audience = yield* PrivateThreadAudience;
@@ -10967,6 +11151,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRuntimeResponseContext: readOnReader(getRuntimeResponseContext),
       getCheckpointContext: readOnReader(getCheckpointContext),
       listLiveRunWatchdogCandidates: readOnReader(listLiveRunWatchdogCandidates),
+      listNeedsYouQueue: readOnReader(listNeedsYouQueue),
       getRestoreIsolationThreads: readOnReader(getRestoreIsolationThreads),
       getCheckpointCaptureContext: readOnReader(getCheckpointCaptureContext),
       getCheckpointRollbackContext: readOnReader(getCheckpointRollbackContext),

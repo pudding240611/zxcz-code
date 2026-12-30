@@ -406,7 +406,32 @@ export const make = Effect.gen(function* () {
           ) &&
           !isProviderNativeSubagentThread(projection.thread),
       );
-      const recoveredRequestIds = new Set(questions.map((request) => request.id));
+      // Run-bound pending approvals survive hub restarts as durable replay-resume requests
+      // (encoded on the wire as responseCapability.type = "message" for backwards-compatible
+      // decoding across all clients), while detached runId=null background approvals expire.
+      const DURABLE_APPROVAL_KINDS = new Set([
+        "command",
+        "file-change",
+        "file-read",
+        "mcp-elicitation",
+        "permission",
+      ]);
+      const replayResumeRequests = pendingRequests.filter((request) => {
+        if (
+          !DURABLE_APPROVAL_KINDS.has(request.kind) ||
+          request.responseCapability.type !== "live" ||
+          isProviderNativeSubagentThread(projection.thread)
+        ) {
+          return false;
+        }
+        const approvalNode = projection.nodes.find((candidate) => candidate.id === request.nodeId);
+        return approvalNode?.runId !== null && approvalNode?.runId !== undefined;
+      });
+      const replayResumeRequestIds = new Set(replayResumeRequests.map((request) => request.id));
+      const recoveredRequestIds = new Set([
+        ...questions.map((request) => request.id),
+        ...replayResumeRequestIds,
+      ]);
       const messageRequestNodeIds = new Set(
         pendingRequests
           .filter(
@@ -528,19 +553,20 @@ export const make = Effect.gen(function* () {
       const retryableRuns = unstartedRuns.filter((run) =>
         retryableMessageIds.has(run.userMessageId),
       );
-      // Nobody reviews a delegated, agent-sent or scheduled prompt, so it is sent again instead.
-      const unattendedRuns = continueAfterRestart
-        ? unstartedRuns.filter((run) =>
-            queuedMessages.some(
-              (message) =>
-                message.id === run.userMessageId &&
+      // Nobody reviews a delegated, agent-sent, scheduled, or durable approval-resume prompt,
+      // so it is sent again instead. Durable approval-resume runs survive even when auto-continue is off.
+      const unattendedRuns = unstartedRuns.filter((run) =>
+        queuedMessages.some(
+          (message) =>
+            message.id === run.userMessageId &&
+            (message.id.startsWith("message:approval-resume:") ||
+              (continueAfterRestart &&
                 !retryableMessageIds.has(message.id) &&
                 message.notification === undefined &&
                 message.delegatedCompletion === undefined &&
-                (message.scheduledTaskId !== undefined || message.creationSource === "mcp"),
-            ),
-          )
-        : [];
+                (message.scheduledTaskId !== undefined || message.creationSource === "mcp"))),
+        ),
+      );
       const resentRuns: Array<OrchestrationV2ThreadProjection["runs"][number]> = [];
       const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
       for (const run of unattendedRuns) {
@@ -755,6 +781,22 @@ export const make = Effect.gen(function* () {
           nodeId: question.nodeId,
           occurredAt: now,
           payload: { ...question, responseCapability: { type: "message" } },
+        });
+      }
+      for (const approval of replayResumeRequests) {
+        const approvalNode = projection.nodes.find((candidate) => candidate.id === approval.nodeId);
+        const sourceRunId = approvalNode?.runId ?? undefined;
+        events.push({
+          id: yield* allocateEventId(),
+          type: "runtime-request.updated",
+          threadId: projection.thread.id,
+          ...(sourceRunId === undefined ? {} : { runId: sourceRunId }),
+          nodeId: approval.nodeId,
+          occurredAt: now,
+          payload: {
+            ...approval,
+            responseCapability: { type: "message" },
+          },
         });
       }
       for (const request of requests) {

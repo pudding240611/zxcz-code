@@ -4780,6 +4780,14 @@
   "f8fde2e549c61546": "Adresse der Seite, die dein Browser geöffnet hat",
   "d9f6244b252d11f6": "Anmeldung abschließen",
   "8aecbd38f1facf71": "Erlaube den Zugriff in deinem Browser. Danach öffnet er eine Seite, die vielleicht nicht lädt: Kopiere die Adresse dieser Seite und füge sie hier ein.",
+  "d25661576338fcf0": "Needs you",
+  "e0d6157fbd298484": "Hide snoozed",
+  "c6cc3a595be18ab3": "{count} snoozed",
+  "17cc54a6a52ba84c": "All items snoozed",
+  "f6ae04b1cef9f3d6": "Approval",
+  "81aa190c18a38049": "Input",
+  "8cb7be05278796e8": "Stalled",
+  "5c391231edd0d3b6": "Blocked",
   "12ba9fa1445f92a2": "Arbeit der Subagenten",
   "4740c38b2edd194d": "Nur lesen. Diese Subagenten können keine Nachrichten annehmen.",
   "5a0125dd9241cdec": "Wird geladen…",
@@ -6170,5 +6178,7 @@
   "ad208e3e32c85029": "Alle ausblenden",
   "3328503592789bed": "Zen",
   "856812e7e1fc445e": "Tool-Aufrufe im Chat",
-  "8d545d54c0a9e950": "Die Befehle, Bearbeitungen und Suchen ausblenden, die Agenten ausführen. „Erfolgreiche ausblenden“ behält Fehler. „Zen“ zeigt nur endgültige Antworten. Genehmigungen, Fragen und Fehler werden immer angezeigt."
+  "8d545d54c0a9e950": "Die Befehle, Bearbeitungen und Suchen ausblenden, die Agenten ausführen. „Erfolgreiche ausblenden“ behält Fehler. „Zen“ zeigt nur endgültige Antworten. Genehmigungen, Fragen und Fehler werden immer angezeigt.",
+  "b3a52e2cf773c4ef": "Schlummern beenden",
+  "ef27c4211844aef9": "Schlummern"
 }

@@ -10,6 +10,7 @@ import type { ThreadMoveDestination } from "../threads/threadOrder";
 import type { LegendListRef } from "@legendapp/list/react-native";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { THREAD_LIST_ROW_LAYOUT } from "../threads/threadListAnimations";
+import { MobileNeedsYouQueue } from "../threads/MobileNeedsYouQueue";
 import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
@@ -704,6 +705,13 @@ export function HomeScreen(props: HomeScreenProps) {
           onProjectChange={props.onProjectChange}
         />
       ) : null}
+      <MobileNeedsYouQueue
+        threads={props.threads}
+        nowMs={Date.parse(now)}
+        onSelectThread={selectThread}
+        onSnoozeThread={props.onSnoozeThread}
+        onUnsnoozeThread={props.onUnsnoozeThread}
+      />
     </>
   );
 

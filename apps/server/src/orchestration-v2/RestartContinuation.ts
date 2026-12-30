@@ -4,11 +4,13 @@ import {
   CommandId,
   idleCompactionOf,
   isCompactionCommandMessage,
+  isDeliveredProviderTurn,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
   MessageId,
   type OrchestrationV2Run,
   type RunId,
+  type RuntimeRequestId,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -248,35 +250,92 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     readonly processLossCount?: number;
     readonly unheldQueuedRunIds?: ReadonlyArray<RunId>;
     readonly cause?: BackgroundWorkLossCause;
+    readonly resumedRequestId?: RuntimeRequestId;
+    readonly approvalDecisionSummary?: string;
   }) {
+    const isApprovalResume = input.approvalDecisionSummary !== undefined;
     const settings = yield* ServerSettings.ServerSettingsService;
     const enabled = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
-    if (!enabled) return;
+    if (!enabled && !isApprovalResume) return;
     const threads = yield* ThreadManagementService.ThreadManagementService;
-    const messageId = MessageId.make(`message:restart-continuation:${input.sourceRunId}`);
+    const messageId = isApprovalResume
+      ? MessageId.make(`message:approval-resume:${input.resumedRequestId ?? input.sourceRunId}`)
+      : MessageId.make(`message:restart-continuation:${input.sourceRunId}`);
     const projection = yield* threads.getThreadRecords(
       input.threadId,
       ["messages", "runs", "providerTurns", "attempts", "runtimeRequests", "turnItems"],
       { messageIds: [messageId], turnItemTypes: ["secret_request"] },
     );
     if (
+      !isApprovalResume &&
+      enabled !== null &&
       !resolveProjectSettings(enabled, projection.thread.projectId).settings
         .continueThreadsAfterServerUpdate
     )
       return;
-    if (projection.messages.some((message) => message.id === messageId)) return;
+    const existingMessageRun = projection.runs.find((run) => run.userMessageId === messageId);
+    const existingMessageAttemptIds =
+      existingMessageRun === undefined
+        ? new Set<string>()
+        : new Set(
+            projection.attempts
+              .filter((attempt) => attempt.runId === existingMessageRun.id)
+              .map((attempt) => attempt.id),
+          );
+    const existingMessageDelivered =
+      existingMessageRun !== undefined &&
+      (existingMessageRun.status === "preparing" ||
+        existingMessageRun.status === "starting" ||
+        existingMessageRun.status === "running" ||
+        existingMessageRun.status === "waiting" ||
+        existingMessageRun.status === "completed" ||
+        projection.providerTurns.some(
+          (turn) =>
+            turn.runAttemptId !== null &&
+            existingMessageAttemptIds.has(turn.runAttemptId) &&
+            isDeliveredProviderTurn(turn),
+        ));
+    if (
+      projection.messages.some((message) => message.id === messageId) &&
+      (!isApprovalResume || existingMessageRun === undefined || existingMessageDelivered)
+    ) {
+      return;
+    }
+    const dispatchMessageId =
+      isApprovalResume && existingMessageRun !== undefined && !existingMessageDelivered
+        ? MessageId.make(`${messageId}:retry:${existingMessageRun.ordinal}`)
+        : messageId;
     const source = projection.runs.find((run) => run.id === input.sourceRunId);
     if (
       !source ||
-      !(
-        isRestartContinuationSource(source, projection.providerTurns) ||
-        continuationFailedBeforePrompt(source, projection.providerTurns)
-      )
+      (!isApprovalResume &&
+        !(
+          isRestartContinuationSource(source, projection.providerTurns) ||
+          continuationFailedBeforePrompt(source, projection.providerTurns)
+        ))
     )
       return;
-    const settled = isRestartNoteSource(source, projection.providerTurns);
-    if (restartContinuationBlocked(projection, source, yield* DateTime.now, settled)) return;
     if (
+      isApprovalResume &&
+      source.providerThreadId != null &&
+      projection.thread.activeProviderThreadId !== source.providerThreadId
+    ) {
+      yield* Effect.logWarning("orchestration-v2.approval-resume.provider-thread-changed", {
+        threadId: input.threadId,
+        sourceRunId: input.sourceRunId,
+        sourceProviderThreadId: source.providerThreadId,
+        activeProviderThreadId: projection.thread.activeProviderThreadId,
+      });
+      return;
+    }
+    const settled = isRestartNoteSource(source, projection.providerTurns);
+    if (
+      !isApprovalResume &&
+      restartContinuationBlocked(projection, source, yield* DateTime.now, settled)
+    )
+      return;
+    if (
+      !isApprovalResume &&
       projection.runs.some(
         (run) =>
           run.id !== source.id &&
@@ -301,9 +360,10 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       chainLength += 1;
     }
     if (
-      input.processLossCount === undefined
+      !isApprovalResume &&
+      (input.processLossCount === undefined
         ? chainLength >= MAX_CONTINUATION_CHAIN
-        : input.processLossCount > MAX_CONTINUATION_CHAIN
+        : input.processLossCount > MAX_CONTINUATION_CHAIN)
     ) {
       yield* Effect.logWarning("Not continuing a run restarted too many times in a row", {
         threadId: input.threadId,
@@ -343,29 +403,35 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         ? undefined
         : restartCancelledBackgroundWorkNote(note.work, input.cause);
     const text =
-      noteText === undefined
+      input.approvalDecisionSummary ??
+      (noteText === undefined
         ? CONTINUE_PROMPT
         : note.settled
           ? noteText
-          : `${noteText}\n\n${CONTINUE_PROMPT}`;
+          : `${noteText}\n\n${CONTINUE_PROMPT}`);
     yield* threads
       .dispatch({
         type: "message.dispatch",
-        commandId: CommandId.make(`command:restart-continuation:${input.sourceRunId}`),
+        commandId: CommandId.make(
+          isApprovalResume
+            ? `command:approval-resume:${dispatchMessageId}`
+            : `command:restart-continuation:${input.sourceRunId}`,
+        ),
         threadId: input.threadId,
-        messageId,
-        text: compact?.text ?? text,
-        ...(compact && idleCompactionOf(compact) !== undefined
+        messageId: dispatchMessageId,
+        text: isApprovalResume ? text : (compact?.text ?? text),
+        ...(compact && !isApprovalResume && idleCompactionOf(compact) !== undefined
           ? { idleCompaction: idleCompactionOf(compact) }
           : {}),
-        ...(compact
+        ...(compact && !isApprovalResume
           ? {}
           : {
               notification: {
                 source: { kind: "system" as const },
                 outcome: "updated" as const,
-                summary:
-                  input.cause === "provider_exit"
+                summary: isApprovalResume
+                  ? "Resumed turn with your persisted approval decision"
+                  : input.cause === "provider_exit"
                     ? "The agent runtime exited and stopped background work"
                     : note.settled
                       ? "zxcz Code restarted and stopped background work"
@@ -376,10 +442,21 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         attachments: [],
         modelSelection: source.modelSelection,
         dispatchMode: { type: "start_immediately" },
-        createdBy: compact?.createdBy ?? "agent",
+        createdBy: isApprovalResume ? "user" : (compact?.createdBy ?? "agent"),
         // A client send would release all holds. An agent's source distinguishes manual and idle compactions.
-        creationSource: compact?.createdBy === "agent" ? compact.creationSource : "server",
-        restartContinuationOfRunId: input.sourceRunId,
+        creationSource: isApprovalResume
+          ? "server"
+          : compact?.createdBy === "agent"
+            ? compact.creationSource
+            : "server",
+        ...(isApprovalResume ? {} : { restartContinuationOfRunId: input.sourceRunId }),
+        ...(isApprovalResume && source.localWorkspaceOnly !== undefined
+          ? { localWorkspaceOnly: source.localWorkspaceOnly }
+          : {}),
+        ...(isApprovalResume && source.taskRole !== undefined ? { taskRole: source.taskRole } : {}),
+        ...(isApprovalResume && source.outputSchema !== undefined
+          ? { outputSchema: source.outputSchema }
+          : {}),
       })
       .pipe(
         // Disabled instances, and threads above a policy ceiling, cannot resume; still run success

@@ -2512,6 +2512,28 @@ export const OrchestrationV2ShellThreadStatus = Schema.Union([
 ]);
 export type OrchestrationV2ShellThreadStatus = typeof OrchestrationV2ShellThreadStatus.Type;
 
+export const OrchestrationV2NeedsYouReason = Schema.Literals([
+  "pending_approval",
+  "pending_user_input",
+  "stalled_escalation",
+  "human_blocked",
+]);
+export type OrchestrationV2NeedsYouReason = typeof OrchestrationV2NeedsYouReason.Type;
+
+export const OrchestrationV2NeedsYouEntry = Schema.Struct({
+  threadId: ThreadId,
+  projectId: ProjectId,
+  title: Schema.String,
+  reasons: Schema.Array(OrchestrationV2NeedsYouReason),
+  pendingRequestId: Schema.NullOr(RuntimeRequestId),
+  pendingRequestCapability: Schema.NullOr(
+    Schema.Literals(["live", "message", "hub_deferred", "replay_resume", "not_resumable"]),
+  ),
+  snoozedUntil: Schema.NullOr(Schema.DateTimeUtc),
+  updatedAt: Schema.DateTimeUtc,
+});
+export type OrchestrationV2NeedsYouEntry = typeof OrchestrationV2NeedsYouEntry.Type;
+
 export const OrchestrationV2PendingRuntimeRequestSummary = Schema.Struct({
   id: RuntimeRequestId,
   kind: OrchestrationV2RuntimeRequest.fields.kind,
