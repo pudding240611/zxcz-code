@@ -539,4 +539,86 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
         expect(error.message).toContain(shadowBinary);
       }),
   );
+
+  it.effect(
+    "does not overwrite or remove an active ~/.t3 t3 symlink when ~/.zxcz and ~/.t3 coexist",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "desktop-cli-coexist-" });
+        const binDir = path.join(home, ".local", "bin");
+        const legacyDefaultLauncher = path.join(home, ".t3", "bin", "t3");
+        yield* fs.makeDirectory(binDir, { recursive: true });
+        yield* fs.makeDirectory(path.dirname(legacyDefaultLauncher), { recursive: true });
+        yield* fs.writeFileString(
+          legacyDefaultLauncher,
+          `#!/bin/sh\n# ${DesktopCliShim.LEGACY_MARKERS[1]}\n`,
+          { mode: 0o755 },
+        );
+        yield* fs.symlink(legacyDefaultLauncher, path.join(binDir, "t3"));
+
+        const command = yield* commandIn({
+          home,
+          baseDir: path.join(home, ".zxcz"),
+          env: { PATH: binDir },
+        });
+        yield* command.install;
+        expect(yield* fs.readLink(path.join(binDir, "zxcz"))).toBe(
+          path.join(home, ".zxcz", "bin", "zxcz"),
+        );
+        expect(yield* fs.readLink(path.join(binDir, "t3"))).toBe(legacyDefaultLauncher);
+
+        yield* command.uninstall;
+        expect(yield* fs.exists(path.join(binDir, "zxcz"))).toBe(false);
+        expect(yield* fs.readLink(path.join(binDir, "t3"))).toBe(legacyDefaultLauncher);
+      }),
+  );
+
+  it.effect(
+    "expands %VAR%, honors registry PATH order, and detects same-dir zxcz.exe shadowing on Windows",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "desktop-cli-win-edge-" });
+        const localAppData = path.join(home, "AppData", "Local");
+        const expandedDir = path.join(localAppData, "Tools");
+        const binDir = path.join(home, ".t3", "bin");
+        yield* fs.makeDirectory(expandedDir, { recursive: true });
+        yield* fs.makeDirectory(binDir, { recursive: true });
+        const shadowExe = path.join(expandedDir, "zxcz.exe");
+        yield* fs.writeFileString(shadowExe, "foreign");
+
+        // Registry places %LOCALAPPDATA%\Tools before binDir even though stale process Path has binDir first.
+        const registryPath = `%LOCALAPPDATA%${path.sep}Tools;${binDir}`;
+        const { spawner } = fakePowerShell(registryPath);
+        const command = yield* commandIn(
+          {
+            home,
+            platform: "win32",
+            env: {
+              LOCALAPPDATA: localAppData,
+              Path: `${binDir};${expandedDir}`,
+            },
+          },
+          spawner,
+        );
+        const stateWithEnv = yield* command.state;
+        expect(stateWithEnv.onPath).toBe(false);
+        expect(stateWithEnv.shadowedBy).toBe(shadowExe);
+
+        // Same-directory zxcz.exe takes precedence over our zxcz.cmd under PATHEXT.
+        yield* fs.remove(shadowExe);
+        const sameDirExe = path.join(binDir, "zxcz.exe");
+        yield* fs.writeFileString(sameDirExe, "foreign-same-dir");
+        const sameDirCmd = yield* commandIn(
+          { home, platform: "win32", env: { LOCALAPPDATA: localAppData } },
+          fakePowerShell(binDir).spawner,
+        );
+        const sameDirState = yield* sameDirCmd.state;
+        expect(sameDirState.onPath).toBe(false);
+        expect(sameDirState.shadowedBy).toBe(sameDirExe);
+      }),
+  );
 });

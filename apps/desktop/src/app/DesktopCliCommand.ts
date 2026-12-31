@@ -173,15 +173,23 @@ export const make = Effect.gen(function* () {
     Effect.orElseSucceed(() => false),
   );
 
+  const expandWindowsEnv = (value: string) =>
+    value.replace(/%([^%]+)%/g, (whole, name: string) => {
+      const hit = Object.entries(env).find(([key]) => key.toLowerCase() === name.toLowerCase());
+      return hit?.[1] ?? whole;
+    });
+
   const windowsFirstOnPath = Effect.gen(function* () {
     const userPath = yield* readUserPath.pipe(Effect.orElseSucceed(() => ""));
-    const dirs = [...pathEntries(env.Path ?? env.PATH, ";"), ...pathEntries(userPath, ";")];
+    const userEntries = pathEntries(userPath, ";").map(expandWindowsEnv);
+    const procEntries = pathEntries(env.Path ?? env.PATH, ";").map(expandWindowsEnv);
+    const machinePrefix = procEntries.filter(
+      (dir) =>
+        !sameWindowsPath(dir, binDirectory) && !userEntries.some((u) => sameWindowsPath(u, dir)),
+    );
+    const dirs = [...machinePrefix, ...userEntries];
     for (const directory of dirs) {
-      if (sameWindowsPath(directory, binDirectory)) {
-        if (yield* exists(launcher)) return Option.some(launcher);
-        continue;
-      }
-      for (const name of ["zxcz.com", "zxcz.exe", "zxcz.cmd", "zxcz.bat"]) {
+      for (const name of ["zxcz.com", "zxcz.exe", "zxcz.bat", "zxcz.cmd"]) {
         const candidate = path.join(directory, name);
         const isFile = yield* fs.stat(candidate).pipe(
           Effect.map((info) => info.type === "File"),
@@ -206,9 +214,7 @@ export const make = Effect.gen(function* () {
     const first = yield* firstOnPath;
     if (Option.isNone(first)) return Option.none<string>();
     if (windows) {
-      return sameWindowsPath(path.dirname(first.value), binDirectory)
-        ? Option.none<string>()
-        : first;
+      return sameWindowsPath(first.value, launcher) ? Option.none<string>() : first;
     }
     if (yield* runsOurLauncher(first.value)) return Option.none<string>();
     return first;
@@ -221,15 +227,10 @@ export const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => false),
     );
 
-  /** A legacy `t3` link belonging to this home (including an in-place `.t3` -> `.zxcz` upgrade). */
+  /** A legacy `t3` link belonging strictly to this home's own launcher. */
   const leadsHereLegacy = (link: string) =>
     fs.readLink(link).pipe(
-      Effect.map((target) => {
-        if (target === launcher || target === legacyLauncher) return true;
-        const defaultZxczHome = path.join(environment.homeDirectory, ".zxcz");
-        const legacyDefaultLauncher = path.join(environment.homeDirectory, ".t3", "bin", "t3");
-        return environment.baseDir === defaultZxczHome && target === legacyDefaultLauncher;
-      }),
+      Effect.map((target) => target === launcher || target === legacyLauncher),
       Effect.orElseSucceed(() => false),
     );
 
