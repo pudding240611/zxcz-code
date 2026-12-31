@@ -227,10 +227,10 @@ export function preparedRunState(
 }
 
 export interface QueuedRunCommandHandlerDeps {
-  readonly projectionStore: typeof ProjectionStoreV2.Service;
-  readonly idAllocator: typeof IdAllocator.IdAllocatorV2.Service;
-  readonly runtimePolicy: typeof RuntimePolicyV2.Service;
-  readonly checkpointService: typeof CheckpointServiceV2.Service;
+  readonly projectionStore: Pick<typeof ProjectionStoreV2.Service, "getThreadRecords">;
+  readonly idAllocator: Pick<typeof IdAllocator.IdAllocatorV2.Service, "derive">;
+  readonly runtimePolicy: Pick<typeof RuntimePolicyV2.Service, "resolve">;
+  readonly checkpointService: Pick<typeof CheckpointServiceV2.Service, "prepareRootRunScope">;
   readonly quotaRoutingOption: Option.Option<
     typeof QuotaRoutingService.QuotaRoutingService.Service
   >;

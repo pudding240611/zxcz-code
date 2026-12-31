@@ -7,23 +7,27 @@ import type {
   EnvironmentId,
   MessageId,
   NodeId,
-  OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
   OrchestrationV2InternalCommand,
   OrchestrationV2Notification,
-  OrchestrationV2Run,
   OrchestrationV2TurnItem,
-  ProviderInstanceId,
   RunId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
-import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
 import { DelegatedStopScope } from "../DispatchModeLimit.ts";
 import type { PendingOrchestrationEffectV2 } from "../EffectOutbox.ts";
-import type { ProjectionStoreV2 } from "../ProjectionStore.ts";
 import { askedForLinkedMachine, createRecordCommandHandlers } from "./recordCommands.ts";
+import {
+  TEST_NOW,
+  makeTestEmit,
+  makeTestProjection,
+  makeTestRun,
+  makeTestThread,
+  pickProjectionRecords,
+  testIdAllocator,
+} from "./testFixtures.ts";
 
 type LinkRequestCard = Extract<OrchestrationV2TurnItem, { readonly type: "link_request" }>;
 type LinkRequestCommand = Extract<
@@ -33,49 +37,88 @@ type LinkRequestCommand = Extract<
 type SecretRequestCard = Extract<OrchestrationV2TurnItem, { readonly type: "secret_request" }>;
 type FeedbackRequestCard = Extract<OrchestrationV2TurnItem, { readonly type: "feedback_request" }>;
 
-const NOW = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+const makeCard = (overrides: Partial<LinkRequestCard> = {}): LinkRequestCard => ({
+  id: "item-link-1" as TurnItemId,
+  threadId: "thread-1" as ThreadId,
+  runId: "run-1" as RunId,
+  nodeId: "node-1" as NodeId,
+  providerThreadId: null,
+  providerTurnId: null,
+  nativeItemRef: null,
+  parentItemId: null,
+  ordinal: 1,
+  status: "waiting",
+  title: "Link an environment",
+  startedAt: TEST_NOW,
+  completedAt: null,
+  updatedAt: TEST_NOW,
+  type: "link_request",
+  requestedAccess: "auto",
+  linkStatus: "pending",
+  ...overrides,
+});
 
-const makeCard = (overrides: Partial<LinkRequestCard> = {}): LinkRequestCard =>
-  ({
-    id: "item-link-1" as TurnItemId,
-    threadId: "thread-1" as ThreadId,
-    runId: "run-1" as RunId,
-    nodeId: "node-1" as NodeId,
-    providerThreadId: null,
-    providerTurnId: null,
-    nativeItemRef: null,
-    parentItemId: null,
-    ordinal: 1,
-    status: "waiting",
-    title: "Link an environment",
-    startedAt: NOW,
-    completedAt: null,
-    updatedAt: NOW,
-    type: "link_request",
-    requestedAccess: "auto",
-    linkStatus: "pending",
-    ...overrides,
-  }) as unknown as LinkRequestCard;
+const makeCommand = (overrides: Partial<LinkRequestCommand> = {}): LinkRequestCommand => ({
+  type: "link_request.record",
+  commandId: "cmd-link-1" as CommandId,
+  threadId: "thread-1" as ThreadId,
+  runId: "run-1" as RunId,
+  nodeId: "node-1" as NodeId,
+  turnItemId: "item-link-1" as TurnItemId,
+  requestedAccess: "auto",
+  linkStatus: "linked",
+  ...overrides,
+});
 
-const makeCommand = (overrides: Partial<LinkRequestCommand> = {}): LinkRequestCommand =>
-  ({
-    type: "link_request.record",
-    commandId: "cmd-link-1" as CommandId,
-    threadId: "thread-1" as ThreadId,
-    runId: "run-1" as RunId,
-    nodeId: "node-1" as NodeId,
-    turnItemId: "item-link-1" as TurnItemId,
-    requestedAccess: "auto",
-    linkStatus: "linked",
-    ...overrides,
-  }) as unknown as LinkRequestCommand;
+const makeSecretCard = (overrides: Partial<SecretRequestCard> = {}): SecretRequestCard => ({
+  id: "item-secret-1" as TurnItemId,
+  threadId: "thread-1" as ThreadId,
+  runId: "run-1" as RunId,
+  nodeId: "node-1" as NodeId,
+  providerThreadId: null,
+  providerTurnId: null,
+  nativeItemRef: null,
+  parentItemId: null,
+  ordinal: 1,
+  status: "completed",
+  title: "API key",
+  startedAt: TEST_NOW,
+  completedAt: TEST_NOW,
+  updatedAt: TEST_NOW,
+  type: "secret_request",
+  label: "API key",
+  reason: "needed",
+  secretStatus: "saved",
+  ...overrides,
+});
 
-const testEmit =
-  (events: Ref.Ref<Array<OrchestrationV2DomainEvent>>) =>
-  <Event extends OrchestrationV2DomainEvent>(event: Omit<Event, "id">) => {
-    const withId = { ...event, id: "evt-1" } as unknown as Event;
-    return Ref.update(events, (existing) => [...existing, withId]).pipe(Effect.as(withId));
-  };
+const makeFeedbackCard = (overrides: Partial<FeedbackRequestCard> = {}): FeedbackRequestCard => ({
+  id: "item-fb-1" as TurnItemId,
+  threadId: "thread-1" as ThreadId,
+  runId: "run-1" as RunId,
+  nodeId: "node-1" as NodeId,
+  providerThreadId: null,
+  providerTurnId: null,
+  nativeItemRef: null,
+  parentItemId: null,
+  ordinal: 1,
+  status: "completed",
+  title: "Feedback for the configured feedback endpoint",
+  startedAt: TEST_NOW,
+  completedAt: TEST_NOW,
+  updatedAt: TEST_NOW,
+  type: "feedback_request",
+  preview: {
+    kind: "bug",
+    subject: "initial",
+    expected: "expected",
+    actual: "actual",
+    workaround: "",
+    trace: null,
+  },
+  feedbackStatus: "sent",
+  ...overrides,
+});
 
 describe("orchestrator/recordCommands", () => {
   it("matches link request cards by access, environmentId, url, or normalized hint", () => {
@@ -122,37 +165,19 @@ describe("orchestrator/recordCommands", () => {
     "short-circuits duplicate feedback_request.record on terminal cards with zero events",
     () =>
       Effect.gen(function* () {
-        const decidedFeedback = {
-          id: "item-fb-1" as TurnItemId,
-          threadId: "thread-1" as ThreadId,
-          runId: "run-1" as RunId,
-          nodeId: "node-1" as NodeId,
-          type: "feedback_request" as const,
-          feedbackStatus: "sent" as const,
-        } as unknown as FeedbackRequestCard;
-
-        const run = {
-          id: "run-1" as RunId,
-          rootNodeId: "node-1" as NodeId,
-          providerInstanceId: "codex-1" as ProviderInstanceId,
-          providerThreadId: null,
-          status: "running",
-        } as unknown as OrchestrationV2Run;
+        const projection = makeTestProjection({
+          runs: [makeTestRun({ status: "running" })],
+          turnItems: [makeFeedbackCard({ feedbackStatus: "sent" })],
+        });
 
         const handlers = createRecordCommandHandlers({
           projectionStore: {
-            getThreadRecords: () =>
-              Effect.succeed({
-                thread: { id: "thread-1" as ThreadId },
-                runs: [run],
-                nodes: [],
-                turnItems: [decidedFeedback],
-                attempts: [],
-                providerTurns: [],
-              }),
-          } as unknown as typeof ProjectionStoreV2.Service,
-          idAllocator: {} as unknown as typeof IdAllocator.IdAllocatorV2.Service,
-          emit: (events) => testEmit(events),
+            getThreadRecords: (_threadId, fields) =>
+              Effect.succeed(pickProjectionRecords(projection, fields)),
+            getRunCardRecords: () => Effect.die("getRunCardRecords not used"),
+          },
+          idAllocator: testIdAllocator,
+          emit: (events) => makeTestEmit(events),
           nextTurnItemOrdinal: () => Effect.succeed(2),
           providerTurnForRun: () => undefined,
           stopReachedRun: () => Effect.succeed(false),
@@ -188,81 +213,39 @@ describe("orchestrator/recordCommands", () => {
     "does not re-wake agent, unsnooze thread, or queue effects when answering terminal link/secret cards",
     () =>
       Effect.gen(function* () {
-        const snoozedThread = {
-          id: "thread-1" as ThreadId,
-          providerInstanceId: "codex-1" as ProviderInstanceId,
-          snoozedUntil: "2026-01-02T00:00:00.000Z",
-          archivedAt: null,
-          deletedAt: null,
-        } as unknown as OrchestrationV2AppThread;
-
-        const run = {
-          id: "run-1" as RunId,
-          rootNodeId: "node-1" as NodeId,
-          providerInstanceId: "codex-1" as ProviderInstanceId,
-          providerThreadId: null,
-          status: "completed",
-        } as unknown as OrchestrationV2Run;
-
+        const snoozedThread = makeTestThread({
+          snoozedUntil: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+        });
+        const run = makeTestRun({ status: "completed" });
         const terminalLink = makeCard({
           id: "item-link-1" as TurnItemId,
           status: "completed",
           linkStatus: "linked",
-          completedAt: NOW,
+          completedAt: TEST_NOW,
         });
-        const terminalSecret = {
-          id: "item-secret-1" as TurnItemId,
-          threadId: "thread-1" as ThreadId,
-          runId: "run-1" as RunId,
-          nodeId: "node-1" as NodeId,
-          providerThreadId: null,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: 1,
-          status: "completed",
-          title: "API key",
-          startedAt: NOW,
-          completedAt: NOW,
-          updatedAt: NOW,
-          type: "secret_request",
-          label: "API key",
-          reason: "needed",
-          secretStatus: "saved",
-        } as unknown as SecretRequestCard;
+        const terminalSecret = makeSecretCard();
+
+        const linkProjection = makeTestProjection({
+          thread: snoozedThread,
+          runs: [run],
+          turnItems: [terminalLink],
+        });
+        const secretProjection = makeTestProjection({
+          thread: snoozedThread,
+          runs: [run],
+          turnItems: [terminalSecret],
+        });
 
         let wakeCalls = 0;
         const handlers = createRecordCommandHandlers({
           projectionStore: {
-            getRunCardRecords: (
-              _threadId: ThreadId,
-              _runId: RunId,
-              _nodeId: NodeId,
-              type: string,
-            ) =>
-              Effect.succeed({
-                thread: snoozedThread,
-                runs: [run],
-                nodes: [],
-                attempts: [],
-                providerTurns: [],
-                turnItems: type === "link_request" ? [terminalLink] : [terminalSecret],
-              }),
-            getThreadRecords: () =>
-              Effect.succeed({
-                thread: snoozedThread,
-                turnItems: [
-                  terminalLink,
-                  makeCard({
-                    id: "item-link-excluded" as TurnItemId,
-                    runId: "run-excluded" as RunId,
-                    startedAt: NOW,
-                  }),
-                ],
-              }),
-          } as unknown as typeof ProjectionStoreV2.Service,
-          idAllocator: {} as unknown as typeof IdAllocator.IdAllocatorV2.Service,
-          emit: (events) => testEmit(events),
+            getRunCardRecords: (_threadId, _runId, _nodeId, type) =>
+              Effect.succeed(type === "link_request" ? linkProjection : secretProjection),
+            getThreadRecords: (_threadId, fields) =>
+              Effect.succeed(pickProjectionRecords(linkProjection, fields)),
+          },
+          idAllocator: testIdAllocator,
+          emit: (events) => makeTestEmit(events),
           nextTurnItemOrdinal: () => Effect.succeed(2),
           providerTurnForRun: () => undefined,
           stopReachedRun: () => Effect.succeed(false),
@@ -318,6 +301,46 @@ describe("orchestrator/recordCommands", () => {
         const recordedSecretEvents = yield* Ref.get(secretEvents);
         expect(recordedSecretEvents.map((event) => event.type)).toEqual(["turn-item.updated"]);
         expect(recordedSecretEvents[0]?.payload).toBe(terminalSecret);
+      }),
+  );
+
+  it.effect(
+    "closePendingLinkRequests closes pre-stop pending cards while preserving post-stop and excluded cards",
+    () =>
+      Effect.gen(function* () {
+        const stopCommittedAt = DateTime.makeUnsafe("2026-01-01T00:05:00.000Z");
+        const oldPending = makeCard({
+          id: "item-link-old" as TurnItemId,
+          runId: "run-old" as RunId,
+          startedAt: DateTime.makeUnsafe("2026-01-01T00:05:00.000Z"),
+        });
+        const postStopPending = makeCard({
+          id: "item-link-post-stop" as TurnItemId,
+          runId: "run-new" as RunId,
+          startedAt: DateTime.makeUnsafe("2026-01-01T00:05:01.000Z"),
+        });
+        const excludedPending = makeCard({
+          id: "item-link-excluded" as TurnItemId,
+          runId: "run-excluded" as RunId,
+          startedAt: DateTime.makeUnsafe("2026-01-01T00:01:00.000Z"),
+        });
+        const projection = makeTestProjection({
+          turnItems: [oldPending, postStopPending, excludedPending],
+        });
+
+        const handlers = createRecordCommandHandlers({
+          projectionStore: {
+            getThreadRecords: (_threadId, fields) =>
+              Effect.succeed(pickProjectionRecords(projection, fields)),
+            getRunCardRecords: () => Effect.die("getRunCardRecords not used"),
+          },
+          idAllocator: testIdAllocator,
+          emit: (events) => makeTestEmit(events),
+          nextTurnItemOrdinal: () => Effect.succeed(2),
+          providerTurnForRun: () => undefined,
+          stopReachedRun: () => Effect.succeed(false),
+          dispatchMessage: () => Effect.void,
+        });
 
         const closeEvents = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
         yield* handlers
@@ -325,11 +348,26 @@ describe("orchestrator/recordCommands", () => {
             command: makeCommand(),
             events: closeEvents,
             threadId: "thread-1" as ThreadId,
-            now: NOW,
+            now: DateTime.makeUnsafe("2026-01-01T00:06:00.000Z"),
             excludedRunIds: new Set(["run-excluded" as RunId]),
           })
-          .pipe(Effect.provideService(DelegatedStopScope, undefined));
-        expect(yield* Ref.get(closeEvents)).toEqual([]);
+          .pipe(
+            Effect.provideService(DelegatedStopScope, {
+              stopCommittedAt,
+              excludedRunIds: new Set(),
+            }),
+          );
+
+        const recorded = yield* Ref.get(closeEvents);
+        expect(recorded).toHaveLength(1);
+        expect(recorded[0]?.type).toBe("turn-item.updated");
+        if (recorded[0]?.type === "turn-item.updated") {
+          expect(recorded[0].payload.id).toBe("item-link-old");
+          expect(recorded[0].payload.type).toBe("link_request");
+          if (recorded[0].payload.type === "link_request") {
+            expect(recorded[0].payload.linkStatus).toBe("cancelled");
+          }
+        }
       }),
   );
 });

@@ -1,36 +1,20 @@
 import { describe, expect, it } from "@effect/vitest";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import type {
   CommandId,
   MessageId,
-  ModelSelection,
-  NodeId,
-  OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
   OrchestrationV2DomainEvent,
-  OrchestrationV2ExecutionNode,
-  OrchestrationV2ProviderThread,
   OrchestrationV2Run,
-  OrchestrationV2RunAttempt,
   OrchestrationV2TurnItem,
-  ProviderInstanceId,
-  ProviderThreadId,
-  RunAttemptId,
   RunId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
-import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
-import type { CheckpointServiceV2 } from "../CheckpointService.ts";
-import type {
-  ProjectionRecordField,
-  ProjectionRecords,
-  ProjectionStoreV2,
-} from "../ProjectionStore.ts";
-import type { RuntimePolicyV2 } from "../RuntimePolicy.ts";
+import type { PendingOrchestrationEffectV2 } from "../EffectOutbox.ts";
 import { OrchestratorDispatchError } from "./errors.ts";
 import {
   WORKSPACE_PREPARATION_INPUT,
@@ -43,31 +27,43 @@ import {
   queuedRunModelSelection,
   withoutPreparationResult,
 } from "./queuedRunCommands.ts";
+import {
+  TEST_NOW,
+  TEST_SELECTION_A,
+  TEST_SELECTION_B,
+  makeTestAttempt,
+  makeTestEmit,
+  makeTestMessage,
+  makeTestNode,
+  makeTestProjection,
+  makeTestProviderThread,
+  makeTestRun,
+  makeTestThread,
+  pickProjectionRecords,
+  testIdAllocator,
+} from "./testFixtures.ts";
 
-const selectionA: ModelSelection = {
-  instanceId: "codex-1" as ProviderInstanceId,
-  model: "gpt-5",
-};
-const selectionB: ModelSelection = {
-  instanceId: "claude-1" as ProviderInstanceId,
-  model: "claude-sonnet",
-};
-
-const makeRun = (overrides: Partial<OrchestrationV2Run> = {}): OrchestrationV2Run =>
-  ({
-    id: "run-1" as RunId,
-    threadId: "thread-1" as ThreadId,
-    ordinal: 1,
-    status: "queued",
-    queuePosition: 1,
-    userMessageId: "msg-1" as MessageId,
-    rootNodeId: "node-1" as NodeId,
-    activeAttemptId: "attempt-1" as RunAttemptId,
-    providerInstanceId: selectionA.instanceId,
-    providerThreadId: "pt-1" as ProviderThreadId,
-    modelSelection: selectionA,
-    ...overrides,
-  }) as unknown as OrchestrationV2Run;
+const makePreparationItem = (
+  overrides: Partial<Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }>> = {},
+): Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }> => ({
+  id: "item-prep-1" as TurnItemId,
+  threadId: "thread-1" as ThreadId,
+  runId: "run-1" as RunId,
+  nodeId: "node-1" as ReturnType<typeof makeTestNode>["id"],
+  providerThreadId: "pt-1" as ReturnType<typeof makeTestProviderThread>["id"],
+  providerTurnId: null,
+  nativeItemRef: null,
+  parentItemId: null,
+  ordinal: 1,
+  status: "running",
+  title: WORKSPACE_PREPARATION_INPUT,
+  startedAt: TEST_NOW,
+  completedAt: null,
+  updatedAt: TEST_NOW,
+  type: "command_execution",
+  input: WORKSPACE_PREPARATION_INPUT,
+  ...overrides,
+});
 
 const makeHandlers = (options: {
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
@@ -76,41 +72,28 @@ const makeHandlers = (options: {
   readonly onCancelEmit?: () => void;
   readonly onDisposeCohort?: () => void;
 }) => {
-  const thread = {
-    id: "thread-1" as ThreadId,
-    providerInstanceId: selectionA.instanceId,
-    modelSelection: selectionA,
-    archivedAt: null,
-    deletedAt: null,
-  } as unknown as OrchestrationV2AppThread;
-
-  const projection = {
-    thread,
+  const projection = makeTestProjection({
     runs: options.runs,
     messages: options.messages ?? [],
-    nodes: [],
-    attempts: [],
-    subagents: [],
-    turnItems: [],
-    providerThreads: [],
-  };
+  });
 
   return createQueuedRunCommandHandlers({
     projectionStore: {
-      getThreadRecords: () => Effect.succeed(projection),
-    } as unknown as typeof ProjectionStoreV2.Service,
-    idAllocator: {} as unknown as typeof IdAllocator.IdAllocatorV2.Service,
-    runtimePolicy: {} as unknown as typeof RuntimePolicyV2.Service,
-    checkpointService: {} as unknown as typeof CheckpointServiceV2.Service,
+      getThreadRecords: (_threadId, fields) =>
+        Effect.succeed(pickProjectionRecords(projection, fields)),
+    },
+    idAllocator: testIdAllocator,
+    runtimePolicy: {
+      resolve: () => Effect.die("runtimePolicy.resolve must not run in early-return test"),
+    },
+    checkpointService: {
+      prepareRootRunScope: () =>
+        Effect.die("checkpointService.prepareRootRunScope must not run in early-return test"),
+    },
     quotaRoutingOption: Option.none(),
-    loadProjectionForCommand: <K extends ProjectionRecordField>() =>
-      Effect.succeed(projection as unknown as ProjectionRecords<K>),
-    emit:
-      (events) =>
-      <Event extends OrchestrationV2DomainEvent>(event: Omit<Event, "id">) => {
-        const withId = { ...event, id: "evt-1" } as unknown as Event;
-        return Ref.update(events, (existing) => [...existing, withId]).pipe(Effect.as(withId));
-      },
+    loadProjectionForCommand: (_command, fields) =>
+      Effect.succeed(pickProjectionRecords(projection, fields)),
+    emit: (events) => makeTestEmit(events),
     nextTurnItemOrdinal: () => Effect.succeed(1),
     stopReachedRun: () => Effect.succeed(options.stopReached ?? false),
     limitForbidsParkedSteer: Effect.succeed(false),
@@ -129,14 +112,12 @@ const makeHandlers = (options: {
 
 describe("orchestrator/queuedRunCommands", () => {
   it("strips preparation result fields cleanly", () => {
-    const item = {
-      type: "command_execution" as const,
-      input: WORKSPACE_PREPARATION_INPUT,
+    const item = makePreparationItem({
       output: "failed",
       exitCode: 1,
       outputIndicatesFailure: true,
       title: "Workspace preparation failed",
-    } as unknown as Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }>;
+    });
 
     const cleaned = withoutPreparationResult(item);
     expect(cleaned).not.toHaveProperty("output");
@@ -146,47 +127,40 @@ describe("orchestrator/queuedRunCommands", () => {
   });
 
   it("skips queueHeld runs in nextQueuedRun and resolves conversation-following model selections", () => {
-    const heldRun = makeRun({ id: "run-held" as RunId, queuePosition: 1, queueHeld: true });
-    const readyRun = makeRun({
+    const heldRun = makeTestRun({ id: "run-held" as RunId, queuePosition: 1, queueHeld: true });
+    const readyRun = makeTestRun({
       id: "run-ready" as RunId,
       queuePosition: 2,
       userMessageId: "msg-follow" as MessageId,
-      modelSelection: selectionA,
+      modelSelection: TEST_SELECTION_A,
     });
-    const followMessage = {
+    const followMessage = makeTestMessage({
       id: "msg-follow" as MessageId,
       followsThreadSelection: true,
-    } as unknown as OrchestrationV2ConversationMessage;
-    const thread = { modelSelection: selectionB } as unknown as OrchestrationV2AppThread;
+    });
+    const thread = makeTestThread({ modelSelection: TEST_SELECTION_B });
 
     expect(nextQueuedRun({ runs: [heldRun, readyRun], messages: [followMessage] })?.id).toBe(
       "run-ready",
     );
     expect(followsCurrentConversation(followMessage)).toBe(true);
     expect(queuedRunModelSelection({ thread, messages: [followMessage] }, readyRun)).toEqual(
-      selectionB,
+      TEST_SELECTION_B,
     );
     expect(
       queueTailModelSelection({ thread, runs: [readyRun], messages: [followMessage] }),
-    ).toEqual(selectionB);
+    ).toEqual(TEST_SELECTION_B);
   });
 
   it("emits cancellation events for run, attempt, and root node when present", () => {
-    const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
-    const run = makeRun();
-    const node = {
-      id: "node-1" as NodeId,
-      status: "pending",
-    } as unknown as OrchestrationV2ExecutionNode;
-    const attempt = {
-      id: "attempt-1" as RunAttemptId,
-      status: "pending",
-    } as unknown as OrchestrationV2RunAttempt;
+    const run = makeTestRun();
+    const node = makeTestNode();
+    const attempt = makeTestAttempt();
 
     const fullEvents = queuedRunCancellationEvents(
       { nodes: [node], attempts: [attempt] },
       run,
-      now,
+      TEST_NOW,
     );
     expect(fullEvents.map((e) => e.type)).toEqual([
       "run.updated",
@@ -194,28 +168,18 @@ describe("orchestrator/queuedRunCommands", () => {
       "node.updated",
     ]);
 
-    const runOnlyEvents = queuedRunCancellationEvents({ nodes: [], attempts: [] }, run, now);
+    const runOnlyEvents = queuedRunCancellationEvents({ nodes: [], attempts: [] }, run, TEST_NOW);
     expect(runOnlyEvents.map((e) => e.type)).toEqual(["run.updated"]);
   });
 
   it("validates preparedRunState for preparing vs retry commands", () => {
-    const preparingRun = makeRun({ status: "preparing" });
-    const failedRun = makeRun({ status: "failed" });
+    const preparingRun = makeTestRun({ status: "preparing" });
+    const failedRun = makeTestRun({ status: "failed" });
     const baseProjection = {
-      attempts: [
-        { id: "attempt-1" as RunAttemptId },
-      ] as unknown as ReadonlyArray<OrchestrationV2RunAttempt>,
-      nodes: [{ id: "node-1" as NodeId }] as unknown as ReadonlyArray<OrchestrationV2ExecutionNode>,
-      providerThreads: [
-        { id: "pt-1" as ProviderThreadId },
-      ] as unknown as ReadonlyArray<OrchestrationV2ProviderThread>,
-      turnItems: [
-        {
-          runId: "run-1" as RunId,
-          type: "command_execution" as const,
-          input: WORKSPACE_PREPARATION_INPUT,
-        },
-      ] as unknown as ReadonlyArray<OrchestrationV2TurnItem>,
+      attempts: [makeTestAttempt()],
+      nodes: [makeTestNode()],
+      providerThreads: [makeTestProviderThread()],
+      turnItems: [makePreparationItem()],
     };
 
     const releaseCmd = {
@@ -241,7 +205,7 @@ describe("orchestrator/queuedRunCommands", () => {
 
   it.effect("rejects late run.output.submit after thread stop without emitting events", () =>
     Effect.gen(function* () {
-      const activeRunWithOutputSchema = makeRun({
+      const activeRunWithOutputSchema = makeTestRun({
         status: "running",
         outputSchema: { type: "object", properties: { ok: { type: "boolean" } } },
       });
@@ -274,12 +238,66 @@ describe("orchestrator/queuedRunCommands", () => {
   );
 
   it.effect(
+    "rejects late queued-run.edit and prepared-run.release on terminal runs without writing events or effects",
+    () =>
+      Effect.gen(function* () {
+        const cancelledRun = makeTestRun({ status: "cancelled", queuePosition: null });
+        const handlers = makeHandlers({ runs: [cancelledRun] });
+
+        const editEvents = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+        const editEffects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
+        const editResult = yield* Effect.result(
+          handlers.dispatchQueuedRunEdit(
+            {
+              type: "queued-run.edit",
+              commandId: "cmd-edit-late" as CommandId,
+              threadId: "thread-1" as ThreadId,
+              runId: "run-1" as RunId,
+              text: "updated prompt",
+            },
+            editEvents,
+            editEffects,
+          ),
+        );
+
+        expect(editResult._tag).toBe("Failure");
+        if (editResult._tag === "Failure") {
+          expect(editResult.failure).toBeInstanceOf(OrchestratorDispatchError);
+        }
+        expect(yield* Ref.get(editEvents)).toEqual([]);
+        expect(yield* Ref.get(editEffects)).toEqual([]);
+
+        const releaseEvents = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+        const releaseEffects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
+        const releaseResult = yield* Effect.result(
+          handlers.dispatchPreparedRunRelease(
+            {
+              type: "prepared-run.release",
+              commandId: "cmd-release-late" as CommandId,
+              threadId: "thread-1" as ThreadId,
+              runId: "run-1" as RunId,
+            },
+            releaseEvents,
+            releaseEffects,
+          ),
+        );
+
+        expect(releaseResult._tag).toBe("Failure");
+        if (releaseResult._tag === "Failure") {
+          expect(releaseResult.failure).toBeInstanceOf(OrchestratorDispatchError);
+        }
+        expect(yield* Ref.get(releaseEvents)).toEqual([]);
+        expect(yield* Ref.get(releaseEffects)).toEqual([]);
+      }),
+  );
+
+  it.effect(
     "rejects duplicate queued-run.cancel and queued-run.reorder on already-cancelled runs without side effects",
     () =>
       Effect.gen(function* () {
         let cancelEmissions = 0;
         let cohortDisposals = 0;
-        const cancelledRun = makeRun({ status: "cancelled", queuePosition: null });
+        const cancelledRun = makeTestRun({ status: "cancelled", queuePosition: null });
         const handlers = makeHandlers({
           runs: [cancelledRun],
           onCancelEmit: () => {

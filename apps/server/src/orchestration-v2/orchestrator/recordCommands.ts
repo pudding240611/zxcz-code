@@ -38,8 +38,11 @@ export function askedForLinkedMachine(
 }
 
 export interface RecordCommandHandlerDeps {
-  readonly projectionStore: typeof ProjectionStoreV2.Service;
-  readonly idAllocator: typeof IdAllocator.IdAllocatorV2.Service;
+  readonly projectionStore: Pick<
+    typeof ProjectionStoreV2.Service,
+    "getThreadRecords" | "getRunCardRecords"
+  >;
+  readonly idAllocator: Pick<typeof IdAllocator.IdAllocatorV2.Service, "derive">;
   readonly emit: (
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     command: OrchestrationV2ServerCommand,
