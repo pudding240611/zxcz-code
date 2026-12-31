@@ -177,7 +177,7 @@ const entryAliases = (recordedPath) => {
   }
   return [...aliases];
 };
-const stopHub = async (hub) => {
+const stopHub = (hub) => {
   if (!hub || hub.owner !== owner) return true;
   if (!Number.isSafeInteger(hub.pid) || hub.pid <= 0 || !maintenanceAlive(hub.pid)) return true;
   const ps = run('ps', ['-p', String(hub.pid), '-o', 'command=']);
@@ -186,10 +186,7 @@ const stopHub = async (hub) => {
     try { process.kill(hub.pid, 'SIGTERM'); } catch (error) { if (error?.code !== 'ESRCH') throw error; }
     return true;
   }
-  if (ps.status === 0 && command.trim().length > 0 && !(await healthy(hub.port, '/readyz'))) {
-    return true;
-  }
-  return false;
+  return !maintenanceAlive(hub.pid);
 };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const healthy = async (port, route) => { try { return (await fetch('http://127.0.0.1:' + port + route, { signal: AbortSignal.timeout(2000) })).ok; } catch { return false; } };
@@ -295,7 +292,7 @@ async function install(name, version, entry) {
   if (mode === 'stop' || mode === 'stop-agent') {
     const hub = read(hubFile);
     if (mode === 'stop' && hub && hub.owner === owner) {
-      if (!(await stopHub(hub))) throw Error('Could not confirm or stop the device hub in ' + state);
+      if (!stopHub(hub)) throw Error('Could not confirm or stop the device hub in ' + state);
       fs.rmSync(hubFile, { force: true });
     }
     stopAgent();
@@ -325,7 +322,7 @@ async function install(name, version, entry) {
   let hub = read(hubFile);
   // A hub recorded without a token predates --require-token and is replaced.
   if (!hub || hub.owner !== owner || !hub.token || !entryAliases(hub.entryPath).includes(hubEntry) || hub.platform !== hubPlatform || hub.emulatorExtraArgs !== emulatorExtraArgs || !await healthy(hub.port, '/readyz')) {
-    await stopHub(hub);
+    if (!stopHub(hub)) throw Error('Could not confirm or stop the device hub in ' + state);
     for (let attempt = 0; attempt < 5; attempt++) {
       const hubPort = await port();
       // The hub prints the session token it generates, so its log is private and read from here on.
@@ -347,7 +344,7 @@ async function install(name, version, entry) {
       let listening = false;
       while (child.exitCode === null && child.signalCode === null) {
         if (await healthy(hub.port, '/readyz') && (hub.token = announcedToken())) { write(hubFile, hub); listening = true; break; }
-        if (Date.now() > deadline) { await stopHub(hub); throw Error('Device hub did not become ready. See ' + path.join(state, 'hub.log')); }
+        if (Date.now() > deadline) { stopHub(hub); throw Error('Device hub did not become ready. See ' + path.join(state, 'hub.log')); }
         await sleep(200);
       }
       if (listening) break;
