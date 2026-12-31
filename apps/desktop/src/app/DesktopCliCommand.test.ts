@@ -60,22 +60,48 @@ const commandIn = (
 const fakePowerShell = (
   initial: string,
   inherited: Record<string, string> = {},
-  machineInitial = "",
+  options?: {
+    readonly machinePath?: string;
+    readonly machineVars?: Record<string, string>;
+    readonly userVars?: Record<string, string>;
+    readonly userPathKind?: "ExpandString" | "String";
+  },
 ) => {
-  const registry = { path: initial, machinePath: machineInitial, failReads: false, writes: 0 };
+  const registry = {
+    path: initial,
+    machinePath: options?.machinePath ?? "",
+    machineVars: { ...options?.machineVars },
+    userVars: { ...options?.userVars },
+    userPathKind: options?.userPathKind ?? ("ExpandString" as "ExpandString" | "String"),
+    failReads: false,
+    failEffective: false,
+    writes: 0,
+  };
+  const expandWith = (text: string, vars: Record<string, string>) =>
+    text.replace(/%([^%]+)%/g, (whole, name: string) => {
+      const hit = Object.entries(vars).find(([k]) => k.toLowerCase() === name.toLowerCase());
+      return hit?.[1] ?? whole;
+    });
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.sync(() => {
-      const { options } = command as unknown as {
+      const { options: cmdOptions } = command as unknown as {
         readonly options: { readonly env?: Record<string, string>; readonly extendEnv?: boolean };
       };
-      const env = { ...(options.extendEnv ? inherited : {}), ...options.env };
+      const env = { ...(cmdOptions.extendEnv ? inherited : {}), ...cmdOptions.env };
       let exitCode = 0;
       let stdout = "";
       if (env.ZXCZ_SET === "1") {
         registry.path = env.ZXCZ_PATH ?? "";
         registry.writes += 1;
-      } else if (registry.failReads) {
+      } else if (registry.failReads || (env.ZXCZ_SCOPE === "effective" && registry.failEffective)) {
         exitCode = 1;
+      } else if (env.ZXCZ_SCOPE === "effective") {
+        const vars = { ...inherited, ...registry.machineVars, ...registry.userVars };
+        const mExpanded = expandWith(registry.machinePath, vars);
+        const uRaw =
+          env.ZXCZ_HAS_CANDIDATE === "1" ? (env.ZXCZ_CANDIDATE_PATH ?? "") : registry.path;
+        const uExpanded = registry.userPathKind === "String" ? uRaw : expandWith(uRaw, vars);
+        stdout = Buffer.from(`${mExpanded};${uExpanded}`, "utf8").toString("base64");
       } else if (env.ZXCZ_SCOPE === "machine") {
         stdout = Buffer.from(registry.machinePath, "utf8").toString("base64");
       } else {
@@ -598,7 +624,7 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
 
         // Registry places %LOCALAPPDATA%\Tools before binDir even though stale process Path has binDir first.
         const registryPath = `%LOCALAPPDATA%${path.sep}Tools;${binDir}`;
-        const { spawner } = fakePowerShell(registryPath);
+        const { spawner } = fakePowerShell(registryPath, { LOCALAPPDATA: localAppData });
         const command = yield* commandIn(
           {
             home,
@@ -652,13 +678,17 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
         );
         expect((yield* cleanCmd.state).shadowedBy).toBeUndefined();
 
-        // 2. Single %TOOLS% expanding to "dirA;dirB" finds dirB/zxcz.exe.
+        // 2. Single %TOOLS% expanding to "dirA;dirB" (from live registry userVars) finds dirB/zxcz.exe.
         yield* fs.remove(staleExe);
         const multiDirExe = path.join(dirB, "zxcz.exe");
         yield* fs.writeFileString(multiDirExe, "multi-dir");
         const multiCmd = yield* commandIn(
-          { home, platform: "win32", env: { TOOLS: `${dirA};${dirB}` } },
-          fakePowerShell(`%TOOLS%;${binDir}`).spawner,
+          { home, platform: "win32", env: { TOOLS: dirA } },
+          fakePowerShell(
+            `%TOOLS%;${binDir}`,
+            { TOOLS: dirA },
+            { userVars: { TOOLS: `${dirA};${dirB}` } },
+          ).spawner,
         );
         expect((yield* multiCmd.state).shadowedBy).toBe(multiDirExe);
 
@@ -673,6 +703,42 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
         const err = yield* Effect.flip(firstInstallCmd.install);
         expect(err.message).toContain(sameDirExe);
         expect(firstInstallReg.registry.writes).toBe(0);
+
+        // 4. Inherited ZXCZ_SCOPE=machine never overwrites User PATH with Machine PATH; effective read errors fail install.
+        yield* fs.remove(sameDirExe);
+        const scopeReg = fakePowerShell(
+          "C:\\UserTools",
+          { ZXCZ_SCOPE: "machine" },
+          { machinePath: "C:\\Windows\\System32" },
+        );
+        const scopeCmd = yield* commandIn({ home, platform: "win32", env: {} }, scopeReg.spawner);
+        yield* scopeCmd.install;
+        expect(scopeReg.registry.path).toBe(`C:\\UserTools;${binDir}`);
+
+        const failEffReg = fakePowerShell("C:\\UserTools");
+        failEffReg.registry.failEffective = true;
+        const failEffCmd = yield* commandIn(
+          { home, platform: "win32", env: {} },
+          failEffReg.spawner,
+        );
+        const failEffErr = yield* Effect.flip(failEffCmd.install);
+        expect(failEffErr.message).toContain("Could not read your Windows PATH.");
+        expect(failEffReg.registry.writes).toBe(0);
+
+        // 5. binDirectory containing %EXPANDME% under REG_EXPAND_SZ fails install instead of writing a broken entry.
+        const pctBaseDir = path.join(home, "%EXPANDME%");
+        const pctReg = fakePowerShell(
+          "C:\\UserTools",
+          {},
+          { userVars: { EXPANDME: "redirected" } },
+        );
+        const pctCmd = yield* commandIn(
+          { home, baseDir: pctBaseDir, platform: "win32", env: {} },
+          pctReg.spawner,
+        );
+        const pctErr = yield* Effect.flip(pctCmd.install);
+        expect(pctErr.message).toContain("expands to another folder");
+        expect(pctReg.registry.writes).toBe(0);
       }),
   );
 });

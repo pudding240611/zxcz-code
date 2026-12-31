@@ -57,10 +57,50 @@ if ($env:ZXCZ_SET -eq '1') {
   Add-Type -Namespace Zxcz -Name Env -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);'
   $result = [System.UIntPtr]::Zero
   [void][Zxcz.Env]::SendMessageTimeout([System.IntPtr]0xffff, 0x1A, [System.UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
-} elseif ($env:ZXCZ_SCOPE -eq 'machine') {
-  $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment')
-  $value = if ($key) { $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
-  [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$value)))
+} elseif ($env:ZXCZ_SCOPE -eq 'effective') {
+  $mKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment')
+  $uKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+  $vars = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+  foreach ($entry in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) {
+    $vars[[string]$entry.Key] = [string]$entry.Value
+  }
+  $expand = {
+    param([string]$text)
+    if ([string]::IsNullOrEmpty($text)) { return '' }
+    [regex]::Replace($text, '%([^%]+)%', {
+      param($m)
+      $k = $m.Groups[1].Value
+      if ($vars.ContainsKey($k)) { return $vars[$k] }
+      return $m.Value
+    })
+  }
+  if ($mKey) {
+    foreach ($name in $mKey.GetValueNames()) {
+      if ($name -ieq 'Path') { continue }
+      $rawVal = [string]$mKey.GetValue($name, '', 'DoNotExpandEnvironmentNames')
+      $vars[$name] = if ($mKey.GetValueKind($name) -eq 'ExpandString') { & $expand $rawVal } else { $rawVal }
+    }
+  }
+  if ($uKey) {
+    foreach ($name in $uKey.GetValueNames()) {
+      if ($name -ieq 'Path') { continue }
+      $rawVal = [string]$uKey.GetValue($name, '', 'DoNotExpandEnvironmentNames')
+      $vars[$name] = if ($uKey.GetValueKind($name) -eq 'ExpandString') { & $expand $rawVal } else { $rawVal }
+    }
+  }
+  $mRaw = if ($mKey) { [string]$mKey.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
+  $mIsString = ($mKey -ne $null) -and ($mKey.GetValueNames() -contains 'Path') -and ($mKey.GetValueKind('Path') -eq 'String')
+  $mExpanded = if ($mIsString) { $mRaw } else { & $expand $mRaw }
+  $uRaw = if ($env:ZXCZ_HAS_CANDIDATE -eq '1') {
+    [string]$env:ZXCZ_CANDIDATE_PATH
+  } elseif ($uKey) {
+    [string]$uKey.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+  } else {
+    ''
+  }
+  $uIsString = ($uKey -ne $null) -and ($uKey.GetValueNames() -contains 'Path') -and ($uKey.GetValueKind('Path') -eq 'String')
+  $uExpanded = if ($uIsString) { $uRaw } else { & $expand $uRaw }
+  [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$mExpanded;$uExpanded")))
 } else {
   $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
   $value = if ($key) { $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
@@ -154,17 +194,23 @@ export const make = Effect.gen(function* () {
         return stdout;
       }),
     );
-  // Explicit, so an inherited ZXCZ_SET=1 can never turn a read into a PATH write.
-  const readUserPath = powershell({ ZXCZ_SET: "0" }).pipe(
+  // Explicit ZXCZ_SET and ZXCZ_SCOPE so inherited env vars can never alter the mode or scope.
+  const readUserPath = powershell({ ZXCZ_SET: "0", ZXCZ_SCOPE: "user" }).pipe(
     Effect.map((encoded) => Buffer.from(encoded.trim(), "base64").toString("utf8")),
     Effect.mapError(() => fail("Could not read your PATH, so it was left unchanged.")),
   );
-  const readMachinePath = powershell({ ZXCZ_SET: "0", ZXCZ_SCOPE: "machine" }).pipe(
-    Effect.map((encoded) => Buffer.from(encoded.trim(), "base64").toString("utf8")),
-    Effect.orElseSucceed(() => ""),
-  );
+  const readEffectiveWindowsPath = (candidateUserPath?: string) =>
+    powershell({
+      ZXCZ_SET: "0",
+      ZXCZ_SCOPE: "effective",
+      ZXCZ_HAS_CANDIDATE: candidateUserPath === undefined ? "0" : "1",
+      ...(candidateUserPath === undefined ? {} : { ZXCZ_CANDIDATE_PATH: candidateUserPath }),
+    }).pipe(
+      Effect.map((encoded) => Buffer.from(encoded.trim(), "base64").toString("utf8")),
+      Effect.mapError(() => fail("Could not read your Windows PATH.")),
+    );
   const writeUserPath = (value: string) =>
-    powershell({ ZXCZ_SET: "1", ZXCZ_PATH: value }).pipe(
+    powershell({ ZXCZ_SET: "1", ZXCZ_SCOPE: "user", ZXCZ_PATH: value }).pipe(
       Effect.asVoid,
       Effect.mapError(() => fail("Could not update your PATH.")),
     );
@@ -180,14 +226,6 @@ export const make = Effect.gen(function* () {
     },
     Effect.orElseSucceed(() => false),
   );
-
-  const expandWindowsEnv = (value: string) =>
-    value.replace(/%([^%]+)%/g, (whole, name: string) => {
-      const hit = Object.entries(env).find(([key]) => key.toLowerCase() === name.toLowerCase());
-      return hit?.[1] ?? whole;
-    });
-
-  const expandedPathEntries = (raw: string) => pathEntries(expandWindowsEnv(raw), ";");
 
   const windowsFirstOnPathIn = Effect.fn("DesktopCliCommand.windowsFirstOnPathIn")(function* (
     dirs: ReadonlyArray<string>,
@@ -206,14 +244,8 @@ export const make = Effect.gen(function* () {
   });
 
   const windowsFirstOnPath = Effect.gen(function* () {
-    const [rawMachinePath, rawUserPath] = yield* Effect.all([
-      readMachinePath,
-      readUserPath.pipe(Effect.orElseSucceed(() => "")),
-    ]);
-    return yield* windowsFirstOnPathIn([
-      ...expandedPathEntries(rawMachinePath),
-      ...expandedPathEntries(rawUserPath),
-    ]);
+    const effective = yield* readEffectiveWindowsPath().pipe(Effect.orElseSucceed(() => ""));
+    return yield* windowsFirstOnPathIn(pathEntries(effective, ";"));
   });
 
   const firstOnPath = Effect.gen(function* () {
@@ -360,20 +392,23 @@ export const make = Effect.gen(function* () {
         );
       }
       const rawUserPath = yield* readUserPath;
-      const machineDirs = expandedPathEntries(yield* readMachinePath);
-      const userDirs = expandedPathEntries(rawUserPath);
-      const targetDirs = userDirs.some((dir) => sameWindowsPath(dir, binDirectory))
-        ? [...machineDirs, ...userDirs]
-        : [...machineDirs, ...userDirs, binDirectory];
-      const firstAfterInstall = yield* windowsFirstOnPathIn(targetDirs);
+      const entries = pathEntries(rawUserPath, ";");
+      const alreadyHasBin = entries.some((entry) => sameWindowsPath(entry, binDirectory));
+      const nextRawUserPath = alreadyHasBin ? rawUserPath : [...entries, binDirectory].join(";");
+      const effectiveAfterWrite = yield* readEffectiveWindowsPath(nextRawUserPath);
+      const firstAfterInstall = yield* windowsFirstOnPathIn(pathEntries(effectiveAfterWrite, ";"));
       if (Option.isSome(firstAfterInstall) && !sameWindowsPath(firstAfterInstall.value, launcher)) {
         return yield* fail(
           `Another zxcz at ${firstAfterInstall.value} runs first in a new terminal. Remove it, or run the launcher directly at ${launcher}.`,
         );
       }
-      const entries = pathEntries(rawUserPath, ";");
-      if (!entries.some((entry) => sameWindowsPath(entry, binDirectory))) {
-        yield* writeUserPath([...entries, binDirectory].join(";"));
+      if (Option.isNone(firstAfterInstall)) {
+        return yield* fail(
+          `zxcz Code cannot put ${binDirectory} on PATH because "%" expands to another folder. Run ${launcher} directly.`,
+        );
+      }
+      if (!alreadyHasBin) {
+        yield* writeUserPath(nextRawUserPath);
         yield* fs
           .writeFileString(ownedPathMarker, `${binDirectory}\n`)
           .pipe(Effect.mapError(() => fail("Added zxcz to your PATH but could not record it.")));
