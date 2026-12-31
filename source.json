@@ -23,6 +23,16 @@
       "category": "developer",
       "versions": [
         {
+          "version": "2.5.2",
+          "buildVersion": "7",
+          "date": "2026-12-31T01:47:21Z",
+          "localizedDescription": "Round 4 privacy hardening (ephemeral URLSession, external media gate, zero-telemetry) and full zxcz mobile debranding with in-place upgrade compatibility",
+          "downloadURL": "https://github.com/pudding240611/zxcz-code/releases/download/ios-v2.5.2-b7/zxcz-code-2.5.2-b7-ios-sidestore.ipa",
+          "size": 46837769,
+          "sha256": "f68a8fe01480b616fa9e36f72644b35237d3051149750086804f980356e20aa5",
+          "minOSVersion": "18.0"
+        },
+        {
           "version": "2.5.1",
           "buildVersion": "5",
           "date": "2026-12-30T07:48:40Z",
