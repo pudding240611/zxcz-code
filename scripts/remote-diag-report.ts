@@ -40,7 +40,7 @@ const OVERFLOW_BUCKET = "__other__";
 
 const SAFE_LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const PROM_METRIC_LINE_PATTERN =
-  /^((?:webcodex_runner|zxcz_runner)_[a-z0-9_]{1,80})(?:\{client_id="([A-Za-z0-9][A-Za-z0-9._-]{0,63})"\})?[ \t]+([0-9]+(?:\.[0-9]+)?)$/;
+  /^((?:zxcz_runner|webcodex_runner)_[a-z0-9_]{1,80})(?:\{client_id="([A-Za-z0-9][A-Za-z0-9._-]{0,63})"\})?[ \t]+([0-9]+(?:\.[0-9]+)?)$/;
 
 const ALLOWED_EVENTS = new Set([
   "remote.tool_call",
