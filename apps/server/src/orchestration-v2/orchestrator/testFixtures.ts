@@ -172,10 +172,20 @@ export const makeTestProviderThread = (
 
 export const makeTestProjection = (
   overrides: Partial<OrchestrationV2ThreadProjection> = {},
-): OrchestrationV2ThreadProjection => ({
-  ...emptyProjection(overrides.thread ?? makeTestThread()),
-  ...overrides,
-});
+): OrchestrationV2ThreadProjection => {
+  const thread = overrides.thread ?? makeTestThread();
+  return {
+    ...emptyProjection({
+      id: "evt-create" as EventId,
+      threadId: thread.id,
+      providerInstanceId: thread.providerInstanceId,
+      occurredAt: TEST_NOW,
+      type: "thread.created",
+      payload: thread,
+    }),
+    ...overrides,
+  };
+};
 
 export const pickProjectionRecords = <K extends ProjectionRecordField>(
   projection: OrchestrationV2ThreadProjection,
