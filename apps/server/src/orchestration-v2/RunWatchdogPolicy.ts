@@ -22,7 +22,7 @@ export interface RunWatchdogThresholds {
 
 export const DEFAULT_RUN_WATCHDOG_THRESHOLDS: RunWatchdogThresholds = {
   startupTimeoutMs: 90_000,
-  idleTimeoutMs: 5 * 60_000,
+  idleTimeoutMs: 10 * 60_000,
   maxRuntimeMs: 60 * 60_000,
   softProbeGraceMs: 60_000,
   hardStopGraceMs: 30_000,
