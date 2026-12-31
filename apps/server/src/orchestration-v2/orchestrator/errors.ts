@@ -112,7 +112,7 @@ export class OrchestratorProviderSelectionBusyError extends Schema.TaggedError<O
   }
 }
 
-export const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
+const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 export const isThreadAboveModeLimitError = Schema.is(OrchestratorThreadAboveModeLimitError);
 
 /** The ceiling refusal under however many dispatch errors wrapped it on the way out. */

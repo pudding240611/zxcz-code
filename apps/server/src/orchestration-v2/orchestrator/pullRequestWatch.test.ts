@@ -1,15 +1,28 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Ref from "effect/Ref";
 import type {
+  CommandId,
   MessageId,
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Notification,
   OrchestrationV2Run,
+  ProviderInstanceId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
   ThreadPullRequestLink,
   ThreadPullRequestWatch,
 } from "@t3tools/contracts";
 
+import type { PendingOrchestrationEffectV2 } from "../EffectOutbox.ts";
+import type { ProjectionStoreV2 } from "../ProjectionStore.ts";
+import { OrchestratorDispatchError } from "./errors.ts";
 import {
+  createPullRequestWatchHandlers,
   currentPullRequestWatchWake,
   isStalePullRequestWatchStamp,
   isStalePullRequestWatchWake,
@@ -22,6 +35,8 @@ import {
   withoutSection,
   type MonitorPullRequestStamp,
 } from "./pullRequestWatch.ts";
+
+const NOW = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
 
 const makeWatch = (overrides: Partial<ThreadPullRequestWatch> = {}): ThreadPullRequestWatch => ({
   startedAt: "2026-01-01T00:00:00.000Z" as ThreadPullRequestWatch["startedAt"],
@@ -57,6 +72,54 @@ const makeStamp = (overrides: Partial<MonitorPullRequestStamp> = {}): MonitorPul
   headSha: "sha-1",
   ...overrides,
 });
+
+const makeMessage = (
+  overrides: Partial<OrchestrationV2ConversationMessage> = {},
+): OrchestrationV2ConversationMessage => ({
+  id: "msg-1" as MessageId,
+  threadId: "thread-1" as ThreadId,
+  runId: null,
+  nodeId: null,
+  role: "user",
+  text: "notice",
+  attachments: [],
+  streaming: false,
+  createdBy: "agent",
+  creationSource: "server",
+  createdAt: NOW,
+  updatedAt: NOW,
+  ...overrides,
+});
+
+const makeAppThread = (
+  overrides: Partial<OrchestrationV2AppThread> = {},
+): OrchestrationV2AppThread =>
+  ({
+    id: "thread-1" as ThreadId,
+    providerInstanceId: "codex-1" as ProviderInstanceId,
+    creationSource: "web",
+    lineage: {
+      rootThreadId: "thread-1" as ThreadId,
+      parentThreadId: null,
+      parentRunId: null,
+      parentNodeId: null,
+      relationshipToParent: null,
+    },
+    archivedAt: null,
+    deletedAt: null,
+    settledAt: null,
+    settledOverride: null,
+    pullRequests: [],
+    threadWatches: [],
+    ...overrides,
+  }) as unknown as OrchestrationV2AppThread;
+
+const testEmit =
+  (events: Ref.Ref<Array<OrchestrationV2DomainEvent>>) =>
+  <Event extends OrchestrationV2DomainEvent>(event: Omit<Event, "id">) => {
+    const withId = { ...event, id: "evt-1" } as unknown as Event;
+    return Ref.update(events, (existing) => [...existing, withId]).pipe(Effect.as(withId));
+  };
 
 describe("orchestrator/pullRequestWatch", () => {
   it("moves active watch to endedWatch when cleared and preserves endedWatch", () => {
@@ -140,7 +203,7 @@ describe("orchestrator/pullRequestWatch", () => {
   it("detects stale stamps across missing links, headSha changes, and final notices", () => {
     const watch = makeWatch();
     const link = makeLink({ watch });
-    const thread = { pullRequests: [link] } as unknown as OrchestrationV2AppThread;
+    const thread = makeAppThread({ pullRequests: [link] });
 
     expect(isStalePullRequestWatchStamp({ thread, messages: [] }, makeStamp())).toBe(false);
     expect(
@@ -151,20 +214,19 @@ describe("orchestrator/pullRequestWatch", () => {
     );
 
     // Watch ended with final notice keeps prior queued wakes valid
-    const endedThread = {
-      pullRequests: [makeLink({ endedWatch: watch })],
-    } as unknown as OrchestrationV2AppThread;
-    const finalNotice = {
-      id: "msg-final" as MessageId,
-      notification: {
-        source: {
-          kind: "monitor" as const,
-          pullRequest: makeStamp({ watchEnded: true }),
-        },
-        outcome: "info" as const,
-        summary: "done",
+    const endedThread = makeAppThread({ pullRequests: [makeLink({ endedWatch: watch })] });
+    const finalNotification = {
+      source: {
+        kind: "monitor",
+        pullRequest: makeStamp({ watchEnded: true }),
       },
-    } as unknown as OrchestrationV2ConversationMessage;
+      outcome: "completed",
+      summary: "done",
+    } satisfies OrchestrationV2Notification;
+    const finalNotice = makeMessage({
+      id: "msg-final" as MessageId,
+      notification: finalNotification,
+    });
 
     expect(isStalePullRequestWatchStamp({ thread: endedThread, messages: [] }, makeStamp())).toBe(
       true,
@@ -187,28 +249,27 @@ describe("orchestrator/pullRequestWatch", () => {
     expect(monitorPullRequestStamps(undefined)).toEqual([]);
     expect(withoutSection(stamp1)).not.toHaveProperty("section");
 
-    const thread = {
+    const thread = makeAppThread({
       pullRequests: [
         makeLink({ number: 42, watch: makeWatch({ headSha: "sha-1" }) }),
         makeLink({ number: 43, watch: makeWatch({ headSha: "sha-new" }) }),
       ],
-    } as unknown as OrchestrationV2AppThread;
+    });
 
-    const message = {
+    const combinedNotification = {
+      source: {
+        kind: "monitor",
+        pullRequest: stamp1,
+        otherPullRequests: [stamp2],
+      },
+      outcome: "updated",
+      summary: "combined",
+    } satisfies OrchestrationV2Notification;
+    const message = makeMessage({
       id: "msg-1" as MessageId,
       text: "combined",
-      createdAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
-      updatedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
-      notification: {
-        source: {
-          kind: "monitor" as const,
-          pullRequest: stamp1,
-          otherPullRequests: [stamp2],
-        },
-        outcome: "info" as const,
-        summary: "combined",
-      },
-    } as unknown as OrchestrationV2ConversationMessage;
+      notification: combinedNotification,
+    });
     const run = { userMessageId: "msg-1" as MessageId } as unknown as OrchestrationV2Run;
 
     expect(isStalePullRequestWatchWake({ thread, messages: [message] }, run)).toBe(false);
@@ -224,4 +285,134 @@ describe("orchestrator/pullRequestWatch", () => {
       expect(rebuiltSource.pullRequest?.section).toBeUndefined();
     }
   });
+
+  it.effect(
+    "short-circuits duplicate or mismatched thread watch wakes without writing events or effects",
+    () =>
+      Effect.gen(function* () {
+        const watchCreatedAt = "2026-01-01T00:00:00.000Z" as ThreadPullRequestWatch["startedAt"];
+        const watchedThread = makeAppThread({
+          threadWatches: [
+            {
+              targetThreadId: "target-1" as ThreadId,
+              mode: "continuous",
+              createdAt: watchCreatedAt,
+              lastNotifiedRunId: "run-already" as RunId,
+              lastNotifiedRequestId: "req-already" as RuntimeRequestId,
+            },
+          ],
+        });
+
+        let dispatchedMessages = 0;
+        const handlers = createPullRequestWatchHandlers({
+          projectionStore: {
+            getThread: () => Effect.succeed(watchedThread),
+          } as unknown as typeof ProjectionStoreV2.Service,
+          emit: (events) => testEmit(events),
+          dispatchThreadMutation: () => Effect.void,
+          dispatchMessage: () =>
+            Effect.sync(() => {
+              dispatchedMessages += 1;
+            }),
+        });
+
+        const wakeNotification = {
+          source: { kind: "monitor" },
+          outcome: "completed",
+          summary: "Watched thread finished",
+        } satisfies OrchestrationV2Notification;
+
+        const baseCommand = {
+          type: "thread.watch.wake" as const,
+          commandId: "cmd-wake-1" as CommandId,
+          threadId: "thread-1" as ThreadId,
+          targetThreadId: "target-1" as ThreadId,
+          messageId: "msg-wake-1" as MessageId,
+          text: "Wake up",
+          notification: wakeNotification,
+        };
+
+        for (const command of [
+          { ...baseCommand, terminalRunId: "run-already" as RunId },
+          { ...baseCommand, requestId: "req-already" as RuntimeRequestId },
+          {
+            ...baseCommand,
+            expectedWatchCreatedAt:
+              "2026-01-02T00:00:00.000Z" as ThreadPullRequestWatch["startedAt"],
+          },
+        ]) {
+          const events = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+          const effects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
+          yield* handlers.dispatchThreadWatchWake(command, events, effects);
+          expect(yield* Ref.get(events)).toEqual([]);
+          expect(yield* Ref.get(effects)).toEqual([]);
+        }
+        expect(dispatchedMessages).toBe(0);
+      }),
+  );
+
+  it.effect("rejects stale PR watch sync stamps without mutating thread or queuing wake", () =>
+    Effect.gen(function* () {
+      const activeWatch = makeWatch({
+        startedAt: "2026-01-02T00:00:00.000Z" as ThreadPullRequestWatch["startedAt"],
+      });
+      const thread = makeAppThread({ pullRequests: [makeLink({ watch: activeWatch })] });
+
+      let mutationCalls = 0;
+      let messageCalls = 0;
+      const handlers = createPullRequestWatchHandlers({
+        projectionStore: {
+          getThread: () => Effect.succeed(thread),
+        } as unknown as typeof ProjectionStoreV2.Service,
+        emit: () => () => Effect.die("emit must not run on stale sync"),
+        dispatchThreadMutation: () =>
+          Effect.sync(() => {
+            mutationCalls += 1;
+          }),
+        dispatchMessage: () =>
+          Effect.sync(() => {
+            messageCalls += 1;
+          }),
+      });
+
+      const events = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+      const effects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
+      const wakeNotification = {
+        source: { kind: "monitor" },
+        outcome: "updated",
+        summary: "PR checks updated",
+      } satisfies OrchestrationV2Notification;
+
+      const result = yield* Effect.result(
+        handlers.dispatchPullRequestWatchSync(
+          {
+            type: "thread.pull-request-watch.sync",
+            commandId: "cmd-sync-stale" as CommandId,
+            threadId: "thread-1" as ThreadId,
+            host: "github.com",
+            repository: "owner/repo",
+            number: 42,
+            startedAt: "2026-01-01T00:00:00.000Z" as ThreadPullRequestWatch["startedAt"],
+            watch: makeWatch(),
+            wake: {
+              messageId: "msg-stale-wake" as MessageId,
+              text: "stale wake",
+              notification: wakeNotification,
+            },
+          },
+          events,
+          effects,
+        ),
+      );
+
+      expect(result._tag).toBe("Failure");
+      if (result._tag === "Failure") {
+        expect(result.failure).toBeInstanceOf(OrchestratorDispatchError);
+      }
+      expect(mutationCalls).toBe(0);
+      expect(messageCalls).toBe(0);
+      expect(yield* Ref.get(events)).toEqual([]);
+      expect(yield* Ref.get(effects)).toEqual([]);
+    }),
+  );
 });
