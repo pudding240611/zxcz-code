@@ -3,6 +3,8 @@ import {
   MessageId,
   type OrchestrationV2DomainEvent,
   type ProviderInstanceId,
+  type ProviderSessionId,
+  type ProviderThreadId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -13,10 +15,12 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -385,6 +389,7 @@ export const layerUpstreamHealthProbeFromSql = Layer.effect(
 const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
   thresholds: RunWatchdogThresholds = DEFAULT_RUN_WATCHDOG_THRESHOLDS,
 ) {
+  const layerScope = yield* Scope.Scope;
   const sql = yield* SqlClient.SqlClient;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const eventSink = yield* EventSink.EventSinkV2;
@@ -815,6 +820,124 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
     return true;
   });
 
+  const releaseStalledProviderSession = Effect.fn(
+    "LiveRunWatchdogService.releaseStalledProviderSession",
+  )(function* (input: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly providerSessionId: ProviderSessionId | null;
+    readonly providerThreadId: ProviderThreadId | null;
+    readonly throughRunOrdinal: number;
+    readonly detail: string;
+  }) {
+    if (Option.isNone(sessionsOpt) || input.providerSessionId === null) {
+      return;
+    }
+    const sessions = sessionsOpt.value;
+    const providerSessionId = input.providerSessionId;
+    const isLive = yield* sessions
+      .isLive(providerSessionId)
+      .pipe(
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          () => Effect.succeed(false),
+        ),
+      );
+    if (!isLive) {
+      return;
+    }
+
+    const detachSession = () =>
+      sessions
+        .detach({
+          providerSessionId,
+          threadId: input.threadId,
+          detail: input.detail,
+        })
+        .pipe(
+          Effect.timeoutOption(EXTERNAL_ACTION_TIMEOUT),
+          Effect.asVoid,
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("orchestration-v2.watchdog.session-detach-failed", {
+                threadId: input.threadId,
+                runId: input.runId,
+                providerSessionId,
+                cause: Cause.pretty(cause),
+              }),
+          ),
+        );
+
+    const others = yield* sessions
+      .otherWorkingThreads({
+        providerSessionId,
+        threadId: input.threadId,
+      })
+      .pipe(
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            Effect.logWarning("orchestration-v2.watchdog.other-working-threads-failed", {
+              threadId: input.threadId,
+              runId: input.runId,
+              providerSessionId,
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as([input.threadId] as ReadonlyArray<ThreadId>)),
+        ),
+      );
+    if (others.length > 0) {
+      yield* detachSession();
+      return;
+    }
+
+    const laterRunActive = projections.getThreadRecords(input.threadId, ["runs"]).pipe(
+      Effect.map(({ runs }) =>
+        runs.some(
+          (run) =>
+            run.ordinal > input.throughRunOrdinal &&
+            (run.status === "preparing" ||
+              run.status === "starting" ||
+              run.status === "running" ||
+              run.status === "waiting"),
+        ),
+      ),
+      Effect.orElseSucceed(() => false),
+    );
+
+    const ownProviderThreadIds = input.providerThreadId === null ? [] : [input.providerThreadId];
+    // Fork in layerScope so slow OS process-group teardown keeps running past the sweep bound.
+    const releaseFiber = yield* sessions
+      .releaseUnlessBusy({
+        providerSessionId,
+        ownProviderThreadIds,
+        throughRunOrdinal: input.throughRunOrdinal,
+        keepIf: laterRunActive,
+        reason: "runtime_error",
+        detail: input.detail,
+      })
+      .pipe(
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            Effect.logWarning("orchestration-v2.watchdog.session-release-failed", {
+              threadId: input.threadId,
+              runId: input.runId,
+              providerSessionId,
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as(false)),
+        ),
+        Effect.forkIn(layerScope),
+      );
+
+    const releasedOpt = yield* Fiber.join(releaseFiber).pipe(
+      Effect.timeoutOption(EXTERNAL_ACTION_TIMEOUT),
+    );
+    if (Option.isSome(releasedOpt) && !releasedOpt.value && !(yield* laterRunActive)) {
+      yield* detachSession();
+    }
+  });
+
   const terminalizeStalledRun = Effect.fn("LiveRunWatchdogService.terminalizeStalledRun")(
     function* (input: {
       readonly candidate: ProjectionStore.ProjectionLiveRunWatchdogCandidate;
@@ -1046,6 +1169,15 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
         loopCircuitTripped: input.loopCircuitTripped,
         detail,
         now: input.now,
+      });
+
+      yield* releaseStalledProviderSession({
+        threadId: input.candidate.threadId,
+        runId: storedRun.id,
+        providerSessionId: input.candidate.providerSessionId,
+        providerThreadId: storedRun.providerThreadId ?? input.candidate.providerThreadId,
+        throughRunOrdinal: storedRun.ordinal,
+        detail,
       });
 
       return true;
@@ -1361,10 +1493,10 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
   });
 });
 
-export const layer = Layer.effect(LiveRunWatchdogService, makeLiveRunWatchdog());
+export const layer = Layer.scoped(LiveRunWatchdogService, makeLiveRunWatchdog());
 
 export const layerWithThresholds = (thresholds: RunWatchdogThresholds) =>
-  Layer.effect(LiveRunWatchdogService, makeLiveRunWatchdog(thresholds));
+  Layer.scoped(LiveRunWatchdogService, makeLiveRunWatchdog(thresholds));
 
 export const layerWorker = Layer.effectDiscard(
   Effect.gen(function* () {
