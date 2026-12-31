@@ -993,4 +993,161 @@ describe("LiveRunWatchdogService", () => {
         assert.isFalse(ProjectionStore.hasLiveHumanWaitSync(syncThreadId));
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
+
+  it.effect(
+    "releases a dedicated stalled provider session on Tier 3 terminalization and falls back to detach if shared",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME_ISO));
+        yield* runMigrations();
+
+        const threadDedicated = ThreadId.make("thread-wd-release-dedicated");
+        const runDedicated = RunId.make("run-wd-release-dedicated");
+        const sessionDedicated = ProviderSessionId.make("ps-wd-release-dedicated");
+        const pThreadDedicated = ProviderThreadId.make("pt-wd-release-dedicated");
+
+        const threadShared = ThreadId.make("thread-wd-release-shared");
+        const runShared = RunId.make("run-wd-release-shared");
+        const sessionShared = ProviderSessionId.make("ps-wd-release-shared");
+        const pThreadShared = ProviderThreadId.make("pt-wd-release-shared");
+
+        const threadBusyFallback = ThreadId.make("thread-wd-release-busy");
+        const runBusyFallback = RunId.make("run-wd-release-busy");
+        const sessionBusyFallback = ProviderSessionId.make("ps-wd-release-busy");
+        const pThreadBusyFallback = ProviderThreadId.make("pt-wd-release-busy");
+
+        yield* seedRunningThread({
+          threadId: threadDedicated,
+          runId: runDedicated,
+          attemptId: RunAttemptId.make("att-wd-release-dedicated"),
+          providerSessionId: sessionDedicated,
+          providerThreadId: pThreadDedicated,
+          providerTurnId: ProviderTurnId.make("pturn-wd-release-dedicated"),
+          startedAtIso: BASE_TIME_ISO,
+        });
+        yield* seedRunningThread({
+          threadId: threadShared,
+          runId: runShared,
+          attemptId: RunAttemptId.make("att-wd-release-shared"),
+          providerSessionId: sessionShared,
+          providerThreadId: pThreadShared,
+          providerTurnId: ProviderTurnId.make("pturn-wd-release-shared"),
+          startedAtIso: BASE_TIME_ISO,
+        });
+        yield* seedRunningThread({
+          threadId: threadBusyFallback,
+          runId: runBusyFallback,
+          attemptId: RunAttemptId.make("att-wd-release-busy"),
+          providerSessionId: sessionBusyFallback,
+          providerThreadId: pThreadBusyFallback,
+          providerTurnId: ProviderTurnId.make("pturn-wd-release-busy"),
+          startedAtIso: BASE_TIME_ISO,
+        });
+
+        const releasedCalls = yield* Ref.make<
+          Array<{
+            readonly providerSessionId: ProviderSessionId;
+            readonly ownProviderThreadIds: ReadonlyArray<ProviderThreadId>;
+            readonly throughRunOrdinal: number;
+            readonly reason: string;
+          }>
+        >([]);
+        const detachedCalls = yield* Ref.make<
+          Array<{
+            readonly providerSessionId: ProviderSessionId;
+            readonly threadId: ThreadId;
+          }>
+        >([]);
+
+        const layer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+          Layer.provide(ProjectionStore.layer),
+          Layer.provide(
+            Layer.mock(EventSink.EventSinkV2)({
+              writeWithEffects: (input) =>
+                Effect.gen(function* () {
+                  const allowed = input.onlyIf === undefined ? true : yield* input.onlyIf;
+                  if (!allowed) return [];
+                  return input.events.map((event) => ({ sequence: 1, event })) as never;
+                }),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+              get: () => Effect.succeedNone,
+              isLive: () => Effect.succeed(true),
+              otherWorkingThreads: ({ providerSessionId }) =>
+                providerSessionId === sessionShared
+                  ? Effect.succeed([ThreadId.make("thread-wd-sibling")])
+                  : Effect.succeed([]),
+              releaseUnlessBusy: (input) =>
+                Ref.update(releasedCalls, (curr) => [
+                  ...curr,
+                  {
+                    providerSessionId: input.providerSessionId,
+                    ownProviderThreadIds: input.ownProviderThreadIds,
+                    throughRunOrdinal: input.throughRunOrdinal,
+                    reason: input.reason,
+                  },
+                ]).pipe(Effect.as(input.providerSessionId !== sessionBusyFallback)),
+              detach: (input) =>
+                Ref.update(detachedCalls, (curr) => [
+                  ...curr,
+                  {
+                    providerSessionId: input.providerSessionId,
+                    threadId: input.threadId,
+                  },
+                ]),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({
+              interruptAndAwaitTerminal: () => Effect.void,
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+          yield* TestClock.adjust("120 seconds");
+          yield* watchdog.sweep;
+          yield* TestClock.adjust("30 seconds");
+          yield* watchdog.sweep;
+          yield* TestClock.adjust("15 seconds");
+          const s3 = yield* watchdog.sweep;
+          assert.strictEqual(s3.stalledTerminalized, 3);
+
+          const releases = (yield* Ref.get(releasedCalls)).toSorted((a, b) =>
+            a.providerSessionId.localeCompare(b.providerSessionId),
+          );
+          const detaches = (yield* Ref.get(detachedCalls)).toSorted((a, b) =>
+            a.providerSessionId.localeCompare(b.providerSessionId),
+          );
+
+          assert.deepStrictEqual(releases, [
+            {
+              providerSessionId: sessionBusyFallback,
+              ownProviderThreadIds: [pThreadBusyFallback],
+              throughRunOrdinal: 1,
+              reason: "runtime_error",
+            },
+            {
+              providerSessionId: sessionDedicated,
+              ownProviderThreadIds: [pThreadDedicated],
+              throughRunOrdinal: 1,
+              reason: "runtime_error",
+            },
+          ]);
+          assert.deepStrictEqual(detaches, [
+            {
+              providerSessionId: sessionBusyFallback,
+              threadId: threadBusyFallback,
+            },
+            {
+              providerSessionId: sessionShared,
+              threadId: threadShared,
+            },
+          ]);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
 });
