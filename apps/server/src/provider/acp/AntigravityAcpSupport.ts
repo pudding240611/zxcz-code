@@ -34,7 +34,7 @@ import {
   type AcpRuntimePolicy,
 } from "@t3tools/provider-acp/server/clientPolicy";
 import type { AcpSessionModeState } from "@t3tools/provider-acp/server/runtimeModel";
-import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
+import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/zxczMcpToolPresentation";
 import { neutralizeAttachmentFilename } from "../../assets/attachmentPrivacy.ts";
 import { canSafelyStripMediaMime, stripMediaMetadata } from "../../assets/mediaMetadata.ts";
 import { TOOL_CALL, TOOL_SEARCH } from "../../mcp/McpToolExposure.ts";

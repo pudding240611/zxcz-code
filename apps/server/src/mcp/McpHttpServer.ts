@@ -73,7 +73,7 @@ import {
 import {
   resolveLegacyT3ToolAlias,
   resolveT3McpToolId,
-} from "@t3tools/shared/t3McpToolPresentation";
+} from "@t3tools/shared/zxczMcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
   MCP_TOOL_EXPOSURE_HEADER,

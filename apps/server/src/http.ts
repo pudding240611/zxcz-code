@@ -4,6 +4,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
+  ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import {
@@ -479,6 +480,23 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
       Effect.fn("environment.metadata.descriptor")(function* (args) {
         yield* annotateEnvironmentRequest(args.endpoint.name);
         return yield* serverEnvironment.getDescriptor;
+      }, traceRelayRequest),
+    );
+  }),
+);
+
+// Canonical zxcz discovery endpoint; shares ExecutionEnvironmentDescriptor contract encoding
+// with the legacy `/.well-known/t3/environment` endpoint mounted via `EnvironmentHttpApi`.
+export const layerCanonicalEnvironmentDescriptorRoute = Layer.unwrap(
+  Effect.gen(function* () {
+    const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+    return HttpRouter.add(
+      "GET",
+      "/.well-known/zxcz/environment",
+      Effect.fn("environment.metadata.canonicalDescriptor")(function* () {
+        yield* annotateEnvironmentRequest("descriptor");
+        const descriptor = yield* serverEnvironment.getDescriptor;
+        return yield* HttpServerResponse.schemaJson(ExecutionEnvironmentDescriptor)(descriptor);
       }, traceRelayRequest),
     );
   }),
