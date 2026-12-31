@@ -500,4 +500,62 @@ describe("SettingsProviderAccountsRouteScreen", () => {
       ),
     ).toHaveLength(0);
   });
+
+  it("displays Antigravity Google account email with tap-to-reveal when signed in and when re-auth is required", () => {
+    const onlineTarget = makeOnlineTarget(envOnline, "Online Workstation");
+    const antigravitySignedIn: ServerProvider = {
+      ...makeProvider(ProviderInstanceId.make("antigravity"), "Antigravity"),
+      driver: ProviderDriverKind.make("antigravity"),
+      status: "ready",
+      auth: {
+        status: "authenticated",
+        type: "oauth-personal",
+        label: "Google account",
+        email: "alice@gmail.com",
+      },
+      setup: { canAuthenticate: true, canInstall: false },
+    };
+    mocks.availableTargets = [onlineTarget];
+    mocks.selectedTargets = [onlineTarget];
+    mocks.allEnvironments = [onlineTarget];
+    mocks.providersByEnvironment = new Map([[envOnline, [antigravitySignedIn]]]);
+
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+
+    act(() => root.render(<SettingsProviderAccountsRouteScreen />));
+    expect(container.textContent).toContain("••••••@••••••");
+    expect(container.textContent).not.toContain("alice@gmail.com");
+
+    const revealButton = [...container.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("••••••@••••••"),
+    );
+    expect(revealButton).toBeDefined();
+    act(() => revealButton!.click());
+    expect(container.textContent).toContain("alice@gmail.com");
+
+    mocks.providersByEnvironment = new Map([
+      [
+        envOnline,
+        [
+          {
+            ...antigravitySignedIn,
+            status: "error",
+            auth: {
+              status: "unauthenticated",
+              type: "oauth-personal",
+              label: "Google account",
+              email: "alice@gmail.com",
+            },
+            message:
+              "Antigravity authentication expired or was revoked. Re-authenticate to refresh credentials.",
+          },
+        ],
+      ],
+    ]);
+    act(() => root.render(<SettingsProviderAccountsRouteScreen />));
+    expect(container.textContent).toContain("Re-authentication required");
+    expect(container.textContent).toContain("alice@gmail.com");
+  });
 });
