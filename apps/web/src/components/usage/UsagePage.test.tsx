@@ -97,4 +97,26 @@ describe("UsageTotals", () => {
     expect(metricDefinitions(html, "Cache hit rate")).toEqual(["—"]);
     expect(html).not.toContain("NaN");
   });
+
+  it("renders an em dash placeholder when either input token count is negative", () => {
+    for (const counts of [
+      { cachedInputTokens: -1, uncachedInputTokens: 2 },
+      { cachedInputTokens: 2, uncachedInputTokens: -1 },
+    ]) {
+      const html = renderToStaticMarkup(
+        <GTProvider locale="en" translations={{}}>
+          <UsageTotals
+            merged={{
+              ...baseTotals,
+              ...counts,
+            }}
+            loading={false}
+          />
+        </GTProvider>,
+      );
+
+      expect(metricDefinitions(html, "Cache hit rate")).toEqual(["—"]);
+      expect(html).not.toContain("NaN");
+    }
+  });
 });

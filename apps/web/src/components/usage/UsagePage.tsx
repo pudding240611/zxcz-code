@@ -1119,8 +1119,16 @@ function figureClass(loading: boolean) {
 const EMPTY_METRIC_VALUE = "—";
 
 function formatCacheHitRate(cachedInputTokens: number, uncachedInputTokens: number): string {
+  if (
+    !Number.isFinite(cachedInputTokens) ||
+    !Number.isFinite(uncachedInputTokens) ||
+    cachedInputTokens < 0 ||
+    uncachedInputTokens < 0
+  ) {
+    return EMPTY_METRIC_VALUE;
+  }
   const totalInputTokens = cachedInputTokens + uncachedInputTokens;
-  if (!Number.isFinite(totalInputTokens) || totalInputTokens <= 0) {
+  if (totalInputTokens <= 0) {
     return EMPTY_METRIC_VALUE;
   }
   const share = Math.max(0, Math.min(1, cachedInputTokens / totalInputTokens));
