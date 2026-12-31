@@ -3960,7 +3960,9 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
           const softObs = snap.accounts.find((a) => a.slotId === "codex#1");
           assert.includeMembers([...(linkedObs?.skipReasons ?? [])], ["quota_exhausted"]);
           assert.deepEqual(linkedObs?.fiveHourWindow, { remainingPercent: 0, resetsAt });
-          assert.notInclude([...(softObs?.skipReasons ?? [])], "soft_threshold_handoff");
+          // Same-model multi-account handoff is smart-default enabled even when both
+          // autoResumeLimitedThreads and modelOrchestration.enabled are false.
+          assert.includeMembers([...(softObs?.skipReasons ?? [])], ["soft_threshold_handoff"]);
         }).pipe(Effect.provide(disabledFailoverLayer));
 
         // 2. When all configured projects disable the sole peer (and global orchestration does not
@@ -4090,6 +4092,209 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
           const softObs = snap.accounts.find((a) => a.slotId === "codex#1");
           assert.includeMembers([...(softObs?.skipReasons ?? [])], ["soft_threshold_handoff"]);
         }).pipe(Effect.provide(multiProjectLayer));
+      }),
+  );
+
+  it.effect(
+    "resolves distinct account identities across Codex, Claude, and Antigravity pools and respects disallowedDrivers",
+    () =>
+      Effect.gen(function* () {
+        const codexDriver = ProviderDriverKind.make("codex");
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+        const agyDriver = ProviderDriverKind.make("antigravity");
+        const resetIso = DateTime.formatIso(DateTime.makeUnsafe(NOW + 5 * 3_600_000));
+
+        // 1. Empty/whitespace shadowHomePath must not collapse distinct instances onto `${driver}:home:`.
+        const emptyShadowA = {
+          ...makeProvider({
+            id: "codex_empty_a",
+            driver: codexDriver,
+            models: [
+              { slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null },
+            ],
+          }),
+          runtimePaths: { homePath: "   ", shadowHomePath: "" },
+        };
+        const emptyShadowB = {
+          ...makeProvider({
+            id: "codex_empty_b",
+            driver: codexDriver,
+            models: [
+              { slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null },
+            ],
+          }),
+          runtimePaths: { homePath: "", shadowHomePath: "  " },
+        };
+        const idEmptyA = QuotaRoutingService.resolveProviderAccountIdentity(emptyShadowA, []);
+        const idEmptyB = QuotaRoutingService.resolveProviderAccountIdentity(emptyShadowB, []);
+        assert.notEqual(idEmptyA.key, idEmptyB.key);
+
+        // 2. Distinct Antigravity accounts (antigravity, antigravity_a2, antigravity_agy3..6)
+        // stay distinct across email / fingerprint / profileId, while same-email aliases collide.
+        const agyAccounts = [
+          makeProvider({
+            id: "antigravity",
+            driver: agyDriver,
+            email: "acct1@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 100, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_a2",
+            driver: agyDriver,
+            email: "acct1@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 10, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_agy3",
+            driver: agyDriver,
+            fingerprint: "fp-agy3",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 15, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_agy4",
+            driver: agyDriver,
+            profileId: "agy-4-profile",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 25, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_agy5",
+            driver: agyDriver,
+            email: "acct5@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 30, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_agy6",
+            driver: agyDriver,
+            email: "acct6@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 35, resetsAt: resetIso },
+            ],
+          }),
+        ];
+        const claudeA = makeProvider({
+          id: "claudeAgent",
+          driver: claudeDriver,
+          email: "shared@example.com",
+          workspaceId: "org-1",
+          models: [opusModel],
+          windows: [
+            { id: "five_hour", kind: "session", label: "5h", usedPercent: 100, resetsAt: resetIso },
+          ],
+        });
+        const claudeB = makeProvider({
+          id: "claudeAgent_2",
+          driver: claudeDriver,
+          email: "shared@example.com",
+          workspaceId: "org-2",
+          models: [opusModel],
+          windows: [
+            { id: "five_hour", kind: "session", label: "5h", usedPercent: 20, resetsAt: resetIso },
+          ],
+        });
+
+        // Same email + different workspaceId must remain distinct.
+        assert.notEqual(
+          QuotaRoutingService.resolveProviderAccountIdentity(claudeA, []).key,
+          QuotaRoutingService.resolveProviderAccountIdentity(claudeB, []).key,
+        );
+
+        const allProviders = [...agyAccounts, claudeA, claudeB];
+        const allIds = allProviders.map((p) => p.instanceId);
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(allProviders),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest({
+                providerInstances: Object.fromEntries(
+                  allProviders.map((p) => [p.instanceId, { driver: p.driver, enabled: true }]),
+                ),
+              }),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed(allIds),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          // 5 distinct Antigravity accounts (antigravity + antigravity_a2 share acct1@example.com) + 2 distinct Claude orgs.
+          assert.isTrue(
+            yield* router.hasSameModelMultiAccountPool({
+              model: "claude-opus-5-5",
+              projectId: null,
+              driverKind: agyDriver,
+            }),
+          );
+          assert.isTrue(
+            yield* router.hasSameModelMultiAccountPool({
+              model: "claude-opus-5-5",
+              projectId: null,
+              driverKind: claudeDriver,
+            }),
+          );
+          // Only antigravity + its same-email alias antigravity_a2 do NOT form a multi-account pool.
+          assert.isFalse(
+            yield* router.hasSameModelMultiAccountPool({
+              model: "claude-opus-5-5",
+              projectId: null,
+              providers: [agyAccounts[0]!, agyAccounts[1]!],
+            }),
+          );
+          // excludeSameAccountAsInstanceId skips antigravity_a2 (same email) and picks antigravity_agy3..6.
+          const routedAgy = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            driverKind: agyDriver,
+            projectId: null,
+            excludeInstanceIds: new Set([ProviderInstanceId.make("antigravity")]),
+            excludeSameAccountAsInstanceId: ProviderInstanceId.make("antigravity"),
+            nowMs: NOW,
+          });
+          assert.isTrue(Option.isSome(routedAgy));
+          if (Option.isSome(routedAgy)) {
+            assert.notEqual(
+              routedAgy.value.modelSelection.instanceId,
+              ProviderInstanceId.make("antigravity_a2"),
+            );
+            assert.equal(
+              routedAgy.value.modelSelection.instanceId,
+              ProviderInstanceId.make("antigravity_agy3"),
+            );
+          }
+          // disallowedDrivers blocks antigravity completely, leaving only claudeAgent_2.
+          const routedFiltered = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            projectId: null,
+            disallowedDrivers: [agyDriver],
+            nowMs: NOW,
+          });
+          assert.isTrue(Option.isSome(routedFiltered));
+          if (Option.isSome(routedFiltered)) {
+            assert.equal(
+              routedFiltered.value.modelSelection.instanceId,
+              ProviderInstanceId.make("claudeAgent_2"),
+            );
+          }
+        }).pipe(Effect.provide(layer));
       }),
   );
 });

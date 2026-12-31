@@ -142,6 +142,17 @@ describe("QuotaFailoverWorker helpers", () => {
         autoFailoverEnabled: false,
       }),
     );
+    assert.isTrue(
+      QuotaFailoverWorker.shouldAttemptQuotaFailover({
+        failedRun: run,
+        failure: usageLimitFailure,
+        runs: [run],
+        thread,
+        isBalanceRelay: false,
+        autoFailoverEnabled: false,
+        sameModelAccountFailover: true,
+      }),
+    );
     assert.isFalse(
       QuotaFailoverWorker.shouldAttemptQuotaFailover({
         failedRun: run,
@@ -218,6 +229,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
                   } as never),
               }),
               ServerSettings.layerTest({
+                autoResumeLimitedThreads: true,
                 modelOrchestration: {
                   enabled: true,
                   autoAdaptEffort: true,
@@ -600,6 +612,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             list: () => Effect.succeed([aPro]),
           }),
           ServerSettings.layerTest({
+            autoResumeLimitedThreads: true,
             modelOrchestration: {
               enabled: true,
               autoAdaptEffort: true,
@@ -1136,6 +1149,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
                   ) as never,
               }),
               ServerSettings.layerTest({
+                autoResumeLimitedThreads: true,
                 modelOrchestration: {
                   enabled: true,
                   autoAdaptEffort: true,
@@ -1173,7 +1187,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             assert.include(first.text, "Structured Handoff Checkpoint:");
           }
 
-          // After another 15s, Thread A retries on the SAME account (aPro) without recording a quota cooldown.
+          // After another 15s, Thread A retries on the SAME account (aPro) after recording a short 429 cooldown.
           yield* TestClock.adjust("15 seconds");
           const second = yield* Queue.take(dispatched);
           assert.equal(second.type, "message.dispatch");
@@ -1182,7 +1196,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             assert.equal(second.modelSelection?.instanceId, aPro);
             assert.include(second.text, "Rate limit lifted");
           }
-          assert.equal(yield* Ref.get(recordFailureCalls), 1);
+          assert.equal(yield* Ref.get(recordFailureCalls), 2);
         }).pipe(Effect.provide(layer));
       }),
   );
@@ -1741,6 +1755,180 @@ describe("QuotaFailoverWorker reactive flow", () => {
           yield* TestClock.adjust("10 seconds");
           assert.equal(yield* Queue.size(dispatched), 0);
         }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "hot-switches healthy same-model accounts by default across Codex, Claude, and Antigravity even when autoResumeLimitedThreads and modelOrchestration are both disabled",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(now));
+        const nowIso = DateTime.formatIso(now);
+        const resetIso = DateTime.formatIso(DateTime.add(now, { hours: 5 }));
+
+        const cases = [
+          {
+            driver: ProviderDriverKind.make("codex"),
+            fromId: ProviderInstanceId.make("codex"),
+            toId: ProviderInstanceId.make("codex_2"),
+            model: "gpt-6.2-sol",
+            windowId: "primary",
+          },
+          {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            fromId: ProviderInstanceId.make("claudeAgent"),
+            toId: ProviderInstanceId.make("claudeAgent_2"),
+            model: "claude-opus-5-5",
+            windowId: "five_hour",
+          },
+          {
+            driver: ProviderDriverKind.make("antigravity"),
+            fromId: ProviderInstanceId.make("antigravity"),
+            toId: ProviderInstanceId.make("antigravity_agy3"),
+            model: "claude-opus-5-5",
+            windowId: "3p-5h",
+          },
+        ] as const;
+
+        for (const testCase of cases) {
+          const events = yield* Queue.unbounded<unknown>();
+          const dispatched =
+            yield* Queue.unbounded<
+              Orchestrator.OrchestratorV2["Service"]["dispatch"] extends (c: infer C) => unknown
+                ? C
+                : never
+            >();
+          const providers: ReadonlyArray<ServerProvider> = [
+            {
+              instanceId: testCase.fromId,
+              driver: testCase.driver,
+              enabled: true,
+              installed: true,
+              version: "1.0.0",
+              status: "ready",
+              auth: { status: "authenticated", email: `${testCase.fromId}@example.com` },
+              checkedAt: nowIso,
+              models: [
+                { slug: testCase.model, name: testCase.model, isCustom: false, capabilities: null },
+              ],
+              slashCommands: [],
+              skills: [],
+              usageLimits: {
+                checkedAt: nowIso,
+                windows: [
+                  {
+                    id: testCase.windowId,
+                    kind: "session",
+                    label: "5h",
+                    usedPercent: 100,
+                    resetsAt: resetIso,
+                  },
+                ],
+              },
+            },
+            {
+              instanceId: testCase.toId,
+              driver: testCase.driver,
+              enabled: true,
+              installed: true,
+              version: "1.0.0",
+              status: "ready",
+              auth: { status: "authenticated", email: `${testCase.toId}@example.com` },
+              checkedAt: nowIso,
+              models: [
+                { slug: testCase.model, name: testCase.model, isCustom: false, capabilities: null },
+              ],
+              slashCommands: [],
+              skills: [],
+              usageLimits: {
+                checkedAt: nowIso,
+                windows: [
+                  {
+                    id: testCase.windowId,
+                    kind: "session",
+                    label: "5h",
+                    usedPercent: 15,
+                    resetsAt: resetIso,
+                  },
+                ],
+              },
+            },
+          ];
+          const failedRun = makeRun({
+            id: RunId.make(`run:default-hot:${testCase.driver}`),
+            providerInstanceId: testCase.fromId,
+            modelSelection: { instanceId: testCase.fromId, model: testCase.model },
+          });
+          const baseDeps = Layer.mergeAll(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(providers),
+            }),
+            Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+              list: () => Effect.succeed([testCase.fromId, testCase.toId]),
+            }),
+            ServerSettings.layerTest({
+              autoResumeLimitedThreads: false,
+              modelOrchestration: {
+                enabled: false,
+                autoAdaptEffort: false,
+                primaryOrchestrator: null,
+                roleBindings: {},
+              },
+              providerInstances: {
+                [testCase.fromId]: { driver: testCase.driver, enabled: true },
+                [testCase.toId]: { driver: testCase.driver, enabled: true },
+              },
+            }),
+          );
+          const layer = QuotaFailoverWorker.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(Orchestrator.OrchestratorV2)({
+                  streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+                  dispatch: (command) =>
+                    Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+                }),
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadRecords: () =>
+                    Effect.succeed({
+                      thread: makeThread({
+                        providerInstanceId: testCase.fromId,
+                        modelSelection: { instanceId: testCase.fromId, model: testCase.model },
+                      }),
+                      runs: [failedRun],
+                      runtimeRequests: [],
+                      providerThreads: [],
+                      turnItems: [
+                        {
+                          type: "error",
+                          status: "failed",
+                          runId: failedRun.id,
+                          nodeId: failedRun.rootNodeId,
+                          ordinal: 1,
+                          updatedAt: now,
+                          id: `item:err:${testCase.driver}`,
+                          failure: usageLimitFailure,
+                        },
+                      ],
+                    } as never),
+                }),
+                QuotaRoutingService.layer.pipe(Layer.provide(baseDeps)),
+                baseDeps,
+              ),
+            ),
+          );
+          yield* Effect.gen(function* () {
+            yield* Queue.offer(events, { type: "run.updated", threadId, payload: failedRun });
+            yield* TestClock.adjust("4 seconds");
+            const cmd = yield* Queue.take(dispatched);
+            assert.equal(cmd.type, "message.dispatch");
+            if (cmd.type === "message.dispatch") {
+              assert.equal(cmd.modelSelection?.instanceId, testCase.toId);
+              assert.equal(cmd.modelSelection?.model, testCase.model);
+            }
+          }).pipe(Effect.provide(layer));
+        }
       }),
   );
 });

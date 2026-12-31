@@ -5,6 +5,7 @@ import {
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
+  type ProviderDriverKind,
   type ProviderInstanceId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -63,6 +64,7 @@ interface FailoverEligibilityContext {
   readonly thread: OrchestrationV2AppThread;
   readonly isBalanceRelay: boolean;
   readonly autoFailoverEnabled: boolean;
+  readonly sameModelAccountFailover?: boolean | undefined;
 }
 
 function computeNaturalFailoverJitterMs(
@@ -83,7 +85,15 @@ function computeNaturalFailoverJitterMs(
 }
 
 export function shouldAttemptQuotaFailover(input: FailoverEligibilityContext): boolean {
-  const { failedRun, failure, runs, thread, isBalanceRelay, autoFailoverEnabled } = input;
+  const {
+    failedRun,
+    failure,
+    runs,
+    thread,
+    isBalanceRelay,
+    autoFailoverEnabled,
+    sameModelAccountFailover,
+  } = input;
   if (failedRun.status !== "failed") return false;
   if (latestExecutedRun(runs)?.id !== failedRun.id) return false;
   const classification = classifyProviderFailureForRouting(failure, { isBalanceRelay });
@@ -93,7 +103,7 @@ export function shouldAttemptQuotaFailover(input: FailoverEligibilityContext): b
     classification.kind === "auth_revoked" ||
     classification.kind === "transient_server_error";
   if (!eligibleFailure) return false;
-  if (!autoFailoverEnabled) return false;
+  if (!autoFailoverEnabled && sameModelAccountFailover !== true) return false;
   if (thread.limitRecovery?.cancelled === true) return false;
   if (runs.some((candidate) => candidate.status === "queued")) return false;
   return true;
@@ -295,27 +305,33 @@ export const layer = Layer.effectDiscard(
           )
         : Effect.void;
 
-    const isRemoteWorkspace = Effect.fnUntraced(function* (
+    const resolveWorkspaceRoutingContext = Effect.fnUntraced(function* (
       threadId: OrchestrationV2AppThread["id"],
       thread: OrchestrationV2AppThread,
-    ) {
-      if (
-        Option.isSome(mcpSessionRegistryOption) &&
-        mcpSessionRegistryOption.value.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
-        mcpSessionRegistryOption.value.remoteRoutes.isKnownRemote(threadId)
-      ) {
-        return true;
-      }
-      if (RemoteBinding.isRemotePlaceholderPath(thread.worktreePath)) return true;
+    ): Effect.fn.Return<{
+      readonly remoteWorkspace: boolean;
+      readonly disallowedDrivers: ReadonlyArray<ProviderDriverKind>;
+    }> {
+      let remoteWorkspace =
+        (Option.isSome(mcpSessionRegistryOption) &&
+          mcpSessionRegistryOption.value.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+          mcpSessionRegistryOption.value.remoteRoutes.isKnownRemote(threadId)) ||
+        RemoteBinding.isRemotePlaceholderPath(thread.worktreePath);
       let projectCwd: string | undefined;
       if (Option.isSome(projectServiceOption)) {
         const project = yield* projectServiceOption.value
           .getById(thread.projectId, { includeDeleted: true })
           .pipe(Effect.option);
-        if (Option.isNone(project)) return true;
-        projectCwd = Option.getOrUndefined(project.value)?.workspaceRoot;
-        if (RemoteBinding.isRemotePlaceholderPath(projectCwd)) return true;
+        if (Option.isNone(project)) {
+          remoteWorkspace = true;
+        } else {
+          projectCwd = Option.getOrUndefined(project.value)?.workspaceRoot;
+          if (RemoteBinding.isRemotePlaceholderPath(projectCwd)) {
+            remoteWorkspace = true;
+          }
+        }
       }
+      let disallowedDrivers: ReadonlyArray<ProviderDriverKind> = [];
       if (
         Option.isSome(serverConfigOption) &&
         Option.isSome(fsOption) &&
@@ -327,15 +343,26 @@ export const layer = Layer.effectDiscard(
           Effect.provideService(Path.Path, pathOption.value),
           Effect.option,
         );
-        if (Option.isNone(bindings)) return true;
-        return RemoteBinding.isRemoteProjectOrPlaceholder(
-          bindings.value,
-          thread.projectId,
-          projectCwd,
-          thread.worktreePath,
-        );
+        if (Option.isNone(bindings)) {
+          remoteWorkspace = true;
+        } else {
+          disallowedDrivers = RemoteBinding.extractBindingDisallowedProviders(
+            bindings.value,
+            thread.projectId,
+          );
+          if (
+            RemoteBinding.isRemoteProjectOrPlaceholder(
+              bindings.value,
+              thread.projectId,
+              projectCwd,
+              thread.worktreePath,
+            )
+          ) {
+            remoteWorkspace = true;
+          }
+        }
       }
-      return false;
+      return { remoteWorkspace, disallowedDrivers };
     });
 
     const handleCompletedRun = Effect.fn("QuotaFailoverWorker.handleCompletedRun")(function* (
@@ -399,13 +426,32 @@ export const layer = Layer.effectDiscard(
       }
 
       const settings = yield* serverSettings.getSettings;
-      const autoFailoverEnabled =
+      const { remoteWorkspace, disallowedDrivers } = yield* resolveWorkspaceRoutingContext(
+        threadId,
+        projection.thread,
+      );
+      const autoResumeEnabled =
         resolveProjectAutoResumeLimitedThreads(
           settings,
           projection.thread.projectId,
           serverSettings.managedPolicy,
         ) || settings.modelOrchestration.enabled;
-      if (!autoFailoverEnabled) return;
+      const sameModelAccountFailover = yield* callQuotaMethod(
+        () =>
+          typeof quotaRouting.hasSameModelMultiAccountPool === "function"
+            ? quotaRouting.hasSameModelMultiAccountPool({
+                model: completedRun.modelSelection.model,
+                projectId: projection.thread.projectId,
+                runtimeMode: projection.thread.runtimeMode,
+                remoteWorkspace,
+                disallowedDrivers,
+                driverKind: currentProvider.driver,
+                settings,
+              })
+            : Effect.succeed(false),
+        false,
+      );
+      if (!autoResumeEnabled && !sameModelAccountFailover) return;
 
       const sources = Option.isSome(usageLimitSourcesOption)
         ? yield* usageLimitSourcesOption.value.current.pipe(
@@ -419,7 +465,6 @@ export const layer = Layer.effectDiscard(
       const excludeAccountKeys = new Set<string>(
         currentIdentity.kind === "single" ? [currentIdentity.key] : [],
       );
-      const remoteWorkspace = yield* isRemoteWorkspace(threadId, projection.thread);
       // Scan all healthy same-model/same-bucket native candidates until finding one with plentiful (<80%) headroom.
       const warmExcludedInstances = new Set<ProviderInstanceId>([instanceId]);
       let chosenWarmSelection: OrchestrationV2Run["modelSelection"] | undefined;
@@ -432,6 +477,7 @@ export const layer = Layer.effectDiscard(
           projectId: projection.thread.projectId,
           runtimeMode: projection.thread.runtimeMode,
           remoteWorkspace,
+          disallowedDrivers,
           allowBalanceRelay: false,
           excludeInstanceIds: warmExcludedInstances,
           excludeAccountKeys,
@@ -480,7 +526,9 @@ export const layer = Layer.effectDiscard(
           commandId: switchCommandId,
           threadId,
           modelSelection: chosenWarmSelection,
-        })
+          expectedModelSelection: completedRun.modelSelection,
+          expectedLatestRunId: completedRun.id,
+        } as Parameters<typeof orchestrator.dispatch>[0])
         .pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("quota-failover.warm-boundary-switch-failed", {
@@ -549,12 +597,30 @@ export const layer = Layer.effectDiscard(
           ? DateTime.toEpochMillis(failedRun.startedAt)
           : DateTime.toEpochMillis(failedRun.requestedAt);
 
-        const autoFailoverEnabled =
-          resolveProjectAutoResumeLimitedThreads(
-            settings,
-            projection.thread.projectId,
-            serverSettings.managedPolicy,
-          ) || settings.modelOrchestration.enabled;
+        const { remoteWorkspace, disallowedDrivers } = yield* resolveWorkspaceRoutingContext(
+          threadId,
+          projection.thread,
+        );
+        const autoResumeEnabled = resolveProjectAutoResumeLimitedThreads(
+          settings,
+          projection.thread.projectId,
+          serverSettings.managedPolicy,
+        );
+        const sameModelAccountFailover = yield* callQuotaMethod(
+          () =>
+            typeof quotaRouting.hasSameModelMultiAccountPool === "function"
+              ? quotaRouting.hasSameModelMultiAccountPool({
+                  model: failedRun.modelSelection.model,
+                  projectId: projection.thread.projectId,
+                  runtimeMode: projection.thread.runtimeMode,
+                  remoteWorkspace,
+                  disallowedDrivers,
+                  settings,
+                })
+              : Effect.succeed(false),
+          false,
+        );
+        const autoFailoverEnabled = autoResumeEnabled || sameModelAccountFailover;
 
         const canStillResumeAfterSleep = Effect.fnUntraced(function* () {
           const latest = yield* projections
@@ -578,8 +644,25 @@ export const layer = Layer.effectDiscard(
           turnItems: projection.turnItems,
         }).turnItems;
 
-        // 1. Burst 429 (Retry-After <= 60s, not a 5h/7d window): wait in place to preserve Prompt Cache.
+        // 1. Burst 429 (Retry-After <= 60s, not a 5h/7d window): record a short cooldown for new
+        // allocations so other threads don't pile onto the 429 account, while retrying in place up to
+        // MAX_BURST_RETRIES_PER_RUN; once exhausted, fall through to sibling failover if available.
         if (classification.kind === "burst_rate_limit") {
+          const burstCooldownUntilIso = DateTime.formatIso(
+            DateTime.makeUnsafe(nowMs + classification.retryAfterMs),
+          );
+          yield* callQuotaMethod(
+            () =>
+              quotaRouting.recordFailure({
+                instanceId: failedRun.providerInstanceId,
+                model: failedRun.modelSelection.model,
+                resetAt: burstCooldownUntilIso,
+                failedAtMs: nowMs,
+                startedAtMs,
+                failureKind: "quota",
+              }),
+            undefined,
+          );
           const canAttempt =
             shouldAttemptQuotaFailover({
               failedRun,
@@ -597,41 +680,43 @@ export const layer = Layer.effectDiscard(
             burstRetryCountByRootRun.get(rootRunId) ?? 0,
             burstLineage.sameAccountBurstRetries,
           );
-          if (!canAttempt || burstRetries >= MAX_BURST_RETRIES_PER_RUN) return;
-          const nextBurstRetry = Math.max(
-            incrementBoundedCounter(burstRetryCountByRootRun, rootRunId),
-            burstRetries + 1,
-          );
-          const jitterMs = computeNaturalFailoverJitterMs(threadId, failedRun.id, 100, 500);
-          yield* Effect.sleep(`${classification.retryAfterMs + jitterMs} millis`);
-          const latestProjection = yield* canStillResumeAfterSleep();
-          if (latestProjection === null) return;
-          const id = `burst-retry:${threadId}:${failedRun.id}:${nextBurstRetry}`;
-          yield* orchestrator
-            .dispatch({
-              type: "message.dispatch",
-              commandId: CommandId.make(id),
-              messageId: MessageId.make(id),
-              threadId,
-              ...(failedRun.taskRole === undefined ? {} : { taskRole: failedRun.taskRole }),
-              ...(failure.class === "usage_limit" ? { quotaFailoverOfRunId: failedRun.id } : {}),
-              modelSelection: failedRun.modelSelection,
-              text: "Rate limit lifted; continue the current turn.",
-              attachments: [],
-              dispatchMode: { type: "start_immediately" },
-              createdBy: "agent",
-              creationSource: "server",
-            })
-            .pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("quota-failover.burst-retry-failed", {
-                  threadId,
-                  runId: failedRun.id,
-                  cause,
-                }),
-              ),
+          if (!canAttempt) return;
+          if (burstRetries < MAX_BURST_RETRIES_PER_RUN) {
+            const nextBurstRetry = Math.max(
+              incrementBoundedCounter(burstRetryCountByRootRun, rootRunId),
+              burstRetries + 1,
             );
-          return;
+            const jitterMs = computeNaturalFailoverJitterMs(threadId, failedRun.id, 100, 500);
+            yield* Effect.sleep(`${classification.retryAfterMs + jitterMs} millis`);
+            const latestProjection = yield* canStillResumeAfterSleep();
+            if (latestProjection === null) return;
+            const id = `burst-retry:${threadId}:${failedRun.id}:${nextBurstRetry}`;
+            yield* orchestrator
+              .dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(id),
+                messageId: MessageId.make(id),
+                threadId,
+                ...(failedRun.taskRole === undefined ? {} : { taskRole: failedRun.taskRole }),
+                ...(failure.class === "usage_limit" ? { quotaFailoverOfRunId: failedRun.id } : {}),
+                modelSelection: failedRun.modelSelection,
+                text: "Rate limit lifted; continue the current turn.",
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "agent",
+                creationSource: "server",
+              })
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("quota-failover.burst-retry-failed", {
+                    threadId,
+                    runId: failedRun.id,
+                    cause,
+                  }),
+                ),
+              );
+            return;
+          }
         }
 
         // 2. Transient 5xx / 529 / timeout: feed half-open circuit breaker; retry in place while closed, failover when open.
@@ -724,7 +809,8 @@ export const layer = Layer.effectDiscard(
             resetAt: failure.class === "usage_limit" ? (failure.resetAt ?? null) : null,
             failedAtMs,
             startedAtMs,
-            accountWide: classification.accountWide,
+            accountWide:
+              classification.kind === "hard_quota_limit" ? classification.accountWide : false,
             failureKind: "quota",
           });
         }
@@ -776,7 +862,12 @@ export const layer = Layer.effectDiscard(
               Effect.timeout("25 seconds"),
               Effect.orElseSucceed(() => ({ redeemed: false, quotaCleared: false })),
             );
-          if (redeemed.redeemed && redeemed.quotaCleared && canResumeFailedRun) {
+          if (
+            redeemed.redeemed &&
+            redeemed.quotaCleared &&
+            autoResumeEnabled &&
+            canResumeFailedRun
+          ) {
             const id = `limit-failover:${threadId}:${failedRun.id}:${failedRun.providerInstanceId}:redeem`;
             yield* orchestrator
               .dispatch({
@@ -829,7 +920,6 @@ export const layer = Layer.effectDiscard(
           }
         }
 
-        const remoteWorkspace = yield* isRemoteWorkspace(threadId, projection.thread);
         const dispatchCandidate = Effect.fnUntraced(function* (
           target: OrchestrationV2Run["modelSelection"],
           eventName: string,
@@ -880,9 +970,11 @@ export const layer = Layer.effectDiscard(
             projectId: projection.thread.projectId,
             runtimeMode: projection.thread.runtimeMode,
             remoteWorkspace,
+            disallowedDrivers,
             allowBalanceRelay: settings.modelOrchestration.enabled,
             excludeInstanceIds: sameModelExcludedInstances,
             excludeAccountKeys: triedAccountKeys,
+            excludeSameAccountAsInstanceId: failedRun.providerInstanceId,
             nowMs: routeNowMs,
           });
           if (Option.isNone(nextRoute)) break;
@@ -926,6 +1018,7 @@ export const layer = Layer.effectDiscard(
               projectId: projection.thread.projectId,
               runtimeMode: projection.thread.runtimeMode,
               remoteWorkspace,
+              disallowedDrivers,
               allowBalanceRelay: true,
               excludeInstanceIds: rejectedForEntry,
               nowMs: routeNowMs,
