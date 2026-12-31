@@ -1491,10 +1491,10 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
   });
 });
 
-export const layer = Layer.scoped(LiveRunWatchdogService, makeLiveRunWatchdog());
+export const layer = Layer.effect(LiveRunWatchdogService, makeLiveRunWatchdog());
 
 export const layerWithThresholds = (thresholds: RunWatchdogThresholds) =>
-  Layer.scoped(LiveRunWatchdogService, makeLiveRunWatchdog(thresholds));
+  Layer.effect(LiveRunWatchdogService, makeLiveRunWatchdog(thresholds));
 
 export const layerWorker = Layer.effectDiscard(
   Effect.gen(function* () {
