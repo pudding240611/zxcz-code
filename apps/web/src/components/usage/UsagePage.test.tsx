@@ -23,6 +23,12 @@ const baseTotals = {
   },
 } as const;
 
+function outputMetricDefinitions(html: string): ReadonlyArray<string> {
+  const match = html.match(/<div[^>]*><dt[^>]*>Output<\/dt>(.*?)<\/div>/);
+  expect(match).not.toBeNull();
+  return [...match![1]!.matchAll(/<dd[^>]*>(.*?)<\/dd>/g)].map((entry) => entry[1]!);
+}
+
 describe("UsageTotals", () => {
   it("renders reasoning token detail under Output when reasoningTokens > 0", () => {
     const html = renderToStaticMarkup(
@@ -31,9 +37,7 @@ describe("UsageTotals", () => {
       </GTProvider>,
     );
 
-    expect(html).toContain(">Output</dt>");
-    expect(html).toContain(">200K</dd>");
-    expect(html).toContain("incl. 45K reasoning");
+    expect(outputMetricDefinitions(html)).toEqual(["200K", "incl. 45K reasoning"]);
   });
 
   it("omits reasoning token detail under Output when reasoningTokens is 0", () => {
@@ -43,8 +47,6 @@ describe("UsageTotals", () => {
       </GTProvider>,
     );
 
-    expect(html).toContain(">Output</dt>");
-    expect(html).toContain(">200K</dd>");
-    expect(html).not.toContain("reasoning");
+    expect(outputMetricDefinitions(html)).toEqual(["200K"]);
   });
 });

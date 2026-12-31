@@ -373,15 +373,18 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   // (foo.ts -> foo.test.ts, foo.browser.test.tsx). Vitest's import-graph
   // `related` reaches most of a package: one leaf server file pulled in 252 of
   // 406 server test files and took 7 minutes. CI runs the rest.
-  const tests = new Set(code.filter((file) => TEST.test(file)));
+  const normalizeTestPath = (file: string) => file.replaceAll("\\", "/");
+  const tests = new Set(code.filter((file) => TEST.test(file)).map(normalizeTestPath));
   for (const file of code) {
     const dir = path.dirname(file);
     const prefix = `${path.basename(file).replace(CODE, "")}.`;
     for (const entry of yield* fs.readDirectory(inRoot(dir))) {
-      if (entry.startsWith(prefix) && TEST.test(entry)) tests.add(path.join(dir, entry));
+      if (entry.startsWith(prefix) && TEST.test(entry)) {
+        tests.add(normalizeTestPath(path.join(dir, entry)));
+      }
     }
   }
-  for (const test of docReaderTests(files)) tests.add(test);
+  for (const test of docReaderTests(files)) tests.add(normalizeTestPath(test));
   // It reads files other than the ones beside it, so no changed file selects it.
   if (affected.includes("t3")) tests.add("apps/server/src/provider/AgentContextBudget.test.ts");
   if (affected.includes("t3") || affected.includes("@t3tools/contracts")) {

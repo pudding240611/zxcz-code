@@ -122,6 +122,9 @@ jobs:
       - name: Check i18n catalogs
         run: vp run i18n:check
 
+      - name: Check docs/internals links
+        run: vp run docs:check
+
       - name: Check
         run: vp check
 
