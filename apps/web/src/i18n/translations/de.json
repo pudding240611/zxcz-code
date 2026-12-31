@@ -5023,6 +5023,12 @@
   "81cbd4ade23efc77": "Fork öffnen",
   "c026ded437a942ee": "auf {environment}",
   "29b99b6828ed8295": "Neue Sitzung",
+  "ffc1c85b8af164db": "Kontingentbewusste Übergabe ausstehend",
+  "c36435648095b419": "Kontingentbewusste Kontextübergabe",
+  "199401c15e6cff7e": "Kontowechsel ausstehend",
+  "bc7145db362f9091": "Proaktiver Kontowechsel",
+  "63dcd2823b5b5cc5": "Kontingent-Failover ausstehend",
+  "90d1538fec1c71a3": "Kontingent-Failover-Übergabe",
   "42606de8b5a5e786": "Kontextübergabe ausstehend",
   "4d765811334b8edf": "Kontextübergabe",
   "54915723f9384a19": [

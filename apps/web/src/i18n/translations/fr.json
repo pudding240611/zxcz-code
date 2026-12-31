@@ -5021,6 +5021,12 @@
   "81cbd4ade23efc77": "Ouvrir le fork",
   "c026ded437a942ee": "sur {environment}",
   "29b99b6828ed8295": "Nouvelle session",
+  "ffc1c85b8af164db": "Transfert selon le quota en attente",
+  "c36435648095b419": "Transfert de contexte selon le quota",
+  "199401c15e6cff7e": "Changement de compte en attente",
+  "bc7145db362f9091": "Changement de compte proactif",
+  "63dcd2823b5b5cc5": "Basculement de quota en attente",
+  "90d1538fec1c71a3": "Transfert par basculement de quota",
   "42606de8b5a5e786": "Transfert de contexte en attente",
   "4d765811334b8edf": "Transfert de contexte",
   "54915723f9384a19": [
