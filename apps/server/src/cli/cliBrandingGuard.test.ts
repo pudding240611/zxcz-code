@@ -12,6 +12,8 @@ const SCAN_ROOTS: ReadonlyArray<{
   readonly extensions: ReadonlyArray<string>;
 }> = [
   { root: "apps/server/src", extensions: [".ts"] },
+  { root: "apps/server/scripts", extensions: [".ts"] },
+  { root: "scripts", extensions: [".ts"] },
   { root: "packages/shared/src", extensions: [".ts"] },
   { root: "packages/contracts/src", extensions: [".ts"] },
   { root: "packages/provider-core/src", extensions: [".ts"] },
@@ -72,6 +74,11 @@ const ALLOWED_PHRASE_PATTERNS: ReadonlyArray<{
   {
     pathPrefix: "apps/server/src/cloud/ConnectReachability.ts",
     pattern: /\(or `t3 connect link` on older bundled desktop installs\)/g,
+  },
+  // Mock ACP search fixture query string asserted by replay tests
+  {
+    pathPrefix: "apps/server/scripts/acp-mock-agent.ts",
+    pattern: /query: "t3 code"/g,
   },
 ];
 
