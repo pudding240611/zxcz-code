@@ -101,7 +101,7 @@ const collectMarkdownFiles = Effect.fn("checkDocsLinks.collectMarkdownFiles")(fu
 
   for (const entry of entries) {
     const fullPath = path.join(dir, entry);
-    const info = yield* fs.stat(fullPath);
+    const info = yield* fs.lstat(fullPath);
     if (info.type === "Directory") {
       const nested = yield* collectMarkdownFiles(fullPath);
       files.push(...nested);

@@ -123,6 +123,28 @@ it.layer(NodeServices.layer)("findBrokenDocsLinks", (it) => {
       }),
   );
 
+  it.effect("skips directory symlinks and dangling symlinks during recursive scan", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* makeTempRepo({
+        "docs/internals/ok.md": "Valid [self](./ok.md).\n",
+        "outside/broken.md": "Broken [missing](./nope.md).\n",
+      });
+
+      yield* fs.symlink(path.join(root, "outside"), path.join(root, "docs/internals/linked-dir"));
+      yield* fs.symlink(
+        path.join(root, "does-not-exist.md"),
+        path.join(root, "docs/internals/dangling.md"),
+      );
+
+      const result = yield* findBrokenDocsLinks(root);
+      expect(result.scannedFiles).toBe(1);
+      expect(result.checkedLinks).toBe(1);
+      expect(result.brokenLinks).toEqual([]);
+    }),
+  );
+
   it.effect("fails with DocsDirNotFoundError when docsDir does not exist", () =>
     Effect.gen(function* () {
       const root = yield* makeTempRepo({});
