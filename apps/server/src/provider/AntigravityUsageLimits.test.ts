@@ -103,6 +103,7 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
   const waitForExit = yield* Deferred.make<void>();
   const allowed = yield* Ref.make(true);
   const killedGroups: Array<{ readonly pid: number; readonly signal: NodeJS.Signals }> = [];
+  const killedHandles = yield* Ref.make(0);
   const executablePath = path.join(directory, "agy");
   const mockPid = ChildProcessSpawner.ProcessId(options.pid ?? 1);
   const spawner = ChildProcessSpawner.make((command) =>
@@ -131,13 +132,14 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
         path.join(cwd, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
       );
       if (command.args[0] === "--version") {
+        const reported = options.version ?? "1.5.22";
         return ChildProcessSpawner.makeHandle({
           pid: ChildProcessSpawner.ProcessId(1),
-          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(options.version ? 0 : 1)),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
           isRunning: Effect.succeed(false),
           kill: () => Effect.void,
           stdin: Sink.drain,
-          stdout: options.version ? output(`agy ${options.version}\n`) : Stream.empty,
+          stdout: output(`agy ${reported}\n`),
           stderr: Stream.empty,
           all: Stream.empty,
           getInputFd: () => Sink.drain,
@@ -173,8 +175,8 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
             ),
           ),
         ),
-        isRunning: Effect.succeed(false),
-        kill: () => Effect.void,
+        isRunning: Effect.succeed(Boolean(options.blocked)),
+        kill: () => Ref.update(killedHandles, (count) => count + 1),
         stdin: Sink.drain,
         stdout: output(options.stdout ?? USAGE_OUTPUT),
         stderr: options.stderr === undefined ? Stream.empty : output(options.stderr),
@@ -193,6 +195,7 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
     waitForExit,
     tokenPath,
     killedGroups,
+    killedHandles,
     create: makeAntigravityUsageLimits({
       profileDirectory,
       usageDirectory,
@@ -841,39 +844,44 @@ it.layer(NodeServices.layer)("Antigravity official usage limits", (it) => {
     { label: "pid=0", pid: 0 },
     { label: "pid=-1", pid: -1 },
     { label: "pid=process.pid", pid: process.pid },
-  ])("never signals POSIX process group for unsafe $label on cancellation", ({ pid }) =>
-    Effect.gen(function* () {
-      const fixture = yield* makeFixture({ blocked: true, pid });
-      const scope = yield* Scope.fork(yield* Effect.scope);
-      const usage = yield* fixture.create.pipe(Scope.provide(scope));
-      const refresh = yield* usage.refresh(false).pipe(Effect.forkChild);
-      yield* Queue.take(fixture.started);
-      yield* Scope.close(scope, Exit.void);
-      yield* Fiber.join(refresh);
-      expect(fixture.killedGroups).toEqual([]);
-    }),
+    { label: "pid=process.ppid", pid: process.ppid },
+  ])(
+    "never signals POSIX process group or child.kill for unsafe $label on cancellation",
+    ({ pid }) =>
+      Effect.gen(function* () {
+        const fixture = yield* makeFixture({ blocked: true, pid });
+        const scope = yield* Scope.fork(yield* Effect.scope);
+        const usage = yield* fixture.create.pipe(Scope.provide(scope));
+        const refresh = yield* usage.refresh(false).pipe(Effect.forkChild);
+        yield* Queue.take(fixture.started);
+        yield* Scope.close(scope, Exit.void);
+        yield* Fiber.join(refresh);
+        expect(fixture.killedGroups).toEqual([]);
+        expect(yield* Ref.get(fixture.killedHandles)).toBe(0);
+      }),
   );
 
-  it.effect("signals POSIX process group on cancellation for a valid child pid", () =>
-    Effect.gen(function* () {
-      const platform = yield* HostProcess.Platform;
-      const safeFakePid = process.pid === 999_999 ? 999_998 : 999_999;
-      const fixture = yield* makeFixture({ blocked: true, pid: safeFakePid });
-      const scope = yield* Scope.fork(yield* Effect.scope);
-      const usage = yield* fixture.create.pipe(Scope.provide(scope));
-      const refresh = yield* usage.refresh(false).pipe(Effect.forkChild);
-      yield* Queue.take(fixture.started);
-      yield* Scope.close(scope, Exit.void);
-      yield* Fiber.join(refresh);
-      if (platform !== "win32") {
-        expect(fixture.killedGroups).toEqual([
-          { pid: safeFakePid, signal: "SIGTERM" },
-          { pid: safeFakePid, signal: "SIGKILL" },
-        ]);
-      } else {
-        expect(fixture.killedGroups).toEqual([]);
-      }
-    }),
+  it.effect(
+    "signals POSIX process group once and delegates teardown to child.kill for a valid child pid",
+    () =>
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        let safeFakePid = 999_999;
+        while (safeFakePid === process.pid || safeFakePid === process.ppid) safeFakePid -= 1;
+        const fixture = yield* makeFixture({ blocked: true, pid: safeFakePid });
+        const scope = yield* Scope.fork(yield* Effect.scope);
+        const usage = yield* fixture.create.pipe(Scope.provide(scope));
+        const refresh = yield* usage.refresh(false).pipe(Effect.forkChild);
+        yield* Queue.take(fixture.started);
+        yield* Scope.close(scope, Exit.void);
+        yield* Fiber.join(refresh);
+        expect(yield* Ref.get(fixture.killedHandles)).toBe(1);
+        if (platform !== "win32") {
+          expect(fixture.killedGroups).toEqual([{ pid: safeFakePid, signal: "SIGTERM" }]);
+        } else {
+          expect(fixture.killedGroups).toEqual([]);
+        }
+      }),
   );
 });
 
@@ -883,7 +891,7 @@ describe("Antigravity real subprocess hardening seams", () => {
       readonly reportedVersion: string;
       readonly initialMode?: string;
       readonly minimumCliVersion?: string;
-      readonly probeTimeout?: "400 millis" | "35 seconds";
+      readonly probeTimeout?: "800 millis" | "35 seconds";
     }) {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -921,11 +929,15 @@ describe("Antigravity real subprocess hardening seams", () => {
         `  process.stderr.write("BAD_STDIN:" + JSON.stringify(entry) + "\\n");`,
         `  process.exit(99);`,
         `}`,
+        `const mode = fs.readFileSync(${JSON.stringify(modePath)}, "utf8").trim();`,
         `if (args[0] === "--version") {`,
+        `  if (mode === "version_fail") {`,
+        `    process.stderr.write("temporary version failure\\n");`,
+        `    process.exit(1);`,
+        `  }`,
         `  process.stdout.write(${JSON.stringify(`agy ${options.reportedVersion}\n`)});`,
         `  process.exit(0);`,
         `}`,
-        `const mode = fs.readFileSync(${JSON.stringify(modePath)}, "utf8").trim();`,
         `if (args[0] === "login") {`,
         `  if (mode === "sign_in_required") {`,
         `    process.stderr.write("Not logged in. Please sign in to continue.\\n");`,
@@ -934,6 +946,14 @@ describe("Antigravity real subprocess hardening seams", () => {
         `  if (mode === "auth_503") {`,
         `    process.stderr.write("HTTP 503 Service Unavailable\\n");`,
         `    process.exit(1);`,
+        `  }`,
+        `  if (mode === "auth_empty_ok") {`,
+        `    process.exit(0);`,
+        `  }`,
+        `  if (mode === "auth_refresh_chatter") {`,
+        `    process.stderr.write("INFO: OAuth access token expired; refreshed automatically.\\n");`,
+        `    process.stdout.write("Logged in as fixture@example.com\\n");`,
+        `    process.exit(0);`,
         `  }`,
         `  process.stdout.write("Logged in as fixture@example.com\\n");`,
         `  process.exit(0);`,
@@ -945,7 +965,11 @@ describe("Antigravity real subprocess hardening seams", () => {
         `      if (grandchild.exitCode !== null || grandchild.signalCode !== null) process.exit(0);`,
         `      grandchild.once("exit", () => process.exit(0));`,
         `    });`,
-        `    fs.writeFileSync(${JSON.stringify(childPidPath)}, String(grandchild.pid ?? ""));`,
+        `    let aliveBeforeTimeout = false;`,
+        `    try {`,
+        `      if (grandchild.pid) { process.kill(grandchild.pid, 0); aliveBeforeTimeout = true; }`,
+        `    } catch {}`,
+        `    fs.writeFileSync(${JSON.stringify(childPidPath)}, JSON.stringify({ pid: grandchild.pid ?? 0, aliveBeforeTimeout }));`,
         `    setInterval(() => {}, 1000);`,
         `    await new Promise(() => {});`,
         `  }`,
@@ -959,6 +983,14 @@ describe("Antigravity real subprocess hardening seams", () => {
         `  }`,
         `  if (mode === "usage_malformed") {`,
         `    process.stdout.write("{not-valid-json");`,
+        `    process.exit(0);`,
+        `  }`,
+        `  if (mode === "usage_oob_fraction") {`,
+        `    process.stdout.write(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [{ name: "Gemini Models", buckets: [{ id: "gemini-5h", window: "5h", remaining_fraction: 2 }] }] } } }));`,
+        `    process.exit(0);`,
+        `  }`,
+        `  if (mode === "usage_pool_collision") {`,
+        `    process.stdout.write(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [{ name: "Gemini Models", buckets: [{ id: "5h", window: "5h", remaining_fraction: 0.7 }] }, { name: "Claude and GPT models", buckets: [{ id: "5h", window: "5h", remaining_fraction: 0.2 }, { id: "gemini:5h", window: "5h", remaining_fraction: 0.4 }] }] } } }));`,
         `    process.exit(0);`,
         `  }`,
         `  process.stdout.write(${JSON.stringify(USAGE_OUTPUT)});`,
@@ -1016,14 +1048,11 @@ describe("Antigravity real subprocess hardening seams", () => {
   );
 
   it.live(
-    "enforces closed-pipe stdin, BROWSER=false, and version-routed precheck for 1.5.10 (<1.5.28) vs 1.6.0 (>=1.5.28)",
+    "enforces closed-pipe stdin, BROWSER=false, and version-routed precheck for 1.5.24, 1.5.28-rc.1 (<1.5.28) vs 1.6.0 (>=1.5.28)",
     () =>
       Effect.gen(function* () {
-        // Legacy CLI 1.5.10 (< 1.5.28) must route precheck via AGY_CLI_CDE_AUTH_ACTION=check.
-        const legacy = yield* createRealAgyFixture({
-          reportedVersion: "1.5.10",
-          minimumCliVersion: "1.5.0",
-        });
+        // Production default minimumCliVersion (1.5.22): 1.5.24 (< 1.5.28) routes via AGY_CLI_CDE_AUTH_ACTION=check.
+        const legacy = yield* createRealAgyFixture({ reportedVersion: "1.5.24" });
         yield* legacy.usage.refresh(false);
         const legacyResult = yield* legacy.usage.get;
         expect(legacyResult?.usageLimits?.windows).toHaveLength(3);
@@ -1047,6 +1076,17 @@ describe("Antigravity real subprocess hardening seams", () => {
         yield* legacy.usage.refreshOnDemand({ force: true });
         const legacyAfterSecond = yield* legacy.readInvocations;
         expect(legacyAfterSecond.filter((entry) => entry.args[0] === "--version")).toHaveLength(1);
+
+        // SemVer prerelease 1.5.28-rc.1 < 1.5.28 must also route via legacy precheck.
+        const prerelease = yield* createRealAgyFixture({ reportedVersion: "1.5.28-rc.1" });
+        yield* prerelease.usage.refresh(false);
+        const preInvocations = yield* prerelease.readInvocations;
+        expect(preInvocations.map((entry) => entry.args)).toEqual([
+          ["--version"],
+          ["login"],
+          ["usage", "--json"],
+        ]);
+        expect(preInvocations[1]?.cdeAuthAction).toBe("check");
 
         // Modern CLI 1.6.0 (>= 1.5.28) must route precheck via `agy login --status`.
         const modern = yield* createRealAgyFixture({ reportedVersion: "1.6.0" });
@@ -1072,14 +1112,14 @@ describe("Antigravity real subprocess hardening seams", () => {
   );
 
   it.live(
-    "preserves LKG snapshot and original checkedAt on transient timeout/503/429/malformed failures and cleans up process group",
+    "preserves LKG snapshot and original checkedAt on transient timeout/503/429/malformed/oob failures and cleans up verified live grandchild",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const platform = yield* HostProcess.Platform;
         const fixture = yield* createRealAgyFixture({
           reportedVersion: "1.6.0",
-          probeTimeout: "400 millis",
+          probeTimeout: "800 millis",
         });
         yield* fixture.usage.refresh(false);
         const initial = yield* fixture.usage.get;
@@ -1094,6 +1134,8 @@ describe("Antigravity real subprocess hardening seams", () => {
           "usage_503",
           "usage_429",
           "usage_malformed",
+          "usage_oob_fraction",
+          "auth_empty_ok",
         ] as const) {
           yield* fixture.setMode(mode);
           yield* fixture.usage.refreshOnDemand({ force: true });
@@ -1103,13 +1145,71 @@ describe("Antigravity real subprocess hardening seams", () => {
           expect(afterFailure?.usageLimits?.windows).toEqual(lkgWindows);
         }
 
-        // Verify the grandchild spawned during usage_timeout was terminated via POSIX process-group cleanup.
-        if (platform !== "win32" && (yield* fs.exists(fixture.childPidPath))) {
-          const grandchildPid = Number((yield* fs.readFileString(fixture.childPidPath)).trim());
-          if (Number.isInteger(grandchildPid) && grandchildPid > 1) {
-            expect(isPidAlive(grandchildPid)).toBe(false);
-          }
+        // Explicitly assert the grandchild was spawned and alive before timeout, and reaped afterwards.
+        if (platform !== "win32") {
+          expect(yield* fs.exists(fixture.childPidPath)).toBe(true);
+          const ready = JSON.parse(yield* fs.readFileString(fixture.childPidPath)) as {
+            readonly pid: number;
+            readonly aliveBeforeTimeout: boolean;
+          };
+          expect(ready.aliveBeforeTimeout).toBe(true);
+          expect(ready.pid).toBeGreaterThan(1);
+          expect(isPidAlive(ready.pid)).toBe(false);
         }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "fails closed on --version error without caching null, accepts benign refresh chatter on exit-0 precheck, and isolates colliding pool keys",
+    () =>
+      Effect.gen(function* () {
+        // 1. --version failure fails closed without invoking login/usage and without caching null.
+        const versionFixture = yield* createRealAgyFixture({
+          reportedVersion: "1.6.0",
+          initialMode: "version_fail",
+        });
+        yield* versionFixture.usage.refresh(false);
+        expect((yield* versionFixture.usage.get)?.usageLimits?.unavailable).toMatchObject({
+          reason: "probeFailed",
+          diagnosticCode: "antigravity_usage_failed",
+        });
+        expect((yield* versionFixture.readInvocations).map((entry) => entry.args)).toEqual([
+          ["--version"],
+        ]);
+
+        // Recovering --version succeeds on the next refresh (null was not cached).
+        yield* versionFixture.setMode("auth_refresh_chatter");
+        yield* versionFixture.usage.refreshOnDemand({ force: true });
+        expect((yield* versionFixture.usage.get)?.usageLimits?.unavailable).toBeUndefined();
+        expect((yield* versionFixture.usage.get)?.usageLimits?.windows).toHaveLength(3);
+
+        // 2. Real subprocess dual-pool collision including literal "gemini:5h" in Claude/GPT pool.
+        yield* versionFixture.setMode("usage_pool_collision");
+        yield* versionFixture.usage.refreshOnDemand({ force: true });
+        const poolWindows = (yield* versionFixture.usage.get)?.usageLimits?.windows ?? [];
+        expect(poolWindows).toEqual([
+          {
+            id: "claude-gpt:5h",
+            kind: "session",
+            label: "Claude and GPT models · 5-hour",
+            usedPercent: expect.closeTo(80, 2),
+            windowDurationMins: 300,
+          },
+          {
+            id: "claude-gpt:gemini:5h",
+            kind: "session",
+            label: "Claude and GPT models · 5-hour",
+            usedPercent: expect.closeTo(60, 2),
+            windowDurationMins: 300,
+          },
+          {
+            id: "gemini:5h",
+            kind: "session",
+            label: "Gemini Models · 5-hour",
+            usedPercent: expect.closeTo(30, 2),
+            windowDurationMins: 300,
+          },
+        ]);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
