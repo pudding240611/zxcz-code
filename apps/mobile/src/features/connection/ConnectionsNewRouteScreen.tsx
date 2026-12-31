@@ -269,7 +269,7 @@ function PairingForm({
           />
 
           <View collapsable={false} className="gap-2">
-            <Text className="px-4 text-sm font-t3-medium text-foreground-muted">
+            <Text className="px-4 text-sm font-zxcz-medium text-foreground-muted">
               <T>Or enter it</T>
             </Text>
             <View
@@ -308,7 +308,7 @@ function PairingForm({
               {pairingConnectionError ??
                 (linked
                   ? gt(
-                      "Create a pairing code on {environment}, in its Settings → Sharing & access or with `t3 auth pairing create`, and enter it here.",
+                      "Create a pairing code on {environment}, in its Settings → Sharing & access or with `zxcz auth pairing create`, and enter it here.",
                       { environment: linked.label },
                     )
                   : gt(
@@ -330,7 +330,7 @@ function PairingForm({
                 className="min-h-[48px] flex-row items-center justify-between gap-3 px-4 py-3 active:opacity-70"
               >
                 <View className="min-w-0 flex-1 gap-0.5">
-                  <Text className="text-base font-t3-medium text-foreground">
+                  <Text className="text-base font-zxcz-medium text-foreground">
                     <T>Advanced · Cloudflare Access</T>
                   </Text>
                   <Text className="text-xs text-foreground-muted">
@@ -495,7 +495,10 @@ function PairingScanCard(props: {
                 weight="light"
               />
               <Text
-                className={cn("font-t3-medium text-sm", light ? "text-black/70" : "text-white/80")}
+                className={cn(
+                  "font-zxcz-medium text-sm",
+                  light ? "text-black/70" : "text-white/80",
+                )}
               >
                 <T>Tap to scan</T>
               </Text>
@@ -504,7 +507,7 @@ function PairingScanCard(props: {
         </View>
         <Text className={cn("text-center text-sm", light ? "text-black/70" : "text-white/80")}>
           {gt("Scan the code from {command} or desktop Connections settings", {
-            command: "t3 pair",
+            command: "zxcz pair",
           })}
         </Text>
       </View>
@@ -525,7 +528,7 @@ function T3ConnectSection() {
 
   return (
     <View collapsable={false} className="gap-2">
-      <Text className="px-4 text-sm font-t3-medium text-foreground-muted">
+      <Text className="px-4 text-sm font-zxcz-medium text-foreground-muted">
         <T>Or use the managed relay</T>
       </Text>
       {isSignedIn ? (

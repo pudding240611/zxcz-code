@@ -396,7 +396,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                                 iconUrl={provider.iconUrl}
                                 size={18}
                               />
-                              <Text className="min-w-0 flex-1 text-base font-t3-medium text-foreground">
+                              <Text className="min-w-0 flex-1 text-base font-zxcz-medium text-foreground">
                                 {provider.displayName ?? provider.driver}
                               </Text>
                             </View>
@@ -414,7 +414,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                             </Text>
                             {reauthRequired ? (
                               <>
-                                <Text className="text-sm font-t3-medium text-danger-foreground">
+                                <Text className="text-sm font-zxcz-medium text-danger-foreground">
                                   <T>Re-authentication required</T>
                                 </Text>
                                 <Text selectable className="text-sm text-foreground-muted">

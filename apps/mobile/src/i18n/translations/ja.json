@@ -2347,7 +2347,7 @@
   "44bbcfd33b751bd6": "アドレス",
   "42fd195574793f9e": "コード",
   "51b31345c7bed6f0": "ペアリングコード",
-  "e1cb1c8599e84e26": "{environment} の設定 → 共有とアクセス、または `t3 auth pairing create` でペアリングコードを作成し、ここに入力してください。",
+  "289315c1db88d6a4": "{environment} の設定 → 共有とアクセス、または `zxcz auth pairing create` でペアリングコードを作成し、ここに入力してください。",
   "7d6f419f8ab7f779": "ローカルネットワークや tailnet 上のマシン向けです。マシンはプロバイダーの認証情報を自身で保持します。",
   "23f8e9603e602441": "Advanced · Cloudflare Access",
   "ec2bdef948ccd21a": "Service Token configured",

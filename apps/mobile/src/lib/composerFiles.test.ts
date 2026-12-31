@@ -104,7 +104,7 @@ import {
 import { isForegroundHandoffActive } from "./foreground-handoff";
 import { retainComposerAttachmentFile } from "./composerAttachmentFiles";
 
-const STORED = "file:///documents/t3-composer-attachments/attachment-id";
+const STORED = "file:///documents/zxcz-composer-attachments/attachment-id";
 
 function sizeOtherFilesAs(bytes: number): void {
   mocks.size.mockImplementation((uri: string) => {
@@ -499,14 +499,14 @@ describe("composer file attachments", () => {
             name: "clip.mov",
             mimeType: "video/quicktime",
             sizeBytes: video.fileSize,
-            fileUri: "file:///documents/t3-composer-attachments/attachment-id-clip.mov",
+            fileUri: "file:///documents/zxcz-composer-attachments/attachment-id-clip.mov",
           },
         ],
         error: null,
       });
       expect(mocks.copy).toHaveBeenCalledWith(
         video.uri,
-        "file:///documents/t3-composer-attachments/attachment-id-clip.mov",
+        "file:///documents/zxcz-composer-attachments/attachment-id-clip.mov",
       );
       expect(mocks.delete).not.toHaveBeenCalled();
     });
@@ -579,7 +579,7 @@ describe("composer file attachments", () => {
         });
         if (stored === 0) {
           expect(mocks.delete).toHaveBeenCalledWith(
-            "file:///documents/t3-composer-attachments/attachment-id-clip.mov",
+            "file:///documents/zxcz-composer-attachments/attachment-id-clip.mov",
           );
         }
       },
@@ -812,7 +812,7 @@ describe("composer file attachments", () => {
         error: "unreadable image",
       });
       expect(mocks.delete).toHaveBeenCalledWith(
-        "file:///documents/t3-composer-attachments/attachment-id-photo.png",
+        "file:///documents/zxcz-composer-attachments/attachment-id-photo.png",
       );
     });
   });
@@ -838,14 +838,14 @@ describe("composer file attachments", () => {
           name: "report.pdf",
           mimeType: "application/pdf",
           sizeBytes: 42,
-          fileUri: "file:///documents/t3-composer-attachments/attachment-id-report.pdf",
+          fileUri: "file:///documents/zxcz-composer-attachments/attachment-id-report.pdf",
         },
       ],
       error: null,
     });
     expect(mocks.copy).toHaveBeenCalledWith(
       "file:///downloads/report.pdf",
-      "file:///documents/t3-composer-attachments/attachment-id-report.pdf",
+      "file:///documents/zxcz-composer-attachments/attachment-id-report.pdf",
     );
   });
 
@@ -890,7 +890,7 @@ describe("composer file attachments", () => {
           name: "preview-h264.mp4",
           mimeType: "video/mp4",
           sizeBytes: 620_992,
-          fileUri: "file:///documents/t3-composer-attachments/attachment-id-preview-h264.mp4",
+          fileUri: "file:///documents/zxcz-composer-attachments/attachment-id-preview-h264.mp4",
         },
       ],
       error: null,
@@ -898,7 +898,7 @@ describe("composer file attachments", () => {
     expect(mocks.pickFile).toHaveBeenCalledWith({ multiple: true, copyToCacheDirectory: true });
     expect(mocks.copy).toHaveBeenCalledWith(
       uri,
-      "file:///documents/t3-composer-attachments/attachment-id-preview-h264.mp4",
+      "file:///documents/zxcz-composer-attachments/attachment-id-preview-h264.mp4",
     );
     expect(mocks.delete).not.toHaveBeenCalled();
   });
@@ -928,7 +928,7 @@ describe("composer file attachments", () => {
     expect(result.files).toEqual([
       expect.objectContaining({
         name: "Cloud recording.mp4",
-        fileUri: "file:///documents/t3-composer-attachments/attachment-id-Cloud recording.mp4",
+        fileUri: "file:///documents/zxcz-composer-attachments/attachment-id-Cloud recording.mp4",
       }),
     ]);
     expect(mocks.copy).toHaveBeenCalledWith(cachedUri, result.files[0]!.fileUri);
@@ -1024,7 +1024,7 @@ describe("composer file attachments", () => {
     expect(source.close).toHaveBeenCalledOnce();
     expect(destination.close).toHaveBeenCalledOnce();
     expect(mocks.delete).toHaveBeenCalledWith(
-      "file:///documents/t3-composer-attachments/attachment-id-large.bin",
+      "file:///documents/zxcz-composer-attachments/attachment-id-large.bin",
     );
     expect(mocks.copy).not.toHaveBeenCalled();
   });
@@ -1041,7 +1041,7 @@ describe("composer file attachments", () => {
 
     expect(mocks.copy).toHaveBeenCalledOnce();
     expect(mocks.delete).toHaveBeenCalledWith(
-      "file:///documents/t3-composer-attachments/attachment-id-liar.bin",
+      "file:///documents/zxcz-composer-attachments/attachment-id-liar.bin",
     );
   });
 
@@ -1076,7 +1076,7 @@ describe("composer file attachments", () => {
           name: "report.pdf",
           mimeType: "application/pdf",
           sizeBytes: 42,
-          fileUri: "file:///documents/t3-composer-attachments/attachment-id-report.pdf",
+          fileUri: "file:///documents/zxcz-composer-attachments/attachment-id-report.pdf",
         },
       ],
       error: null,
@@ -1117,19 +1117,19 @@ describe("composer file attachments", () => {
     ).rejects.toThrow("disk full");
 
     expect(mocks.delete).toHaveBeenCalledWith(
-      "file:///documents/t3-composer-attachments/attachment-id-report.pdf",
+      "file:///documents/zxcz-composer-attachments/attachment-id-report.pdf",
     );
   });
 
   it("deletes app-owned attachments without touching user-owned files", async () => {
     await removePersistedComposerAttachmentFile(
-      "file:///documents/t3-composer-attachments/report.pdf",
+      "file:///documents/zxcz-composer-attachments/report.pdf",
     );
     await removePersistedComposerAttachmentFile("file:///downloads/report.pdf");
 
     expect(mocks.delete).toHaveBeenCalledOnce();
     expect(mocks.delete).toHaveBeenCalledWith(
-      "file:///documents/t3-composer-attachments/report.pdf",
+      "file:///documents/zxcz-composer-attachments/report.pdf",
     );
   });
 
@@ -1182,7 +1182,7 @@ describe("composer file attachments", () => {
 
     expect(mocks.copy).toHaveBeenCalledWith(
       sourceUri,
-      `${mocks.documentUri}/t3-composer-attachments/attachment-id-report.pdf`,
+      `${mocks.documentUri}/zxcz-composer-attachments/attachment-id-report.pdf`,
     );
     expect(mocks.delete).not.toHaveBeenCalled();
   });

@@ -9,7 +9,8 @@ import { sameOriginHeadersForEnvironmentUrl } from "./environmentGatewayHeaders"
 import { beginForegroundHandoff } from "./foreground-handoff";
 import { uuidv4 } from "./uuid";
 
-const ATTACHMENT_DOWNLOAD_DIRECTORY = "t3-attachment-downloads";
+const ATTACHMENT_DOWNLOAD_DIRECTORY = "zxcz-attachment-downloads";
+const LEGACY_ATTACHMENT_DOWNLOAD_DIRECTORY = "t3-attachment-downloads";
 const DOWNLOAD_RETENTION_MS = 24 * 60 * 60_000;
 const DOWNLOAD_DIRECTORY_NAME = /^(\d+)-[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 const activeDirectories = new Set<string>();
@@ -82,6 +83,23 @@ async function createCachedAttachmentFile(attachment: AttachmentFileMetadata) {
   cache.create({ idempotent: true, intermediates: true });
   const now = Date.now();
   try {
+    const legacyCache = new Directory(Paths.cache, LEGACY_ATTACHMENT_DOWNLOAD_DIRECTORY);
+    if (legacyCache.exists) {
+      for (const entry of legacyCache.list()) {
+        const match = DOWNLOAD_DIRECTORY_NAME.exec(entry.name);
+        if (
+          entry instanceof Directory &&
+          match &&
+          Number(match[1]) < now - DOWNLOAD_RETENTION_MS &&
+          !activeDirectories.has(entry.uri)
+        ) {
+          removeDownloadDirectory(entry);
+        }
+      }
+      if (legacyCache.list().length === 0) {
+        removeDownloadDirectory(legacyCache);
+      }
+    }
     for (const entry of cache.list()) {
       const match = DOWNLOAD_DIRECTORY_NAME.exec(entry.name);
       if (

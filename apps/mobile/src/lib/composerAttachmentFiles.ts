@@ -1,4 +1,9 @@
-export const COMPOSER_ATTACHMENT_DIRECTORY = "t3-composer-attachments";
+export const COMPOSER_ATTACHMENT_DIRECTORY = "zxcz-composer-attachments";
+export const LEGACY_COMPOSER_ATTACHMENT_DIRECTORY = "t3-composer-attachments";
+const OWNED_COMPOSER_ATTACHMENT_DIRECTORIES = [
+  COMPOSER_ATTACHMENT_DIRECTORY,
+  LEGACY_COMPOSER_ATTACHMENT_DIRECTORY,
+] as const;
 
 const UUID_PATTERN = "[a-f\\d]{8}-[a-f\\d]{4}-[a-f\\d]{4}-[a-f\\d]{4}-[a-f\\d]{12}";
 const GENERATED_FILE_NAME = new RegExp(`^${UUID_PATTERN}-`, "i");
@@ -29,13 +34,15 @@ function ownedFileLocation(uri: string) {
   if (path === null) {
     return null;
   }
-  const separator = `/${COMPOSER_ATTACHMENT_DIRECTORY}/`;
-  const index = path.lastIndexOf(separator);
-  const name = index < 0 ? "" : path.slice(index + separator.length);
-  if (!name || name === "." || name.includes("/")) {
-    return null;
+  for (const directory of OWNED_COMPOSER_ATTACHMENT_DIRECTORIES) {
+    const separator = `/${directory}/`;
+    const index = path.lastIndexOf(separator);
+    const name = index < 0 ? "" : path.slice(index + separator.length);
+    if (name && name !== "." && !name.includes("/")) {
+      return { documentPath: path.slice(0, index), directory, name };
+    }
   }
-  return { documentPath: path.slice(0, index), name };
+  return null;
 }
 
 export function composerAttachmentFileReferenceKey(uri: string): string {
@@ -49,7 +56,7 @@ export function composerAttachmentFileReferenceKey(uri: string): string {
   const documentPath = containerPrefix
     ? `${containerPrefix}<app>/Documents`
     : location.documentPath;
-  return `file://${documentPath}/${COMPOSER_ATTACHMENT_DIRECTORY}/${encodeURIComponent(location.name)}`;
+  return `file://${documentPath}/${location.directory}/${encodeURIComponent(location.name)}`;
 }
 
 export function retainComposerAttachmentFile(uri: string, onLastRelease: () => void): () => void {
@@ -96,6 +103,6 @@ export function resolveOwnedComposerAttachmentFileUri(
     }
   }
   const resolved = new URL(documentDirectoryUri);
-  resolved.pathname = `${resolved.pathname.replace(/\/+$/, "")}/${COMPOSER_ATTACHMENT_DIRECTORY}/${encodeURIComponent(location.name)}`;
+  resolved.pathname = `${resolved.pathname.replace(/\/+$/, "")}/${location.directory}/${encodeURIComponent(location.name)}`;
   return resolved.href;
 }

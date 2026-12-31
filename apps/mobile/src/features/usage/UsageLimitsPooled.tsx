@@ -90,7 +90,7 @@ function AccountChip({ email }: { readonly email: string }) {
       className="size-5 items-center justify-center rounded-full"
       style={{ backgroundColor: `hsl(${hue}, 45%, 82%)` }}
     >
-      <Text className="text-[9px] font-t3-bold" style={{ color: `hsl(${hue}, 45%, 28%)` }}>
+      <Text className="text-[9px] font-zxcz-bold" style={{ color: `hsl(${hue}, 45%, 28%)` }}>
         {emailInitials(email)}
       </Text>
     </View>
@@ -167,10 +167,10 @@ function AccountWindowRow({
       className="min-h-[44px] justify-center gap-1.5 rounded-xl py-1 active:opacity-60"
     >
       <View className="flex-row items-baseline justify-between gap-2">
-        <Text numberOfLines={1} className="min-w-0 flex-1 text-xs font-t3-medium text-foreground">
+        <Text numberOfLines={1} className="min-w-0 flex-1 text-xs font-zxcz-medium text-foreground">
           {label}
         </Text>
-        <Text className={`shrink-0 text-xs font-t3-bold tabular-nums ${level.text}`}>
+        <Text className={`shrink-0 text-xs font-zxcz-bold tabular-nums ${level.text}`}>
           {gt("{remaining}% left", { remaining })}
         </Text>
       </View>
@@ -249,7 +249,7 @@ function AccountLimitCard({
             <ProviderIcon provider={account.driver} size={18} />
           )}
           <View className="min-w-0 flex-1">
-            <Text numberOfLines={1} className="text-sm font-t3-medium text-foreground">
+            <Text numberOfLines={1} className="text-sm font-zxcz-medium text-foreground">
               {title}
             </Text>
             {where && where !== title ? (
@@ -263,7 +263,7 @@ function AccountLimitCard({
           <View className="shrink-0 flex-row items-center gap-1">
             {account.plan ? (
               <View className="rounded-full bg-subtle px-2 py-0.5">
-                <Text className="text-3xs font-t3-medium text-foreground-muted">
+                <Text className="text-3xs font-zxcz-medium text-foreground-muted">
                   {account.plan}
                 </Text>
               </View>
@@ -271,7 +271,7 @@ function AccountLimitCard({
             {credits > 0 ? (
               <View className="flex-row items-center gap-1 rounded-full bg-subtle px-2 py-0.5">
                 <SymbolView name="ticket" size={11} tintColorClassName="accent-icon" />
-                <Text className="text-3xs font-t3-medium tabular-nums text-foreground">
+                <Text className="text-3xs font-zxcz-medium tabular-nums text-foreground">
                   {credits}
                 </Text>
               </View>
@@ -323,7 +323,7 @@ function QuotaSourceDetails({
   const nextRefill = summary.incomplete ? undefined : nextQuotaSourceRefill(pools, now);
   return (
     <View className="gap-2 rounded-[24px] bg-grouped-card p-4">
-      <Text className="text-base font-t3-medium text-foreground">{label}</Text>
+      <Text className="text-base font-zxcz-medium text-foreground">{label}</Text>
       {!source.paused && !source.pending ? (
         <Text className="text-xs text-foreground-muted">
           {gt("Last checked {time}", { time: formatMessageTimestamp(source.checkedAt, now) })}
@@ -361,7 +361,7 @@ function QuotaSourceDetails({
           onPress={() => setExpanded(!expanded)}
           className="min-h-11 flex-row items-center justify-between active:opacity-60"
         >
-          <Text className="text-sm font-t3-medium text-foreground">
+          <Text className="text-sm font-zxcz-medium text-foreground">
             <T>Account readings</T>
           </Text>
           <SymbolView
@@ -498,17 +498,17 @@ export function UsageLimitsSection({
       ))}
       {quotaSources.map((source) => (
         <View key={source.key} className="gap-3 rounded-[24px] bg-grouped-card p-4">
-          <Text className="text-base font-t3-medium text-foreground">{source.label}</Text>
+          <Text className="text-base font-zxcz-medium text-foreground">{source.label}</Text>
           {source.quotaAccounts?.map((account) => {
             const balance = formatQuotaBalancePair(account, locale);
             return (
               <View key={account.id} className="gap-1">
                 <View className="flex-row items-baseline justify-between gap-3">
-                  <Text className="shrink text-sm font-t3-medium text-foreground">
+                  <Text className="shrink text-sm font-zxcz-medium text-foreground">
                     {account.label}
                   </Text>
                   {balance !== null ? (
-                    <Text className="text-sm font-t3-medium text-foreground">{balance}</Text>
+                    <Text className="text-sm font-zxcz-medium text-foreground">{balance}</Text>
                   ) : null}
                 </View>
                 {account.windows.map((window) => {
@@ -556,7 +556,7 @@ export function UsageLimitsSection({
             <View className="gap-3">
               <View className="flex-row items-center gap-2 px-1">
                 <ProviderIcon provider={pool.driver} size={18} />
-                <Text className="text-base font-t3-medium text-foreground">
+                <Text className="text-base font-zxcz-medium text-foreground">
                   {entirelyNative ? (reportedTitle ?? label) : label}
                 </Text>
               </View>
@@ -599,7 +599,7 @@ export function UsageLimitsSection({
                         className="flex-row flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-xl bg-grouped-card px-2.5 py-1.5"
                       >
                         <Text className="text-xs text-foreground-muted">{windowLabel}</Text>
-                        <Text className="text-xs font-t3-bold tabular-nums text-foreground">
+                        <Text className="text-xs font-zxcz-bold tabular-nums text-foreground">
                           {gt("{remaining}% left", { remaining: window.remainingPercent })}
                         </Text>
                         {window.pace ? (
@@ -642,7 +642,7 @@ export function UsageLimitsSection({
       })}
       {externalLinks.map((link) => (
         <View key={link.url} className="gap-3 rounded-xl border border-border-subtle p-4">
-          <Text className="text-base font-t3-medium text-foreground">{link.label}</Text>
+          <Text className="text-base font-zxcz-medium text-foreground">{link.label}</Text>
           <Text className="text-xs text-foreground-muted">{link.accounts.join(", ")}</Text>
           {link.message ? (
             <Text className="text-sm text-foreground-muted">{link.message}</Text>
@@ -652,7 +652,7 @@ export function UsageLimitsSection({
             className="min-h-11 justify-center"
             onPress={() => void tryOpenExternalUrl(link.url)}
           >
-            <Text className="text-sm font-t3-medium text-primary">
+            <Text className="text-sm font-zxcz-medium text-primary">
               <T>Manage usage</T>
             </Text>
           </Pressable>
@@ -672,12 +672,12 @@ export function UsageLimitsSection({
           />
           <View className="min-w-0 flex-1 gap-0.5">
             {notices.map((notice) => (
-              <Text key={notice} className="text-sm font-t3-medium text-warning-foreground">
+              <Text key={notice} className="text-sm font-zxcz-medium text-warning-foreground">
                 {notice}
               </Text>
             ))}
             {failedLabels.length > 0 ? (
-              <Text className="text-sm font-t3-medium text-warning-foreground">
+              <Text className="text-sm font-zxcz-medium text-warning-foreground">
                 <T>
                   <Var>{failedLabels.join(", ")}</Var> could not refresh limits. Showing the last
                   known values.
@@ -737,7 +737,7 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
             <View className="gap-2">
               <View className="flex-row items-center gap-2">
                 <ProviderIcon provider={account.driver} size={24} />
-                <Text className="flex-1 text-xl font-t3-bold text-foreground">
+                <Text className="flex-1 text-xl font-zxcz-bold text-foreground">
                   {account.displayName ??
                     providerClients.get(account.driver)?.label ??
                     account.driver}
@@ -773,10 +773,10 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
               ) : null}
             </View>
             <View className="gap-3 rounded-[24px] border-continuous bg-grouped-card p-4">
-              <Text className="text-sm font-t3-medium text-foreground">
+              <Text className="text-sm font-zxcz-medium text-foreground">
                 {quotaWindowLabel(account.driver, window, m)}
               </Text>
-              <Text className="text-3xl font-t3-bold tabular-nums text-foreground">
+              <Text className="text-3xl font-zxcz-bold tabular-nums text-foreground">
                 <T>
                   <Var>{remainingPercent(window)}</Var>% left
                 </T>
@@ -810,7 +810,7 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
               ) : null}
             </View>
             <View className="gap-2 rounded-[24px] border-continuous bg-grouped-card p-4">
-              <Text className="text-sm font-t3-medium text-foreground">
+              <Text className="text-sm font-zxcz-medium text-foreground">
                 {account.environments.length
                   ? gt("Signed in", {
                       $context: "heading for environments signed in to the account",
@@ -829,7 +829,7 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
             </View>
             {account.redeem && account.limits.resetCredits ? (
               <View className="gap-3 rounded-[24px] border-continuous bg-grouped-card p-4">
-                <Text className="text-sm font-t3-medium text-foreground">
+                <Text className="text-sm font-zxcz-medium text-foreground">
                   <T>Reset credits</T>
                 </Text>
                 <ResetCredits

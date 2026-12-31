@@ -8,7 +8,8 @@ import {
   subscribeEnvironmentGatewayHeaders,
 } from "./environmentGatewayHeaders";
 
-const CACHE_DIR_NAME = "t3-gateway-assets";
+const CACHE_DIR_NAME = "zxcz-gateway-assets";
+const LEGACY_CACHE_DIR_NAME = "t3-gateway-assets";
 export const GATEWAY_CACHE_MAX_ASSETS = 96;
 export const GATEWAY_CACHE_MAX_BYTES = 50 * 1024 * 1024;
 export const GATEWAY_CACHE_MAX_AGE_MS = 24 * 60 * 60_000;
@@ -83,8 +84,10 @@ async function runSweepGatewayAssetCache(options?: SweepGatewayAssetCacheOptions
 
   try {
     const { Directory, File, Paths } = await import("expo-file-system");
+    const legacyDirectory = new Directory(Paths.cache, LEGACY_CACHE_DIR_NAME);
     const directory = new Directory(Paths.cache, CACHE_DIR_NAME);
-    if (!directory.exists) {
+    const directories = [legacyDirectory, directory].filter((candidate) => candidate.exists);
+    if (directories.length === 0) {
       return;
     }
 
@@ -107,57 +110,76 @@ async function runSweepGatewayAssetCache(options?: SweepGatewayAssetCacheOptions
       readonly isActive: boolean;
     }> = [];
 
-    for (const entry of directory.list()) {
-      if (!(entry instanceof File)) {
+    for (const currentDirectory of directories) {
+      const isLegacyDirectory = currentDirectory === legacyDirectory;
+      let entries: ReturnType<InstanceType<typeof Directory>["list"]>;
+      try {
+        entries = currentDirectory.list();
+      } catch {
         continue;
       }
-      const isActive = activeFileUris.has(entry.uri);
-      const sizeBytes = typeof entry.size === "number" && entry.size > 0 ? entry.size : 0;
-      const fileTime = entry.lastModified ?? entry.modificationTime ?? null;
-      const knownAccess = accessTimeByUri.get(entry.uri);
-      const effectiveTime = fileTime ?? knownAccess ?? 0;
-      const isStaleVersion = options?.evictStaleVersions === true && !liveUris.has(entry.uri);
-      const isExpired = fileTime === null ? knownAccess === undefined : now - fileTime > maxAgeMs;
-
-      if (!isActive && (isStaleVersion || isExpired)) {
-        try {
-          entry.delete();
-        } catch {
-          // Ignore cache eviction errors.
+      for (const entry of entries) {
+        if (!(entry instanceof File)) {
+          continue;
         }
-        deleteCompletedCacheEntriesForUri(entry.uri);
-        continue;
-      }
+        const isActive = activeFileUris.has(entry.uri);
+        const sizeBytes = typeof entry.size === "number" && entry.size > 0 ? entry.size : 0;
+        const fileTime = entry.lastModified ?? entry.modificationTime ?? null;
+        const knownAccess = accessTimeByUri.get(entry.uri);
+        const effectiveTime = fileTime ?? knownAccess ?? 0;
+        // Legacy cache files never join liveUris in a new session; bound them only by 24h age and the shared capacity pool.
+        const isStaleVersion =
+          !isLegacyDirectory && options?.evictStaleVersions === true && !liveUris.has(entry.uri);
+        const isExpired = fileTime === null ? knownAccess === undefined : now - fileTime > maxAgeMs;
 
-      retained.push({
-        file: entry,
-        sizeBytes,
-        sortTime: Math.max(effectiveTime, knownAccess ?? 0),
-        isActive,
-      });
+        if (!isActive && (isStaleVersion || isExpired)) {
+          try {
+            entry.delete();
+          } catch {
+            // Ignore cache eviction errors.
+          }
+          deleteCompletedCacheEntriesForUri(entry.uri);
+          continue;
+        }
+
+        retained.push({
+          file: entry,
+          sizeBytes,
+          sortTime: Math.max(effectiveTime, knownAccess ?? 0),
+          isActive,
+        });
+      }
     }
 
     let remainingCount = retained.length;
     let totalBytes = retained.reduce((sum, item) => sum + item.sizeBytes, 0);
-    if (remainingCount <= maxCount && totalBytes <= maxBytes) {
-      return;
+    if (remainingCount > maxCount || totalBytes > maxBytes) {
+      const evictable = retained
+        .filter((item) => !item.isActive)
+        .sort((left, right) => left.sortTime - right.sortTime);
+      for (const item of evictable) {
+        if (remainingCount <= maxCount && totalBytes <= maxBytes) {
+          break;
+        }
+        try {
+          item.file.delete();
+        } catch {
+          // Ignore cache eviction errors.
+        }
+        deleteCompletedCacheEntriesForUri(item.file.uri);
+        remainingCount -= 1;
+        totalBytes -= item.sizeBytes;
+      }
     }
 
-    const evictable = retained
-      .filter((item) => !item.isActive)
-      .sort((left, right) => left.sortTime - right.sortTime);
-    for (const item of evictable) {
-      if (remainingCount <= maxCount && totalBytes <= maxBytes) {
-        break;
-      }
+    if (legacyDirectory.exists) {
       try {
-        item.file.delete();
+        if (legacyDirectory.list().length === 0) {
+          legacyDirectory.delete();
+        }
       } catch {
-        // Ignore cache eviction errors.
+        // Ignore legacy directory cleanup errors.
       }
-      deleteCompletedCacheEntriesForUri(item.file.uri);
-      remainingCount -= 1;
-      totalBytes -= item.sizeBytes;
     }
   } catch {
     // Ignore filesystem inspection errors during best-effort cache sweeps.
@@ -264,30 +286,84 @@ export async function downloadGatewayAssetToLocalUri(input: {
           lastAccessedAt: Date.now(),
         });
         committed = true;
-        let totalCachedBytes = 0;
-        for (const entry of completedCache.values()) {
-          totalCachedBytes += entry.sizeBytes;
+
+        const legacyDirectory = new Directory(Paths.cache, LEGACY_CACHE_DIR_NAME);
+        const candidates: Array<{
+          readonly uri: string;
+          readonly sizeBytes: number;
+          readonly sortTime: number;
+          readonly isProtected: boolean;
+          readonly cacheKey?: string;
+          readonly file?: InstanceType<typeof File>;
+        }> = [];
+
+        if (legacyDirectory.exists) {
+          let legacyEntries: ReturnType<InstanceType<typeof Directory>["list"]> = [];
+          try {
+            legacyEntries = legacyDirectory.list();
+          } catch {
+            legacyEntries = [];
+          }
+          for (const entry of legacyEntries) {
+            if (!(entry instanceof File)) {
+              continue;
+            }
+            const sizeBytes = typeof entry.size === "number" && entry.size > 0 ? entry.size : 0;
+            const fileTime = entry.lastModified ?? entry.modificationTime ?? 0;
+            candidates.push({
+              uri: entry.uri,
+              sizeBytes,
+              sortTime: fileTime,
+              isProtected: entry.uri === file.uri || activeFileUris.has(entry.uri),
+              file: entry,
+            });
+          }
         }
+
+        for (const [key, entry] of completedCache) {
+          candidates.push({
+            uri: entry.uri,
+            sizeBytes: entry.sizeBytes,
+            sortTime: entry.lastAccessedAt,
+            isProtected: entry.uri === file.uri || activeFileUris.has(entry.uri),
+            cacheKey: key,
+          });
+        }
+
+        let remainingCount = candidates.length;
+        let totalCachedBytes = candidates.reduce((sum, item) => sum + item.sizeBytes, 0);
         if (
-          completedCache.size > GATEWAY_CACHE_MAX_ASSETS ||
+          remainingCount > GATEWAY_CACHE_MAX_ASSETS ||
           totalCachedBytes > GATEWAY_CACHE_MAX_BYTES
         ) {
-          for (const [oldestKey, evicted] of completedCache) {
+          const evictable = candidates
+            .filter((item) => !item.isProtected)
+            .sort((left, right) => left.sortTime - right.sortTime);
+          for (const evicted of evictable) {
             if (
-              completedCache.size <= GATEWAY_CACHE_MAX_ASSETS &&
+              remainingCount <= GATEWAY_CACHE_MAX_ASSETS &&
               totalCachedBytes <= GATEWAY_CACHE_MAX_BYTES
             ) {
               break;
             }
-            if (evicted.uri === file.uri || activeFileUris.has(evicted.uri)) {
-              continue;
+            if (evicted.cacheKey !== undefined) {
+              completedCache.delete(evicted.cacheKey);
             }
-            completedCache.delete(oldestKey);
+            remainingCount -= 1;
             totalCachedBytes -= evicted.sizeBytes;
             try {
-              new File(evicted.uri).delete();
+              (evicted.file ?? new File(evicted.uri)).delete();
             } catch {
               // Ignore cache eviction errors.
+            }
+          }
+          if (legacyDirectory.exists) {
+            try {
+              if (legacyDirectory.list().length === 0) {
+                legacyDirectory.delete();
+              }
+            } catch {
+              // Ignore legacy directory cleanup errors.
             }
           }
         }

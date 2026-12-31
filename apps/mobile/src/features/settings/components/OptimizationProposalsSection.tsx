@@ -107,7 +107,7 @@ function ProposalMenu<Value extends string>(props: {
         accessibilityState={{ disabled: true }}
         className="min-h-11 justify-center rounded-xl bg-subtle px-3 py-2"
       >
-        <Text className="font-t3-medium text-foreground-muted">{label}</Text>
+        <Text className="font-zxcz-medium text-foreground-muted">{label}</Text>
       </View>
     );
   }
@@ -132,7 +132,7 @@ function ProposalMenu<Value extends string>(props: {
         accessibilityValue={{ text: label }}
         className="min-h-11 flex-row items-center gap-2 rounded-xl bg-secondary px-3 py-2"
       >
-        <Text className="min-w-0 shrink font-t3-medium text-secondary-foreground">{label}</Text>
+        <Text className="min-w-0 shrink font-zxcz-medium text-secondary-foreground">{label}</Text>
         <SymbolView name="chevron.down" size={12} tintColorClassName="accent-icon-muted" />
       </Pressable>
     </Menu>
@@ -367,7 +367,7 @@ function ProposalIntake({
       ) : null}
       {panel === "muse" && canPull ? (
         <View className="gap-3">
-          <Text className="font-t3-medium">{m(proposalCopy.museSources)}</Text>
+          <Text className="font-zxcz-medium">{m(proposalCopy.museSources)}</Text>
           {sourceKeys.map((source) => (
             <ListToggleRow
               key={source}
@@ -403,7 +403,7 @@ function ProposalIntake({
                 if (!item) return null;
                 return (
                   <View key={source}>
-                    <Text className="font-t3-medium">{m(proposalMuseSourceLabels[source])}</Text>
+                    <Text className="font-zxcz-medium">{m(proposalMuseSourceLabels[source])}</Text>
                     <Text className="text-foreground-muted">
                       {m(proposalCopy.museSummary, item)}
                     </Text>
@@ -438,7 +438,7 @@ function ProposalField(props: {
 }) {
   return (
     <View className="gap-1">
-      <Text className="font-t3-medium">{props.label}</Text>
+      <Text className="font-zxcz-medium">{props.label}</Text>
       <AppTextInput
         accessibilityLabel={props.label}
         value={props.value}
@@ -491,7 +491,7 @@ function ProposalDetail({
       ) : (
         <>
           <View className="gap-1">
-            <Text textRole="headline" className="font-t3-semibold">
+            <Text textRole="headline" className="font-zxcz-semibold">
               {detail.title}
             </Text>
             <View className="flex-row flex-wrap items-center gap-2">
@@ -562,7 +562,7 @@ function ProposalHistory(props: {
     <>
       {detail.evidence.length > 0 ? (
         <View className="gap-2">
-          <Text className="font-t3-semibold">{m(proposalCopy.evidence)}</Text>
+          <Text className="font-zxcz-semibold">{m(proposalCopy.evidence)}</Text>
           {detail.evidence.map(({ kind, reference, label }) => (
             <View key={JSON.stringify([kind, reference, label])}>
               <Text className="text-foreground-muted">
@@ -578,7 +578,7 @@ function ProposalHistory(props: {
       ) : null}
       {detail.provenance.length > 0 || props.provenanceOffset > 0 ? (
         <View className="gap-2">
-          <Text className="font-t3-semibold">{m(proposalCopy.provenance)}</Text>
+          <Text className="font-zxcz-semibold">{m(proposalCopy.provenance)}</Text>
           {detail.provenance.map((entry) => (
             <View key={JSON.stringify([entry.sourceId, entry.externalId])}>
               <Text className="text-foreground-muted">
@@ -605,7 +605,7 @@ function ProposalHistory(props: {
       ) : null}
       {detail.handoffs.length > 0 || props.handoffOffset > 0 ? (
         <View className="gap-2">
-          <Text className="font-t3-semibold">{m(proposalCopy.handoffs)}</Text>
+          <Text className="font-zxcz-semibold">{m(proposalCopy.handoffs)}</Text>
           {detail.handoffs.map((handoff) => {
             const target = proposalHandoffTarget(props.environmentId, handoff);
             return (

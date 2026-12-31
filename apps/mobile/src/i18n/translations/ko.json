@@ -2348,7 +2348,7 @@
   "44bbcfd33b751bd6": "주소",
   "42fd195574793f9e": "코드",
   "51b31345c7bed6f0": "페어링 코드",
-  "e1cb1c8599e84e26": "{environment}의 설정 → 공유 및 액세스에서 또는 `t3 auth pairing create`로 페어링 코드를 만든 다음 여기에 입력하세요.",
+  "289315c1db88d6a4": "{environment}의 설정 → 공유 및 액세스에서 또는 `zxcz auth pairing create`로 페어링 코드를 만든 다음 여기에 입력하세요.",
   "7d6f419f8ab7f779": "로컬 네트워크나 tailnet에 있는 머신용입니다. 머신은 자체 제공자 자격 증명을 유지합니다.",
   "23f8e9603e602441": "Advanced · Cloudflare Access",
   "ec2bdef948ccd21a": "Service Token configured",

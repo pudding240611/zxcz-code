@@ -2347,7 +2347,7 @@
   "44bbcfd33b751bd6": "Adresse",
   "42fd195574793f9e": "Code",
   "51b31345c7bed6f0": "Code d’appairage",
-  "e1cb1c8599e84e26": "Créez un code d’appairage sur {environment}, dans ses Paramètres → Partage et accès ou avec `t3 auth pairing create`, puis saisissez-le ici.",
+  "289315c1db88d6a4": "Créez un code d’appairage sur {environment}, dans ses Paramètres → Partage et accès ou avec `zxcz auth pairing create`, puis saisissez-le ici.",
   "7d6f419f8ab7f779": "Pour les machines de votre réseau local ou de votre tailnet. La machine garde ses propres identifiants de fournisseur.",
   "23f8e9603e602441": "Advanced · Cloudflare Access",
   "ec2bdef948ccd21a": "Service Token configured",

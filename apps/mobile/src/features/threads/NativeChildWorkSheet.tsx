@@ -81,7 +81,7 @@ function NativeChild(props: { readonly child: OrchestrationV2NativeChildWork }) 
   const { child } = props;
   return (
     <View className="gap-2">
-      <Text className="font-t3-bold text-sm text-foreground">{child.role || gt("Subagent")}</Text>
+      <Text className="font-zxcz-bold text-sm text-foreground">{child.role || gt("Subagent")}</Text>
       <Text selectable className="font-sans text-sm text-foreground-secondary">
         {child.prompt}
       </Text>
@@ -98,7 +98,7 @@ function NativeChild(props: { readonly child: OrchestrationV2NativeChildWork }) 
         <View className="gap-2 border-l border-border ps-3">
           {child.steps.map((step) => (
             <View key={step.index} className="gap-1">
-              <Text className="font-t3-bold text-xs text-foreground-secondary">
+              <Text className="font-zxcz-bold text-xs text-foreground-secondary">
                 {stepLabel(step.type)}
                 {step.status !== null && step.status !== "DONE"
                   ? ` · ${stepLabel(step.status)}`
