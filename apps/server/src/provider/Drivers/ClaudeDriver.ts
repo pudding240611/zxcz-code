@@ -69,6 +69,8 @@ import {
   mergeClaudeProcessEnvironment,
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
+import { makeClaudeLaunchGate } from "./ClaudeLaunchGate.ts";
+import { syncClaudeSharedConfig } from "./OwnedLink.ts";
 import { customClaudeApiEndpointHost } from "./ClaudeSkills.ts";
 import { makeClaudeCliAuth } from "../ClaudeCliAuth.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -196,6 +198,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const customHome =
       effectiveConfig.homePath.trim().length > 0 ||
       processEnv.CLAUDE_CONFIG_DIR !== (yield* HostProcess.Environment).CLAUDE_CONFIG_DIR;
+    const defaultHostClaudeDir = path.resolve(path.join(homeDirectory, ".claude"));
+    if (customHome && path.resolve(configDir) !== defaultHostClaudeDir) {
+      yield* syncClaudeSharedConfig({
+        sourceDir: defaultHostClaudeDir,
+        targetDir: configDir,
+      }).pipe(Effect.ignoreCause({ log: true }));
+    }
+    const launchGate = yield* makeClaudeLaunchGate();
     // Only a successful probe records routes, so a failed one never sends turns back to slugs
     // the backend rejects.
     const modelRoutes = yield* makeClaudeCodeModelRoutes(
@@ -256,7 +266,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     });
     const capabilitiesProbeCache = yield* Cache.makeWith(
       () =>
-        probeClaudeCapabilities(effectiveConfig, processEnv, stateDir, true, quotaAllowed).pipe(
+        probeClaudeCapabilities(
+          effectiveConfig,
+          processEnv,
+          stateDir,
+          true,
+          quotaAllowed,
+          launchGate,
+        ).pipe(
           Effect.flatMap((capabilities) =>
             (capabilities.usage === undefined ? Effect.undefined : readQuotaOrganization).pipe(
               Effect.map((workspaceId) => ({
@@ -363,6 +380,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         stateDir,
         "usageOnly",
         quotaAllowed,
+        launchGate,
       ).pipe(Effect.result);
       if (!(yield* quotaAllowed)) return undefined;
       if (probed._tag === "Failure") {

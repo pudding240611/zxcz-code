@@ -60,7 +60,9 @@ import {
   claudeSignedOutMessage,
   hasClaudeManagedMcpConfig,
   makeClaudeEnvironment,
+  withClaudeLaunchDefaults,
 } from "./Drivers/ClaudeHome.ts";
+import type { ClaudeLaunchGate } from "./Drivers/ClaudeLaunchGate.ts";
 import {
   customClaudeApiEndpointHost,
   discoverClaudeSkills,
@@ -300,7 +302,9 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
     mcpServers: {},
     ...(input.managedMcpConfig ? {} : { strictMcpConfig: true }),
     env: {
-      ...withProviderPrivacyDefaults("claudeAgent", providerProbeEnvironment(input.environment)),
+      ...withClaudeLaunchDefaults(
+        withProviderPrivacyDefaults("claudeAgent", providerProbeEnvironment(input.environment)),
+      ),
       // Disable claude.ai MCP separately; it is discovered outside filesystem config.
       ENABLE_CLAUDEAI_MCP_SERVERS: "false",
       // Skipping this avoids a Windows tasklist | findstr process tree on every refresh.
@@ -504,6 +508,7 @@ const probeClaudeCapabilities = (
   cwd?: string,
   includeStatus: boolean | "usageOnly" = true,
   quotaAllowed = Effect.succeed(true),
+  launchGate?: ClaudeLaunchGate,
 ) => {
   const includeUsage = includeStatus !== false;
   const includeSettings = includeStatus === true;
@@ -535,6 +540,9 @@ const probeClaudeCapabilities = (
         : platform === "linux" && (yield* Effect.promise(supportsEnvChdir))
           ? "env"
           : undefined;
+    if (launchGate !== undefined) {
+      yield* launchGate.acquire;
+    }
     return yield* Effect.tryPromise({
       try: async () => {
         const q = claudeQuery({

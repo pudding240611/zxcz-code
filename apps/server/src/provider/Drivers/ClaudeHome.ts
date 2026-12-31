@@ -17,6 +17,22 @@ import { readClaudeSettingsEnv } from "./ClaudeSkills.ts";
 
 const quotePath = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 
+export const CLAUDE_NON_INTRUSIVE_LAUNCH_ENV_DEFAULTS: Readonly<Record<string, string>> = {
+  DISABLE_INSTALLATION_CHECKS: "1",
+  CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+};
+
+export function withClaudeLaunchDefaults(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  let result: NodeJS.ProcessEnv | undefined;
+  for (const [key, value] of Object.entries(CLAUDE_NON_INTRUSIVE_LAUNCH_ENV_DEFAULTS)) {
+    if (environment[key] === undefined) {
+      result ??= { ...environment };
+      result[key] = value;
+    }
+  }
+  return result ?? environment;
+}
+
 export const remoteClaudeSettingsJson = () =>
   `${JSON.stringify({ skipWebFetchPreflight: true })}\n`;
 
@@ -42,9 +58,11 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
   config: Pick<ClaudeSettings, "homePath">,
   baseEnv?: NodeJS.ProcessEnv,
 ): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
-  const privacyEnv = withProviderPrivacyDefaults(
-    "claudeAgent",
-    baseEnv ?? scrubProviderHostEnvironment("claudeAgent"),
+  const privacyEnv = withClaudeLaunchDefaults(
+    withProviderPrivacyDefaults(
+      "claudeAgent",
+      baseEnv ?? scrubProviderHostEnvironment("claudeAgent"),
+    ),
   );
   // Prevent @anthropic-ai/claude-agent-sdk from falling back to "sdk-ts" on direct makeClaudeEnvironment callers.
   const resolvedBaseEnv: NodeJS.ProcessEnv = privacyEnv.CLAUDE_CODE_ENTRYPOINT
@@ -77,10 +95,8 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
   // The desktop runs the server as Node through Electron. Commands Claude runs inherit its env, so
   // an Electron app they start (zxcz Code itself, VS Code) would run as Node and exit.
   delete baseEnvironment.ELECTRON_RUN_AS_NODE;
-  const environment = yield* mergeProviderInstanceEnvironment(
-    "claudeAgent",
-    instanceEnvironment,
-    baseEnvironment,
+  const environment = withClaudeLaunchDefaults(
+    yield* mergeProviderInstanceEnvironment("claudeAgent", instanceEnvironment, baseEnvironment),
   );
   if (
     instanceEnvironment?.some(
