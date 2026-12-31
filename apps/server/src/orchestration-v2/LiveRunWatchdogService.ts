@@ -835,14 +835,12 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
     }
     const sessions = sessionsOpt.value;
     const providerSessionId = input.providerSessionId;
-    const isLive = yield* sessions
-      .isLive(providerSessionId)
-      .pipe(
-        Effect.catchCauseIf(
-          (cause) => !Cause.hasInterruptsOnly(cause),
-          () => Effect.succeed(false),
-        ),
-      );
+    const isLive = yield* sessions.isLive(providerSessionId).pipe(
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterruptsOnly(cause),
+        () => Effect.succeed(false),
+      ),
+    );
     if (!isLive) {
       return;
     }
