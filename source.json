@@ -23,6 +23,16 @@
       "category": "developer",
       "versions": [
         {
+          "version": "2.5.3",
+          "buildVersion": "8",
+          "date": "2026-12-31T09:11:02Z",
+          "localizedDescription": "Debrand all remaining mobile native modules to zxcz-* (12/12 unified) and align with zxcz Code v0.1.33.",
+          "downloadURL": "https://github.com/pudding240611/zxcz-code/releases/download/ios-v2.5.3-b8/zxcz-code-2.5.3-b8-ios-sidestore.ipa",
+          "size": 46836032,
+          "sha256": "05f311b54890de6564144a0152c1d78e159b8b9fc0f244bf02ad110b5cb434c1",
+          "minOSVersion": "18.0"
+        },
+        {
           "version": "2.5.2",
           "buildVersion": "7",
           "date": "2026-12-31T01:47:21Z",
