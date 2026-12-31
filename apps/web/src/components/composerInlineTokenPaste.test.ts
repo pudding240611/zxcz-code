@@ -74,4 +74,20 @@ describe("importPastedComposerText", () => {
       importPastedComposerText(clipboard({ "text/plain": "x\r\n\r\ny\rz" }), () => new Map()),
     ).toBe("x\n\ny\nz");
   });
+
+  it.each(["data-zxcz-context-fragment", "data-t3-context-fragment"])(
+    "restores copied thread context from text/html carrying %s without custom MIME",
+    (attributeName) => {
+      const target = threadChipCopyTarget(thread, "Fix HTML paste");
+      const encoded = encodeURIComponent(encodeComposerContextFragment(target.fragment!)!);
+      const imported: Array<ComposerContextClipboardFragment> = [];
+      const pasted = clipboard({
+        "text/plain": `See ${target.value}`,
+        "text/html": `<span ${attributeName}="${encoded}">See ${target.value}</span>`,
+      });
+      const text = importPastedComposerText(pasted, importAll(imported));
+      expect(text).toBe(`See ${chip("Fix HTML paste")}`);
+      expect(imported.map((fragment) => fragment.records)).toEqual([target.fragment!.records]);
+    },
+  );
 });

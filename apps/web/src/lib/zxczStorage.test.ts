@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
+import { readIssueListPreferences } from "../components/issue/issueListPreferences";
+import { readPullRequestListPreferences } from "../components/pullRequest/pullRequestListPreferences";
 import {
   createMigratedZustandStorage,
   matchesStorageKey,
@@ -50,5 +52,80 @@ describe("zxczStorage", () => {
     expect(zustandStorage.getItem("zxcz:diff-panel-state:v1")).toBe('{"version":3}');
     zustandStorage.removeItem("zxcz:diff-panel-state:v1");
     expect(zustandStorage.getItem("zxcz:diff-panel-state:v1")).toBeNull();
+  });
+
+  it("migrates legacy t3.* and t3:* keys in place on first read", () => {
+    const storage = createTestStorage({
+      "t3.pullRequests.preferences": '{"sort":"updated"}',
+      "t3.pullRequests.listScope:repo-1": '{"items":[]}',
+      "t3:guest-awaiting-rows": '["row-1"]',
+    });
+
+    expect(readMigratedStorageValue(storage, "zxcz.pullRequests.preferences")).toBe(
+      '{"sort":"updated"}',
+    );
+    expect(storage.map.get("zxcz.pullRequests.preferences")).toBe('{"sort":"updated"}');
+    expect(storage.map.has("t3.pullRequests.preferences")).toBe(false);
+
+    expect(readMigratedStorageValue(storage, "zxcz.pullRequests.listScope:repo-1")).toBe(
+      '{"items":[]}',
+    );
+    expect(storage.map.get("zxcz.pullRequests.listScope:repo-1")).toBe('{"items":[]}');
+    expect(storage.map.has("t3.pullRequests.listScope:repo-1")).toBe(false);
+
+    expect(readMigratedStorageValue(storage, "zxcz:guest-awaiting-rows")).toBe('["row-1"]');
+    expect(storage.map.get("zxcz:guest-awaiting-rows")).toBe('["row-1"]');
+    expect(storage.map.has("t3:guest-awaiting-rows")).toBe(false);
+  });
+
+  it("prefers existing zxcz.* value over legacy t3.* value and removes both on delete", () => {
+    const storage = createTestStorage({
+      "zxcz.issues.preferences": '{"sort":"newest"}',
+      "t3.issues.preferences": '{"sort":"oldest"}',
+    });
+
+    expect(readMigratedStorageValue(storage, "zxcz.issues.preferences")).toBe('{"sort":"newest"}');
+    expect(matchesStorageKey("t3.issues.preferences", "zxcz.issues.preferences")).toBe(true);
+
+    removeMigratedStorageValue(storage, "zxcz.issues.preferences");
+    expect(storage.map.has("zxcz.issues.preferences")).toBe(false);
+    expect(storage.map.has("t3.issues.preferences")).toBe(false);
+  });
+
+  it("recovers legacy t3.* preferences through real pull-request and issue readers", () => {
+    const prStorage = createTestStorage({
+      "t3.pullRequests.preferences": JSON.stringify({
+        involvement: "authored",
+        state: "closed",
+        sort: "updated",
+      }),
+    });
+    expect(readPullRequestListPreferences(prStorage)).toEqual({
+      involvement: "authored",
+      state: "closed",
+      sort: "updated",
+    });
+    expect(prStorage.map.has("zxcz.pullRequests.preferences")).toBe(true);
+    expect(prStorage.map.has("t3.pullRequests.preferences")).toBe(false);
+
+    const issueStorage = createTestStorage({
+      "t3.issues.preferences": JSON.stringify({
+        who: "assigned",
+        status: "closed",
+        q: "regression",
+      }),
+    });
+    vi.stubGlobal("window", { localStorage: issueStorage });
+    try {
+      expect(readIssueListPreferences()).toEqual({
+        who: "assigned",
+        status: "closed",
+        q: "regression",
+      });
+      expect(issueStorage.map.has("zxcz.issues.preferences")).toBe(true);
+      expect(issueStorage.map.has("t3.issues.preferences")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

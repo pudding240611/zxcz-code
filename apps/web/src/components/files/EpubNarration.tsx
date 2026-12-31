@@ -21,10 +21,10 @@ export function EpubNarration(props: {
     const doc = props.frame.current?.contentDocument;
     const target = cue?.anchor ? doc?.getElementById(cue.anchor) : null;
     if (target === highlight.current) return;
-    highlight.current?.classList.remove("t3-epub-narration-active");
+    highlight.current?.classList.remove("zxcz-epub-narration-active");
     highlight.current = target ?? null;
     if (!target || !doc?.defaultView) return;
-    target.classList.add("t3-epub-narration-active");
+    target.classList.add("zxcz-epub-narration-active");
     const rect = target.getBoundingClientRect();
     if (rect.top < 0 || rect.bottom > doc.defaultView.innerHeight)
       target.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -106,7 +106,7 @@ export function EpubNarration(props: {
       player.removeEventListener("playing", start);
       player.removeEventListener("pause", stop);
       player.pause();
-      highlight.current?.classList.remove("t3-epub-narration-active");
+      highlight.current?.classList.remove("zxcz-epub-narration-active");
     };
   }, []);
 

@@ -73,9 +73,11 @@ export function RelayClientInstallDialog() {
           </DialogTitle>
           <DialogDescription>
             {isInstalling
-              ? gt("zxcz Code is preparing this environment for secure access through T3 Connect.")
+              ? gt(
+                  "zxcz Code is preparing this environment for secure access through zxcz Connect.",
+                )
               : gt(
-                  "zxcz Code needs the relay client to make this environment available through T3 Connect.",
+                  "zxcz Code needs the relay client to make this environment available through zxcz Connect.",
                 )}
           </DialogDescription>
         </DialogHeader>

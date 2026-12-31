@@ -13,12 +13,13 @@ import {
   DialogDescription,
   DialogFooter,
 } from "../ui/dialog";
+import { readMigratedStorageValue, writeMigratedStorageValue } from "../../lib/zxczStorage";
 import { ChatGptUsageButton } from "./ChatGptUsageButton";
 
-const STORAGE_KEY = "t3:chatgpt-sharing-welcome:v1";
+const STORAGE_KEY = "zxcz:chatgpt-sharing-welcome:v1";
 function readAcknowledgedProfiles(): string[] {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]");
+    const value: unknown = JSON.parse(readMigratedStorageValue(localStorage, STORAGE_KEY) ?? "[]");
     return Array.isArray(value)
       ? value.filter((key): key is string => typeof key === "string")
       : [];
@@ -52,7 +53,7 @@ export function ChatGptWelcomeCoordinator() {
     const updated = [...acknowledged, next.key];
     setAcknowledged(updated);
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
+      writeMigratedStorageValue(localStorage, STORAGE_KEY, JSON.stringify(updated));
     } catch {}
   };
   return (

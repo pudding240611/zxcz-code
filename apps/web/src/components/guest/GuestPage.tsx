@@ -27,6 +27,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { msg, T, useGT, useMessages } from "gt-react";
+import { readMigratedStorageValue, writeMigratedStorageValue } from "../../lib/zxczStorage";
 
 import { m } from "~/i18n/messages";
 
@@ -75,12 +76,14 @@ interface GuestEntry {
 let capturedEntry: GuestEntry | null = null;
 
 // A reload keeps the tab's session, so it keeps which messages still wait for a row too.
-const AWAITING_ROWS_KEY = "t3:guest-awaiting-rows";
+const AWAITING_ROWS_KEY = "zxcz:guest-awaiting-rows";
 const AWAITING_ROWS_LIMIT = 50;
 
 function readAwaitingRowIds(): ReadonlySet<GuestMessageId> {
   try {
-    const stored: unknown = JSON.parse(sessionStorage.getItem(AWAITING_ROWS_KEY) ?? "[]");
+    const stored: unknown = JSON.parse(
+      readMigratedStorageValue(sessionStorage, AWAITING_ROWS_KEY) ?? "[]",
+    );
     return new Set(
       Array.isArray(stored)
         ? stored.filter((id) => typeof id === "string").map((id) => GuestMessageId.make(id))
@@ -93,7 +96,11 @@ function readAwaitingRowIds(): ReadonlySet<GuestMessageId> {
 
 function writeAwaitingRowIds(ids: ReadonlySet<GuestMessageId>) {
   try {
-    sessionStorage.setItem(AWAITING_ROWS_KEY, JSON.stringify([...ids].slice(-AWAITING_ROWS_LIMIT)));
+    writeMigratedStorageValue(
+      sessionStorage,
+      AWAITING_ROWS_KEY,
+      JSON.stringify([...ids].slice(-AWAITING_ROWS_LIMIT)),
+    );
   } catch {}
 }
 

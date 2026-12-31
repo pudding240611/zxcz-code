@@ -42,6 +42,9 @@ class RemoteEnvironmentAuthInvalidJsonError extends Schema.TaggedError<RemoteEnv
     message: Schema.String,
     i18nMessage: Schema.optionalKey(MarkedText),
     cause: Schema.Defect(),
+    status: Schema.optionalKey(Schema.Number),
+    contentType: Schema.optionalKey(Schema.NullOr(Schema.String)),
+    isHtmlResponse: Schema.optionalKey(Schema.Boolean),
   },
 ) {}
 
@@ -50,6 +53,7 @@ export class RemoteEnvironmentAuthUndeclaredStatusError extends Schema.TaggedErr
   {
     status: Schema.Number,
     requestUrl: Schema.String,
+    isLegacyWebUiNotBuiltFallback: Schema.optionalKey(Schema.Boolean),
   },
 ) {
   override get message(): string {
@@ -288,6 +292,7 @@ const failRemoteRequest = (
       response.status === 302 ||
       response.status === 401 ||
       response.status === 403 ||
+      response.status === 503 ||
       (contentType?.toLowerCase().includes("text/html") ?? false);
     const bodyEffect = shouldInspectBody
       ? Effect.suspend(() => {
@@ -337,9 +342,20 @@ const failRemoteRequest = (
             }),
           );
         }
+        const mediaType = contentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+        const trimmedBody = bodyText.trim();
         if (response.status < 200 || response.status >= 300) {
+          const isLegacyWebUiNotBuiltFallback =
+            response.status === 503 &&
+            mediaType === "text/plain" &&
+            (trimmedBody === "No static directory configured and no dev URL set." ||
+              trimmedBody === "Web UI is not built");
           return Effect.fail(
-            new RemoteEnvironmentAuthUndeclaredStatusError({ requestUrl, status: response.status }),
+            new RemoteEnvironmentAuthUndeclaredStatusError({
+              requestUrl,
+              status: response.status,
+              ...(isLegacyWebUiNotBuiltFallback ? { isLegacyWebUiNotBuiltFallback: true } : {}),
+            }),
           );
         }
         return Effect.fail(
@@ -350,6 +366,11 @@ const failRemoteRequest = (
               }),
             ),
             cause,
+            status: response.status,
+            ...(contentType !== null ? { contentType } : {}),
+            ...(response.status === 200 && mediaType === "text/html" && trimmedBody.startsWith("<")
+              ? { isHtmlResponse: true }
+              : {}),
           }),
         );
       }),
