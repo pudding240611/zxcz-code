@@ -260,8 +260,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     );
     const orchestrationAdapter = {
       ...rawOrchestrationAdapter,
-      startSession: (input: Parameters<typeof rawOrchestrationAdapter.startSession>[0]) =>
-        launchGate.withGate(rawOrchestrationAdapter.startSession(input)),
+      openSession: (input: Parameters<typeof rawOrchestrationAdapter.openSession>[0]) =>
+        launchGate.withGate(rawOrchestrationAdapter.openSession(input)),
     };
     const textGeneration = yield* makeClaudeTextGeneration(
       effectiveConfig,

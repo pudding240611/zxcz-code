@@ -25,6 +25,7 @@ const realWallClock: ClaudeLaunchGateClock = {
   nowMillis: Effect.sync(() => performance.now()),
   sleep: (ms) =>
     Effect.callback<void>((resume) => {
+      // @effect-diagnostics-next-line globalTimersInEffect:off -- intentional wall-clock timer so TestClock in unrelated it.effect tests never deadlocks.
       const timer = setTimeout(() => resume(Effect.void), ms);
       return Effect.sync(() => {
         clearTimeout(timer);
