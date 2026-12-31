@@ -623,6 +623,9 @@ function TerminalSessionViewport({
   const runClaimControl = useAtomCommand(terminalEnvironment.claimControl, {
     reportFailure: false,
   });
+  const canClaimControl = useAtomValue(
+    terminalEnvironment.claimControl.permissionAtom(environmentId),
+  );
   const [readOnlyMirror, setReadOnlyMirror] = useState(false);
   const [takingControl, setTakingControl] = useState(false);
   const hasHandledExitRef = useRef(false);
@@ -657,6 +660,7 @@ function TerminalSessionViewport({
     threadId,
     terminalId,
     cwd,
+    supportsExplicitControl: true,
     ...(worktreePath !== undefined ? { worktreePath } : {}),
     ...(runtimeEnv ? { env: runtimeEnv } : {}),
     ...(providerInstanceId ? { providerInstanceId } : {}),
@@ -960,7 +964,7 @@ function TerminalSessionViewport({
             terminalContextMenuItems({
               hasSelection: selectionAction !== null,
               canAddToChat: canAddSelectionToChat(),
-              readOnly: !hasTerminalWriteAccess(),
+              readOnly: !(hasTerminalWriteAccess() && readTerminalSession().hasControl),
             }),
             { x: event.clientX, y: event.clientY },
             contextMenuSourceOf(event),
@@ -1326,6 +1330,7 @@ function TerminalSessionViewport({
       <TerminalControlBar
         readOnlyMirror={readOnlyMirror}
         takingControl={takingControl}
+        canTakeControl={canClaimControl}
         onTakeControl={() => void handleTakeControl()}
       />
       <div

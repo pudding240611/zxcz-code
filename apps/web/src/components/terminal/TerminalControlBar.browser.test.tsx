@@ -44,4 +44,18 @@ describe("TerminalControlBar", () => {
     const button = screen.container.querySelector("button");
     expect(button?.disabled).toBe(true);
   });
+
+  it("disables Take control when permission is not granted", async () => {
+    await using screen = await render(
+      <TerminalControlBar
+        readOnlyMirror={true}
+        takingControl={false}
+        canTakeControl={false}
+        onTakeControl={vi.fn()}
+      />,
+    );
+
+    const button = screen.container.querySelector("button");
+    expect(button?.disabled).toBe(true);
+  });
 });

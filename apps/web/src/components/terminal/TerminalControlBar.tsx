@@ -4,12 +4,14 @@ import { Button } from "~/components/ui/button";
 export interface TerminalControlBarProps {
   readonly readOnlyMirror: boolean;
   readonly takingControl: boolean;
+  readonly canTakeControl?: boolean;
   readonly onTakeControl: () => void;
 }
 
 export function TerminalControlBar({
   readOnlyMirror,
   takingControl,
+  canTakeControl = true,
   onTakeControl,
 }: TerminalControlBarProps) {
   if (!readOnlyMirror) return null;
@@ -26,7 +28,7 @@ export function TerminalControlBar({
         type="button"
         size="xs"
         variant="outline"
-        disabled={takingControl}
+        disabled={takingControl || !canTakeControl}
         onClick={onTakeControl}
       >
         <T>Take control</T>
