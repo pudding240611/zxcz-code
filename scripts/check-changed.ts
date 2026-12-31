@@ -217,10 +217,16 @@ const override = Effect.fn("checkChanged.override")(function* (
 });
 
 // Tests that read a doc; a changed doc has no test beside it to select them.
-export const docReaderTests = (files: ReadonlyArray<string>) =>
-  files.includes("docs/user/t3-connect-troubleshooting.md")
-    ? ["apps/server/src/cloud/ConnectReachability.test.ts"]
-    : [];
+export const docReaderTests = (files: ReadonlyArray<string>) => {
+  const tests: Array<string> = [];
+  if (files.includes("docs/user/t3-connect-troubleshooting.md")) {
+    tests.push("apps/server/src/cloud/ConnectReachability.test.ts");
+  }
+  if (files.some((file) => file.startsWith("docs/internals/"))) {
+    tests.push("scripts/check-docs-links.test.ts");
+  }
+  return tests;
+};
 
 export const isChromiumBrowserTest = (file: string) =>
   /\.browser\.test\.[cm]?[jt]sx?$/.test(file) ||
