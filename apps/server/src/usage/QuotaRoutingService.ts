@@ -81,8 +81,10 @@ const LONG_WINDOW_AHEAD_MARGIN_PERCENT = 15;
 const TIER2_ACTIVE_URGENCY_THRESHOLD = 1.05;
 const RECENT_ASSIGNMENT_WINDOW_MS = 5 * MINUTE_MS;
 const RECENT_ASSIGNMENT_SCORE_PENALTY = 0.08;
+const ACTIVE_TURN_SCORE_PENALTY = 0.15;
 const SOFT_AVOID_SCORE_PENALTY = 0.04;
 const RECENT_ASSIGNMENT_URGENCY_PENALTY = 0.25;
+const ACTIVE_TURN_URGENCY_PENALTY = 0.35;
 const SOFT_AVOID_URGENCY_PENALTY = 0.1;
 const MAX_SCOPE_ASSIGNMENT_KEYS = 1024;
 const COOLDOWN_BACKOFF_MS = [5 * MINUTE_MS, 15 * MINUTE_MS, 60 * MINUTE_MS] as const;
@@ -1858,6 +1860,10 @@ export function rankQuotaCandidates(input: {
     const recentCount = balanceAccounts
       ? (input.recentAssignmentCounts?.get(provider.instanceId) ?? 0)
       : 0;
+    const activeTurnsOnAccount =
+      identity.kind === "single"
+        ? (input.activeTurnCountsByAccount?.get(identity.key) ?? 0)
+        : (input.activeTurnCounts?.get(provider.instanceId) ?? 0);
     const softAvoidPenalty =
       balanceAccounts &&
       input.softAvoidInstanceId !== undefined &&
@@ -1865,10 +1871,14 @@ export function rankQuotaCandidates(input: {
         ? SOFT_AVOID_SCORE_PENALTY
         : 0;
     const effectiveScore =
-      assessment.score - recentCount * RECENT_ASSIGNMENT_SCORE_PENALTY - softAvoidPenalty;
+      assessment.score -
+      recentCount * RECENT_ASSIGNMENT_SCORE_PENALTY -
+      activeTurnsOnAccount * ACTIVE_TURN_SCORE_PENALTY -
+      softAvoidPenalty;
     const effectiveUrgency =
       assessment.urgency -
       recentCount * RECENT_ASSIGNMENT_URGENCY_PENALTY -
+      activeTurnsOnAccount * ACTIVE_TURN_URGENCY_PENALTY -
       (softAvoidPenalty > 0 ? SOFT_AVOID_URGENCY_PENALTY : 0);
     const scopeLastSeq =
       balanceAccounts && input.balanceScopeKey !== undefined
@@ -2813,6 +2823,7 @@ const make = Effect.gen(function* () {
         const balancing = snapshotBalancingState(ledger, nowMs);
         const ranked = rankQuotaCandidates({
           ...input,
+          balanceAccounts: input.balanceAccounts ?? true,
           ...ctx,
           ...(effectiveExcludeAccountKeys === undefined
             ? {}

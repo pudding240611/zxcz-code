@@ -4417,4 +4417,92 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
         }).pipe(Effect.provide(makePoolLayer(95, 88)));
       }),
   );
+
+  it.effect(
+    "spreads concurrent new-thread selections across healthy same-model accounts instead of piling onto one account",
+    () =>
+      Effect.gen(function* () {
+        const resetIso = DateTime.formatIso(DateTime.makeUnsafe(NOW + 5 * 3_600_000));
+        const providers = [
+          makeProvider({
+            id: "antigravity",
+            driver: agyDriver,
+            email: "pool-1@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 15, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_agy3",
+            driver: agyDriver,
+            email: "pool-2@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 20, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_agy4",
+            driver: agyDriver,
+            email: "pool-3@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 22, resetsAt: resetIso },
+            ],
+          }),
+        ];
+        const allIds = providers.map((p) => p.instanceId);
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest({
+                providerInstances: Object.fromEntries(
+                  providers.map((p) => [p.instanceId, { driver: p.driver, enabled: true }]),
+                ),
+              }),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed(allIds),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const picks = yield* Effect.all(
+            [
+              router.selectForModel({
+                model: "claude-opus-5-5",
+                driverKind: agyDriver,
+                projectId: null,
+                nowMs: NOW,
+              }),
+              router.selectForModel({
+                model: "claude-opus-5-5",
+                driverKind: agyDriver,
+                projectId: null,
+                nowMs: NOW,
+              }),
+              router.selectForModel({
+                model: "claude-opus-5-5",
+                driverKind: agyDriver,
+                projectId: null,
+                nowMs: NOW,
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const pickedIds = picks.flatMap((p) =>
+            Option.isSome(p) ? [p.value.modelSelection.instanceId] : [],
+          );
+          assert.equal(pickedIds.length, 3);
+          assert.equal(new Set(pickedIds).size, 3);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });
