@@ -54,7 +54,7 @@ const ALLOWED_PHRASE_PATTERNS: ReadonlyArray<{
   { pathPrefix: "apps/server/src/workspace/RemotePolicy.ts", pattern: /\bwebcodex\b/gi },
   {
     pathPrefix: "apps/server/src/workspace/RemoteProcessSandbox.ts",
-    pattern: /\.webcodex-server/g,
+    pattern: /\.webcodex-server|WEBCODEX_\.\*/g,
   },
   // Model-facing triage prompt (covered by evals; keep stable unless evals are updated)
   { pathPrefix: "apps/server/src/triage/triagePrompt.ts", pattern: /\bt3 (?:triage|serve)\b/g },
