@@ -95,6 +95,7 @@ import { readEnvironmentScope } from "../state/session";
 import { terminalEnvironment } from "../state/terminal";
 import { useEnvironmentScope } from "../state/session";
 import { openTerminalLinkInPreview } from "./preview/openTerminalLinkInPreview";
+import { TerminalControlBar } from "./terminal/TerminalControlBar";
 import { terminalInputWriter } from "./terminal/terminalInputWriter";
 import { useAtomCommand } from "../state/use-atom-command";
 import { preventTerminalCloseShortcut } from "../lib/terminalCloseShortcut";
@@ -463,9 +464,13 @@ function writableSessionGeneration(
   session: TerminalSessionState,
   canOperate: boolean,
 ): number | null {
-  return canOperate && session.version > 0 && session.status === "running"
+  return canOperate && session.version > 0 && session.status === "running" && session.hasControl
     ? session.output.generation
     : null;
+}
+
+function isPassiveReadOnlyMirror(session: TerminalSessionState, canOperate: boolean): boolean {
+  return canOperate && session.version > 0 && session.status === "running" && !session.hasControl;
 }
 
 export function shouldHandleTerminalExit(
@@ -615,6 +620,11 @@ function TerminalSessionViewport({
   const runTerminalResize = useAtomCommand(terminalEnvironment.resize, {
     reportFailure: false,
   });
+  const runClaimControl = useAtomCommand(terminalEnvironment.claimControl, {
+    reportFailure: false,
+  });
+  const [readOnlyMirror, setReadOnlyMirror] = useState(false);
+  const [takingControl, setTakingControl] = useState(false);
   const hasHandledExitRef = useRef(false);
   const selectionActionRequestIdRef = useRef(0);
   const readKeybindings = useEffectEvent(() => keybindings);
@@ -787,13 +797,14 @@ function TerminalSessionViewport({
       setupTerminal = terminal;
       terminalRef.current = terminal;
       terminal.input.setAttribute("data-workspace-focus-default", "");
-      terminal.input.readOnly = !hasTerminalWriteAccess();
+      const latestSession = readTerminalSession();
+      terminal.input.readOnly = !(hasTerminalWriteAccess() && latestSession.hasControl);
+      setReadOnlyMirror(isPassiveReadOnlyMirror(latestSession, hasTerminalWriteAccess()));
       // Reapply font settings hydrated during loading, when terminalRef was null.
       const currentFont = terminalFontRef.current;
       if (currentFont.family !== setupFont.family || currentFont.size !== setupFont.size) {
         void terminal.setFont(terminalFontOptions(currentFont.family, currentFont.size));
       }
-      const latestSession = readTerminalSession();
       terminal.setSharedGrid(latestSession.grid);
       const initialOutput = readTerminalOutputUpdate(
         latestSession.output,
@@ -811,7 +822,10 @@ function TerminalSessionViewport({
       let resizeGeneration = writableSessionGeneration(latestSession, hasTerminalWriteAccess());
       setupCleanups.push(
         subscribeTerminalSession((session) => {
-          const nextResizeGeneration = writableSessionGeneration(session, hasTerminalWriteAccess());
+          const canOperate = hasTerminalWriteAccess();
+          terminal.input.readOnly = !(canOperate && session.hasControl);
+          setReadOnlyMirror(isPassiveReadOnlyMirror(session, canOperate));
+          const nextResizeGeneration = writableSessionGeneration(session, canOperate);
           if (nextResizeGeneration !== resizeGeneration) {
             resizeGeneration = nextResizeGeneration;
             // The first fit can precede authorization/attach; replay the grid for each writable session, including
@@ -1294,12 +1308,32 @@ function TerminalSessionViewport({
       containerRef.current = null;
     };
   };
+  const handleTakeControl = async () => {
+    setTakingControl(true);
+    const result = await runClaimControl({
+      environmentId,
+      input: { threadId, terminalId },
+    });
+    setTakingControl(false);
+    if (result._tag === "Success") {
+      terminalRef.current?.resendSize();
+      terminalRef.current?.focus();
+    }
+  };
+
   return (
-    <div
-      ref={attachContainer}
-      tabIndex={-1}
-      className="relative h-full w-full overflow-hidden bg-(--terminal-background)"
-    />
+    <div className="flex h-full w-full flex-col overflow-hidden bg-(--terminal-background)">
+      <TerminalControlBar
+        readOnlyMirror={readOnlyMirror}
+        takingControl={takingControl}
+        onTakeControl={() => void handleTakeControl()}
+      />
+      <div
+        ref={attachContainer}
+        tabIndex={-1}
+        className="relative min-h-0 flex-1 w-full overflow-hidden bg-(--terminal-background)"
+      />
+    </div>
   );
 }
 

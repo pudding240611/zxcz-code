@@ -344,6 +344,7 @@ import {
   TerminalMetadataStreamEvent,
   TerminalOpenInput,
   TerminalResizeInput,
+  TerminalClaimControlInput,
   TerminalSessionSnapshot,
   TerminalWriteInput,
 } from "./terminal.ts";
@@ -585,6 +586,7 @@ export const WS_METHODS = {
   terminalObserve: "terminal.observe",
   terminalWrite: "terminal.write",
   terminalResize: "terminal.resize",
+  terminalClaimControl: "terminal.claimControl",
   terminalClear: "terminal.clear",
   terminalClose: "terminal.close",
 
@@ -2234,6 +2236,11 @@ const WsTerminalResizeRpc = Rpc.make(WS_METHODS.terminalResize, {
   error: Schema.Union([TerminalError, EnvironmentAuthorizationError]),
 });
 
+const WsTerminalClaimControlRpc = Rpc.make(WS_METHODS.terminalClaimControl, {
+  payload: TerminalClaimControlInput,
+  error: Schema.Union([TerminalError, EnvironmentAuthorizationError]),
+});
+
 const WsTerminalClearRpc = Rpc.make(WS_METHODS.terminalClear, {
   payload: TerminalClearInput,
   error: Schema.Union([TerminalError, EnvironmentAuthorizationError]),
@@ -2978,6 +2985,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsTerminalObserveRpc,
   WsTerminalWriteRpc,
   WsTerminalResizeRpc,
+  WsTerminalClaimControlRpc,
   WsTerminalClearRpc,
   WsTerminalCloseRpc,
   WsSubscribeTerminalMetadataRpc,

@@ -189,6 +189,27 @@ describe("terminal session reducers", () => {
     expect(unchanged).toBe(narrowed);
   });
 
+  it("tracks explicit control ownership from snapshots and activity events", () => {
+    const passive = applyTerminalAttachStreamEvent(nextTerminalAttachSeedState(), {
+      type: "snapshot",
+      snapshot: { ...BASE_SNAPSHOT, viewerId: "viewer-b", ownerClientId: "viewer-a" },
+    });
+    expect(passive.viewerId).toBe("viewer-b");
+    expect(passive.ownerClientId).toBe("viewer-a");
+    expect(passive.hasControl).toBe(false);
+
+    const claimed = applyTerminalAttachStreamEvent(passive, {
+      type: "activity",
+      threadId: TARGET.threadId,
+      terminalId: TARGET.terminalId,
+      hasRunningSubprocess: false,
+      label: "Terminal 1",
+      ownerClientId: "viewer-b",
+    });
+    expect(claimed.ownerClientId).toBe("viewer-b");
+    expect(claimed.hasControl).toBe(true);
+  });
+
   it("preserves a BOM code point at a new output chunk boundary", () => {
     const initial = applyTerminalAttachStreamEvent(EMPTY_TERMINAL_BUFFER_STATE, {
       type: "snapshot",

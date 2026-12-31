@@ -29,6 +29,7 @@ import {
   TerminalWriteError,
   type TerminalAttachInput,
   type TerminalAttachStreamEvent,
+  type TerminalClaimControlInput,
   type TerminalClearInput,
   type TerminalCloseInput,
   type TerminalEvent,
@@ -254,6 +255,11 @@ export class TerminalManager extends Context.Service<
     readonly resize: (
       input: TerminalResizeInput,
       viewerId?: string,
+    ) => Effect.Effect<void, TerminalError>;
+
+    readonly claimControl: (
+      input: TerminalClaimControlInput,
+      viewerId: string,
     ) => Effect.Effect<void, TerminalError>;
 
     readonly clear: (input: TerminalClearInput) => Effect.Effect<void, TerminalError>;
@@ -2242,7 +2248,17 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   ): Effect.Effect<A, E, R> => threadLocks.withLock(threadId, effect);
 
   const terminalViewers = new Map<string, Map<string, TerminalViewer>>();
+  const terminalControlOwners = new Map<string, string>();
   let anonymousViewerCount = 0;
+
+  const getControlOwner = (sessionKey: string): string | null =>
+    terminalControlOwners.get(sessionKey) ?? null;
+
+  const isControlOwner = (sessionKey: string, viewerId: string | undefined): boolean => {
+    if (viewerId === undefined) return true;
+    const owner = terminalControlOwners.get(sessionKey);
+    return owner === undefined || owner === viewerId;
+  };
 
   const retainViewer = (sessionKey: string, viewerId: string, grid: TerminalGrid | null) => {
     let viewers = terminalViewers.get(sessionKey);
@@ -2258,18 +2274,34 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     } else {
       viewers.set(viewerId, { streams: 1, grid, answersQueries: false, behindStreams: 0 });
     }
+    if (!terminalControlOwners.has(sessionKey)) {
+      terminalControlOwners.set(sessionKey, viewerId);
+    }
   };
 
-  /** Returns whether the viewer left, which can grow the shared grid. */
+  /** Returns whether the viewer left and whether control ownership changed. */
   const releaseViewer = (sessionKey: string, viewerId: string) => {
     const viewers = terminalViewers.get(sessionKey);
     const viewer = viewers?.get(viewerId);
-    if (!viewers || !viewer) return false;
+    if (!viewers || !viewer) return { left: false, ownerChanged: false };
     viewer.streams -= 1;
-    if (viewer.streams > 0) return false;
+    if (viewer.streams > 0) return { left: false, ownerChanged: false };
     viewers.delete(viewerId);
-    if (viewers.size === 0) terminalViewers.delete(sessionKey);
-    return true;
+    if (viewers.size === 0) {
+      terminalViewers.delete(sessionKey);
+      const hadOwner = terminalControlOwners.delete(sessionKey);
+      return { left: true, ownerChanged: hadOwner };
+    }
+    if (terminalControlOwners.get(sessionKey) === viewerId) {
+      const nextOwner = viewers.keys().next().value;
+      if (nextOwner !== undefined) {
+        terminalControlOwners.set(sessionKey, nextOwner);
+      } else {
+        terminalControlOwners.delete(sessionKey);
+      }
+      return { left: true, ownerChanged: true };
+    }
+    return { left: true, ownerChanged: false };
   };
 
   // The first attached viewer to answer a query keeps answering until it detaches or falls behind.
@@ -2286,19 +2318,15 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return true;
   };
 
-  // The smallest attached viewer bounds each axis, so every viewer can draw the whole grid.
+  // Only the controlling viewer owns the PTY size; passive mirrors never shrink or resize it.
   const sharedViewerGrid = (sessionKey: string): TerminalGrid | null => {
-    let shared: TerminalGrid | null = null;
-    for (const viewer of terminalViewers.get(sessionKey)?.values() ?? []) {
-      if (!viewer.grid) continue;
-      shared = shared
-        ? {
-            cols: Math.min(shared.cols, viewer.grid.cols),
-            rows: Math.min(shared.rows, viewer.grid.rows),
-          }
-        : viewer.grid;
+    const viewers = terminalViewers.get(sessionKey);
+    if (!viewers) return null;
+    const ownerId = terminalControlOwners.get(sessionKey);
+    if (ownerId !== undefined) {
+      return viewers.get(ownerId)?.grid ?? null;
     }
-    return shared;
+    return null;
   };
 
   /** Attached viewers own the size; a caller's own size only applies when none has reported one. */
@@ -2334,10 +2362,30 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       label: terminalWireLabel(session),
       cols,
       rows,
+      ownerClientId: getControlOwner(toSessionKey(session.threadId, session.terminalId)),
     });
   });
 
-  const applySharedGrid = Effect.fnUntraced(function* (threadId: string, terminalId: string) {
+  const publishControlOwner = Effect.fnUntraced(function* (session: TerminalSessionState) {
+    const eventStamp = advanceEventSequence(session);
+    yield* publishEvent({
+      type: "activity",
+      threadId: session.threadId,
+      terminalId: session.terminalId,
+      sequence: eventStamp.sequence,
+      hasRunningSubprocess: session.hasRunningSubprocess,
+      label: terminalWireLabel(session),
+      cols: session.cols,
+      rows: session.rows,
+      ownerClientId: getControlOwner(toSessionKey(session.threadId, session.terminalId)),
+    });
+  });
+
+  const applySharedGrid = Effect.fnUntraced(function* (
+    threadId: string,
+    terminalId: string,
+    forcePublishOwner = false,
+  ) {
     const session = yield* getSession(threadId, terminalId);
     if (Option.isNone(session)) return;
     const process = session.value.process;
@@ -2348,6 +2396,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       !shared ||
       (shared.cols === session.value.cols && shared.rows === session.value.rows)
     ) {
+      if (forcePublishOwner) {
+        yield* publishControlOwner(session.value);
+      }
       return;
     }
     yield* resizeSession(session.value, process, shared.cols, shared.rows);
@@ -3877,11 +3928,34 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return () => {
       if (!retained) return;
       retained = false;
-      if (releaseViewer(sessionKey, viewer)) {
-        runFork(withThreadLock(input.threadId, applySharedGrid(input.threadId, input.terminalId)));
+      const released = releaseViewer(sessionKey, viewer);
+      if (released.ownerChanged) {
+        runFork(
+          withThreadLock(input.threadId, applySharedGrid(input.threadId, input.terminalId, true)),
+        );
       }
     };
   };
+
+  const withViewerOwnership =
+    (
+      sessionKey: string,
+      viewerId: string,
+      listener: (event: TerminalAttachStreamEvent) => Effect.Effect<void>,
+    ) =>
+    (event: TerminalAttachStreamEvent) =>
+      listener(
+        "snapshot" in event
+          ? {
+              ...event,
+              snapshot: {
+                ...event.snapshot,
+                ownerClientId: getControlOwner(sessionKey),
+                viewerId,
+              },
+            }
+          : event,
+      );
 
   const attachStream: TerminalManager["Service"]["attachStream"] = (
     input,
@@ -3890,6 +3964,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     viewerId,
   ) => {
     const viewer = viewerId ?? `stream:${++anonymousViewerCount}`;
+    const sessionKey = toSessionKey(input.threadId, input.terminalId);
     let detach = () => {};
     const initial = Effect.suspend(() => {
       detach = retainViewerOnce(
@@ -3904,7 +3979,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return streamSession(
       input,
       initial,
-      listener,
+      withViewerOwnership(sessionKey, viewer, listener),
       registerCleanup &&
         ((stop) =>
           registerCleanup(() => {
@@ -4006,7 +4081,11 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
             (listener, registerCleanup) =>
               Effect.suspend(() => {
                 setBehind(false);
-                return resyncStream(input, retained(listener), stopsBehind(registerCleanup));
+                return resyncStream(
+                  input,
+                  withViewerOwnership(sessionKey, viewerId, retained(listener)),
+                  stopsBehind(registerCleanup),
+                );
               }),
           ),
         ),
@@ -4124,6 +4203,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         threadId: input.threadId,
         terminalId,
       });
+    }
+    if (!isControlOwner(toSessionKey(input.threadId, terminalId), viewerId)) {
+      return false;
     }
     if (input.reply && !acceptsQueryReply(toSessionKey(input.threadId, terminalId), viewerId)) {
       return false;
@@ -4254,7 +4336,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       viewerId === undefined ? undefined : terminalViewers.get(sessionKey)?.get(viewerId);
     if (viewer) {
       viewer.grid = { cols: input.cols, rows: input.rows };
+      if (!isControlOwner(sessionKey, viewerId)) {
+        return;
+      }
       return yield* applySharedGrid(input.threadId, input.terminalId);
+    }
+    if (!isControlOwner(sessionKey, viewerId)) {
+      return;
     }
     // A caller that is not attached cannot override the viewers that are.
     if (sharedViewerGrid(sessionKey)) return;
@@ -4275,6 +4363,19 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
   const resize: TerminalManager["Service"]["resize"] = (input, viewerId) =>
     withThreadLock(input.threadId, resizeLocked(input, viewerId));
+
+  const claimControlLocked = Effect.fn("terminal.claimControl")(function* (
+    input: TerminalClaimControlInput,
+    viewerId: string,
+  ) {
+    const session = yield* requireSession(input.threadId, input.terminalId);
+    const sessionKey = toSessionKey(input.threadId, input.terminalId);
+    terminalControlOwners.set(sessionKey, viewerId);
+    yield* applySharedGrid(session.threadId, session.terminalId, true);
+  });
+
+  const claimControl: TerminalManager["Service"]["claimControl"] = (input, viewerId) =>
+    withThreadLock(input.threadId, claimControlLocked(input, viewerId));
 
   const clear: TerminalManager["Service"]["clear"] = (input) =>
     withThreadLock(
@@ -4448,6 +4549,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     write,
     writeAuthorized,
     resize,
+    claimControl,
     clear,
     close,
     closeIdle,
