@@ -875,7 +875,7 @@ it.layer(
 
       yield* write(DEFAULT_TERMINAL_ID, "first", modeReply, true);
       yield* write(DEFAULT_TERMINAL_ID, "second", modeReply, true);
-      yield* write(DEFAULT_TERMINAL_ID, "second", "iHELLO");
+      yield* write(DEFAULT_TERMINAL_ID, "first", "iHELLO");
       yield* write("other", "second", modeReply, true);
       expect(shared!.writes).toEqual([modeReply, "iHELLO"]);
       expect(other!.writes).toEqual([modeReply]);

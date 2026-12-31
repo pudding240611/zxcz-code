@@ -2,7 +2,6 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import { DEFAULT_TERMINAL_ID, ThreadId, type TerminalAttachStreamEvent } from "@t3tools/contracts";
-import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -25,11 +24,12 @@ it.layer(Layer.mergeAll(node, ProcessRunner.layer.pipe(Layer.provide(node))), {
         const logsDir = yield* fs.makeTempDirectoryScoped();
         const writes: string[] = [];
         const resizes: Array<{ cols: number; rows: number }> = [];
-        let emitData: ((data: string) => void) | null = null;
+        const dataListeners: Array<(data: string) => void> = [];
         const onData = vi.fn<(callback: (data: string) => void) => () => void>((cb) => {
-          emitData = cb;
+          dataListeners.push(cb);
           return () => {
-            if (emitData === cb) emitData = null;
+            const idx = dataListeners.indexOf(cb);
+            if (idx >= 0) dataListeners.splice(idx, 1);
           };
         });
         const onExit = vi.fn<
@@ -56,8 +56,6 @@ it.layer(Layer.mergeAll(node, ProcessRunner.layer.pipe(Layer.provide(node))), {
             },
           },
           foregroundProcessGroup: (pid) => Effect.succeed(pid),
-          resolveShell: () =>
-            Effect.succeed(new SpawnExecutableResolution({ executable: "/bin/sh", args: [] })),
         });
 
         const threadId = ThreadId.make("thread-control-1");
@@ -115,7 +113,7 @@ it.layer(Layer.mergeAll(node, ProcessRunner.layer.pipe(Layer.provide(node))), {
         expect(resizes.at(-1)).toEqual({ cols: 130, rows: 45 });
 
         // B receives live output stream
-        emitData?.("live-stream\r\n");
+        for (const listener of dataListeners) listener("live-stream\r\n");
         yield* Deferred.await(bOutputSeen);
 
         // B's resize and write are ignored while A is owner
