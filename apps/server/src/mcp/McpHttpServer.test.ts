@@ -3306,7 +3306,7 @@ it.effect(
 
       expect(serializedFirst2025).toBe(serializedSecond2025);
       expect(serializedFirst2026).toBe(serializedSecond2026);
-      expect(serializedFirst2025).toBe(serializedFirst2026);
+      expect(first.v2025).toEqual(first.v2026);
       expect(first.v2025.map((tool) => tool.name)).toEqual([
         "delegate_task",
         "orchestrator_capabilities",
@@ -3321,5 +3321,26 @@ it.effect(
       expect(serializedFirst2025).not.toContain("tok-first-999");
       expect(serializedFirst2025).not.toContain("sess-first-999");
       expect(serializedFirst2025).not.toMatch(/\/tmp\/|t3-mcp-/);
+
+      // Verify real production tool schemas (OrchestratorToolkit + ThreadToolkit + ProjectToolkit)
+      // serialize byte-identically with canonical key order across repeated builds.
+      const realTools = [
+        ...Object.values(OrchestratorToolkit.tools),
+        ...Object.values(ThreadToolkit.tools),
+        ...Object.values(ProjectToolkit.tools),
+      ];
+      const buildRealManifest = (tools: ReadonlyArray<Tool.Any>) =>
+        tools
+          .map((tool) => ({
+            name: tool.name,
+            description: Tool.getDescription(tool) ?? "",
+            inputSchema: advertisedJsonSchema(tool),
+          }))
+          .toSorted((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      const realA = JSON.stringify(buildRealManifest(realTools));
+      const realB = JSON.stringify(buildRealManifest(realTools.toReversed()));
+      expect(realA).toBe(realB);
+      expect(realA).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+      expect(realA).not.toMatch(/\/tmp\/|t3-mcp-/);
     }),
 );

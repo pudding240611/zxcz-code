@@ -7,7 +7,7 @@ type JsonObject = { [key: string]: Json };
 
 export const compareStableKey = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
-/** Recursively sorts plain JSON object keys in stable ASCII order without reordering arrays. */
+/** Recursively sorts plain JSON object keys in stable ASCII order without reordering enum/tuple arrays. */
 export const canonicalizeJsonSchema = <T>(value: T): T => {
   if (Array.isArray(value)) {
     return value.map((item) => canonicalizeJsonSchema(item)) as T;
@@ -15,7 +15,20 @@ export const canonicalizeJsonSchema = <T>(value: T): T => {
   if (!Predicate.isObject(value)) return value;
   const sorted: JsonObject = {};
   for (const key of Object.keys(value).toSorted(compareStableKey)) {
-    sorted[key] = canonicalizeJsonSchema((value as JsonObject)[key]);
+    const raw = (value as JsonObject)[key];
+    const normalized =
+      key === "required" &&
+      Array.isArray(raw) &&
+      raw.every((item): item is string => typeof item === "string")
+        ? Array.from(new Set(raw)).toSorted(compareStableKey)
+        : canonicalizeJsonSchema(raw);
+    // Use defineProperty so own property names like "__proto__" are preserved instead of mutating the prototype.
+    Object.defineProperty(sorted, key, {
+      value: normalized,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
   return sorted as T;
 };

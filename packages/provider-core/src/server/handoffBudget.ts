@@ -163,8 +163,8 @@ const ERROR_LINE_PATTERN =
 const DIAGNOSTIC_ERROR_PATTERN =
   /\b(?:assertionerror|typeerror|referenceerror|syntaxerror|rangeerror|exception|traceback|ts\d{4}|err_[a-z0-9_]+|enoent|eacces|econnrefused|fatal|panic)\b|\berror\s*:/iu;
 const STACK_NODE_MODULES_PATTERN = /^\s*at\s+.*node_modules/u;
-const FILE_PATH_PATTERN =
-  /(?:^|[\s"'`(,=:])((?:\.{1,2}\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10})(?::\d+(?::\d+)?)?(?=$|[\s"'`),;:!?\]])/gu;
+const FILE_PATH_TOKEN_PATTERN =
+  /^(?:\.{1,2}\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}(?::\d+(?::\d+)?)?$/u;
 const DIFF_FILE_HEADER_PATTERN = /^(?:diff --git a\/.+ b\/(.+)|\+\+\+ b\/(.+)|--- a\/(.+))$/gmu;
 const PR_REF_PATTERN = /\bPR\s*#(\d{1,7})\b|\/pull\/(\d{1,7})\b|\(#(\d{1,7})\)/giu;
 const COMMIT_SHA_PATTERN =
@@ -185,6 +185,44 @@ const BRANCH_STOP_WORDS = new Set([
   "this",
 ]);
 
+const CREDENTIAL_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s"',;)}\]]+/giu, "$1[REDACTED]"],
+  [/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^:@\s/]+:[^@\s/]+)@/gu, "$1[REDACTED]@"],
+  [
+    /\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/gu,
+    "[REDACTED]",
+  ],
+  [
+    /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|token)\s*[:=]\s*['"]?)([^\s'",;)}\]]{6,})/giu,
+    "$1[REDACTED]",
+  ],
+  [
+    /([?&](?:token|access_token|api_key|apikey|key|secret|password|sig|signature|auth)=)([^&#\s"']+)/giu,
+    "$1[REDACTED]",
+  ],
+];
+
+function sanitizeHandoffText(text: string): string {
+  let cleaned = stripCrossAccountReasoningMetadata(text);
+  for (const [pattern, replacement] of CREDENTIAL_PATTERNS) {
+    pattern.lastIndex = 0;
+    cleaned = cleaned.replace(pattern, replacement);
+  }
+  return cleaned;
+}
+
+function appendAll<T>(target: Array<T>, items: ReadonlyArray<T>): void {
+  for (let i = 0; i < items.length; i += 1) {
+    target.push(items[i]!);
+  }
+}
+
+function formatRecoveryPointer(threadId: string | undefined, itemId: string): string {
+  return threadId
+    ? `thread_read(threadId="${threadId}", itemId="${itemId}", view="activity")`
+    : `thread_read(itemId="${itemId}", view="activity")`;
+}
+
 function isClosingFence(line: string, fenceChar: string, minLength: number): boolean {
   const trimmed = line.trimStart();
   let count = 0;
@@ -192,6 +230,41 @@ function isClosingFence(line: string, fenceChar: string, minLength: number): boo
     count += 1;
   }
   return count >= minLength && trimmed.slice(count).trim().length === 0;
+}
+
+interface FencedBlockSpan {
+  readonly startIndex: number;
+  readonly endIndex: number;
+  readonly lang: string;
+}
+
+function scanFencedBlocks(rawLines: ReadonlyArray<string>): ReadonlyArray<FencedBlockSpan> {
+  const blocks: Array<FencedBlockSpan> = [];
+  let open: {
+    readonly startIndex: number;
+    readonly fenceChar: string;
+    readonly fenceLength: number;
+    readonly lang: string;
+  } | null = null;
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i]!;
+    if (open === null) {
+      const trimmed = line.trimStart();
+      const firstChar = trimmed[0];
+      if (firstChar !== "`" && firstChar !== "~") continue;
+      let count = 0;
+      while (count < trimmed.length && trimmed[count] === firstChar) count += 1;
+      if (count < 3) continue;
+      const rest = trimmed.slice(count);
+      if (firstChar === "`" && rest.includes("`")) continue;
+      const lang = rest.trim().split(/\s+/u)[0] ?? "";
+      open = { startIndex: i, fenceChar: firstChar, fenceLength: count, lang };
+    } else if (isClosingFence(line, open.fenceChar, open.fenceLength)) {
+      blocks.push({ startIndex: open.startIndex, endIndex: i, lang: open.lang });
+      open = null;
+    }
+  }
+  return blocks;
 }
 
 function lineCount(text: string): number {
@@ -217,17 +290,22 @@ function safeSliceTail(text: string, maxChars: number): string {
 }
 
 function extractFilePaths(text: string, limit = 8): ReadonlyArray<string> {
-  const cleaned = stripCrossAccountReasoningMetadata(text);
+  const cleaned = sanitizeHandoffText(text);
   const found: Array<string> = [];
   const seen = new Set<string>();
   const pushPath = (raw: string | undefined) => {
     if (raw === undefined) return;
-    const path = raw.trim().replace(/^['"`]|['"`]$/gu, "");
+    const path = raw
+      .trim()
+      .replace(/^['"`]|['"`]$/gu, "")
+      .replace(/:\d+(?::\d+)?$/u, "");
     if (
       path.length === 0 ||
+      path.length > 260 ||
       path === "/dev/null" ||
       path.startsWith("http://") ||
       path.startsWith("https://") ||
+      path.includes("[REDACTED]") ||
       seen.has(path)
     ) {
       return;
@@ -242,30 +320,28 @@ function extractFilePaths(text: string, limit = 8): ReadonlyArray<string> {
     if (found.length >= limit) return found;
   }
 
-  FILE_PATH_PATTERN.lastIndex = 0;
-  for (const match of cleaned.matchAll(FILE_PATH_PATTERN)) {
-    const candidate = match[1];
-    if (candidate === undefined) continue;
-    // Skip URL path segments that follow a host/scheme delimiter in the full match prefix.
-    const index = match.index ?? 0;
-    const before = cleaned.slice(Math.max(0, index - 8), index + 1);
-    if (before.includes("://")) continue;
+  for (const token of cleaned.split(/[\s"'`(,=;!?[\]{}<>]+/u)) {
+    if (token.length < 4 || token.length > 260 || !token.includes("/") || token.includes("://")) {
+      continue;
+    }
+    const candidate = token.replace(/[.,;:!?)]+$/u, "");
+    if (!FILE_PATH_TOKEN_PATTERN.test(candidate)) continue;
+    const bare = candidate.replace(/:\d+(?::\d+)?$/u, "");
     // Skip git diff `a/...` and `b/...` prefixes once the bare repo path is already extracted.
-    const unprefixed =
-      candidate.startsWith("a/") || candidate.startsWith("b/") ? candidate.slice(2) : undefined;
+    const unprefixed = bare.startsWith("a/") || bare.startsWith("b/") ? bare.slice(2) : undefined;
     if (unprefixed !== undefined && seen.has(unprefixed)) continue;
-    pushPath(candidate);
+    pushPath(bare);
     if (found.length >= limit) return found;
   }
   return found;
 }
 
 function extractGitAndPrRefs(text: string, limit = 6): ReadonlyArray<string> {
-  const cleaned = stripCrossAccountReasoningMetadata(text);
+  const cleaned = sanitizeHandoffText(text);
   const found: Array<string> = [];
   const seen = new Set<string>();
   const pushRef = (ref: string) => {
-    if (!ref || seen.has(ref)) return;
+    if (!ref || ref.includes("[REDACTED]") || seen.has(ref)) return;
     seen.add(ref);
     found.push(ref);
   };
@@ -292,6 +368,7 @@ function extractGitAndPrRefs(text: string, limit = 6): ReadonlyArray<string> {
       branch !== "--" &&
       !branch.startsWith("-") &&
       !branch.includes("://") &&
+      !branch.includes("[REDACTED]") &&
       !BRANCH_STOP_WORDS.has(branch.toLowerCase()) &&
       !/^\d+$/u.test(branch)
     ) {
@@ -304,7 +381,7 @@ function extractGitAndPrRefs(text: string, limit = 6): ReadonlyArray<string> {
 }
 
 function extractErrorSummaryLines(text: string, limit = 3): ReadonlyArray<string> {
-  const cleaned = stripCrossAccountReasoningMetadata(text);
+  const cleaned = sanitizeHandoffText(text);
   const diagnostics: Array<string> = [];
   const general: Array<string> = [];
   const fallback: Array<string> = [];
@@ -331,9 +408,10 @@ function extractErrorSummaryLines(text: string, limit = 3): ReadonlyArray<string
 
 function summarizeDiffLines(
   lines: ReadonlyArray<string>,
+  threadId: string | undefined,
   itemId: string,
 ): { readonly summary: string; readonly chars: number } {
-  const body = lines.join("\n");
+  const body = sanitizeHandoffText(lines.join("\n"));
   let additions = 0;
   let deletions = 0;
   for (const line of lines) {
@@ -346,9 +424,9 @@ function summarizeDiffLines(
     `Diff omitted (${lines.length} lines, ${body.length} chars; +${additions}/-${deletions})`,
     ...(files.length > 0 ? [`files=${files.join(", ")}`] : []),
     ...(refs.length > 0 ? [`refs=${refs.join(", ")}`] : []),
-    `recover via thread_read(itemId="${itemId}")`,
+    `recover via ${formatRecoveryPointer(threadId, itemId)}`,
   ];
-  return { summary: `[${parts.join("; ")}]`, chars: body.length };
+  return { summary: sanitizeHandoffText(`[${parts.join("; ")}]`), chars: body.length };
 }
 
 function looksLikeUnifiedDiff(lines: ReadonlyArray<string>, lang: string): boolean {
@@ -374,13 +452,20 @@ function normalizeBlockKey(body: string): string {
 function compactCommandForReferenceFirst(
   item: Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }>,
 ): { readonly text: string; readonly compacted: boolean } {
-  const output = item.output ?? "";
-  const lines = lineCount(output);
-  if (output.length <= REFERENCE_COMMAND_INLINE_CHARS && lines <= REFERENCE_COMMAND_INLINE_LINES) {
+  // Sanitize thinking blocks and credentials BEFORE any extraction or tail truncation.
+  const sanitizedInput = sanitizeHandoffText(item.input);
+  const sanitizedOutput = sanitizeHandoffText(item.output ?? "");
+  const lines = lineCount(sanitizedOutput);
+  if (
+    sanitizedOutput.length <= REFERENCE_COMMAND_INLINE_CHARS &&
+    lines <= REFERENCE_COMMAND_INLINE_LINES
+  ) {
     return {
-      text: [`Command: ${item.input}`, `Exit code: ${item.exitCode ?? "unknown"}`, output].join(
-        "\n",
-      ),
+      text: [
+        `Command: ${sanitizedInput}`,
+        `Exit code: ${item.exitCode ?? "unknown"}`,
+        sanitizedOutput,
+      ].join("\n"),
       compacted: false,
     };
   }
@@ -388,28 +473,32 @@ function compactCommandForReferenceFirst(
     (item.exitCode !== undefined && item.exitCode !== 0) ||
     item.outputIndicatesFailure === true ||
     item.status === "failed";
-  const combined = `${item.input}\n${output}`;
+  const combined = `${sanitizedInput}\n${sanitizedOutput}`;
   const files = extractFilePaths(combined, 6);
   const refs = extractGitAndPrRefs(combined, 4);
-  const errors = failed ? extractErrorSummaryLines(output, 3) : [];
+  const errors = failed ? extractErrorSummaryLines(sanitizedOutput, 3) : [];
   const compactTail =
     failed && errors.length === 0
-      ? compactCheckpointLine(safeSliceTail(output.trim(), REFERENCE_ERROR_TAIL_CHARS), 260)
+      ? compactCheckpointLine(
+          safeSliceTail(sanitizedOutput.trim(), REFERENCE_ERROR_TAIL_CHARS),
+          260,
+        )
       : "";
   const parts = [
-    `Command: ${safeSliceHead(item.input.replace(/\s+/gu, " ").trim(), REFERENCE_COMMAND_INPUT_MAX_CHARS)}`,
+    `Command: ${safeSliceHead(sanitizedInput.replace(/\s+/gu, " ").trim(), REFERENCE_COMMAND_INPUT_MAX_CHARS)}`,
     `Exit code: ${item.exitCode ?? "unknown"}`,
-    `[Output omitted: ${output.length} chars, ${lines} lines; recover via thread_read(itemId="${item.id}")]`,
+    `[Output omitted: ${sanitizedOutput.length} chars, ${lines} lines; recover via ${formatRecoveryPointer(item.threadId, item.id)}]`,
     ...(errors.length > 0 ? [`Errors: ${errors.join(" | ")}`] : []),
     ...(compactTail.length > 0 ? [`Tail: ${compactTail}`] : []),
     ...(files.length > 0 ? [`Files: ${files.join(", ")}`] : []),
     ...(refs.length > 0 ? [`Refs: ${refs.join(", ")}`] : []),
   ];
-  return { text: parts.join("\n"), compacted: true };
+  return { text: sanitizeHandoffText(parts.join("\n")), compacted: true };
 }
 
 function compactUnfencedDiffs(
   lines: ReadonlyArray<string>,
+  threadId: string | undefined,
   itemId: string,
 ): { readonly lines: ReadonlyArray<string>; readonly compacted: boolean } {
   const out: Array<string> = [];
@@ -460,10 +549,10 @@ function compactUnfencedDiffs(
       hasHunk &&
       (block.length > REFERENCE_DIFF_INLINE_LINES || charLen > REFERENCE_DIFF_INLINE_CHARS)
     ) {
-      out.push(summarizeDiffLines(block, itemId).summary);
+      out.push(summarizeDiffLines(block, threadId, itemId).summary);
       compacted = true;
     } else {
-      out.push(...block);
+      appendAll(out, block);
     }
     i = j;
   }
@@ -472,50 +561,27 @@ function compactUnfencedDiffs(
 
 function compactVerboseMessageContent(
   text: string,
+  threadId: string | undefined,
   itemId: string,
   latestOccurrenceByDigest: ReadonlyMap<string, string>,
 ): { readonly text: string; readonly compacted: boolean } {
-  const rawLines = text.split(/\r?\n/u);
+  const sanitizedText = sanitizeHandoffText(text);
+  const rawLines = sanitizedText.split(/\r?\n/u);
+  const fencedSpans = scanFencedBlocks(rawLines);
   const out: Array<string> = [];
-  let pendingPlain: Array<string> = [];
   let compacted = false;
 
-  const flushPlain = () => {
-    if (pendingPlain.length === 0) return;
-    const processed = compactUnfencedDiffs(pendingPlain, itemId);
+  const pushPlainRange = (start: number, end: number) => {
+    if (start >= end) return;
+    const processed = compactUnfencedDiffs(rawLines.slice(start, end), threadId, itemId);
     if (processed.compacted) compacted = true;
-    out.push(...processed.lines);
-    pendingPlain = [];
+    appendAll(out, processed.lines);
   };
 
-  let i = 0;
-  while (i < rawLines.length) {
-    const line = rawLines[i]!;
-    const fenceMatch = /^(`{3,}|~{3,})([^\r\n]*)$/u.exec(line.trimStart());
-    if (!fenceMatch) {
-      pendingPlain.push(line);
-      i += 1;
-      continue;
-    }
-    const fenceMarker = fenceMatch[1]!;
-    const fenceChar = fenceMarker[0]!;
-    const lang = fenceMatch[2]!.trim().split(/\s+/u)[0] ?? "";
-    let j = i + 1;
-    let closed = false;
-    while (j < rawLines.length) {
-      if (isClosingFence(rawLines[j]!, fenceChar, fenceMarker.length)) {
-        closed = true;
-        break;
-      }
-      j += 1;
-    }
-    if (!closed) {
-      pendingPlain.push(line);
-      i += 1;
-      continue;
-    }
-    flushPlain();
-    const blockLines = rawLines.slice(i + 1, j);
+  let cursor = 0;
+  for (const span of fencedSpans) {
+    pushPlainRange(cursor, span.startIndex);
+    const blockLines = rawLines.slice(span.startIndex + 1, span.endIndex);
     const body = blockLines.join("\n");
     const key = normalizeBlockKey(body);
     const latestOwner =
@@ -524,16 +590,16 @@ function compactVerboseMessageContent(
         ? latestOccurrenceByDigest.get(key)
         : undefined;
     if (latestOwner !== undefined && latestOwner !== itemId) {
-      const label = lang || "code/content";
+      const label = span.lang || "code/content";
       out.push(
-        `[Duplicate ${label} block omitted (${blockLines.length} lines, ${body.length} chars); latest in item=${latestOwner}; recover via thread_read(itemId="${itemId}")]`,
+        `[Duplicate ${label} block omitted (${blockLines.length} lines, ${body.length} chars); latest in item=${latestOwner}; recover via ${formatRecoveryPointer(threadId, itemId)}]`,
       );
       compacted = true;
     } else if (
-      looksLikeUnifiedDiff(blockLines, lang) &&
+      looksLikeUnifiedDiff(blockLines, span.lang) &&
       (blockLines.length > REFERENCE_DIFF_INLINE_LINES || body.length > REFERENCE_DIFF_INLINE_CHARS)
     ) {
-      out.push(summarizeDiffLines(blockLines, itemId).summary);
+      out.push(summarizeDiffLines(blockLines, threadId, itemId).summary);
       compacted = true;
     } else if (
       blockLines.length > REFERENCE_FENCE_INLINE_LINES ||
@@ -542,24 +608,26 @@ function compactVerboseMessageContent(
       const files = extractFilePaths(body, 6);
       const refs = extractGitAndPrRefs(body, 4);
       const errors = extractErrorSummaryLines(body, 2);
-      const label = lang || "code/log";
+      const label = span.lang || "code/log";
       const parts = [
         `${label} block omitted (${blockLines.length} lines, ${body.length} chars)`,
         ...(files.length > 0 ? [`files=${files.join(", ")}`] : []),
         ...(errors.length > 0 ? [`errors=${errors.join(" | ")}`] : []),
         ...(refs.length > 0 ? [`refs=${refs.join(", ")}`] : []),
-        `recover via thread_read(itemId="${itemId}")`,
+        `recover via ${formatRecoveryPointer(threadId, itemId)}`,
       ];
-      out.push(`[${parts.join("; ")}]`);
+      out.push(sanitizeHandoffText(`[${parts.join("; ")}]`));
       compacted = true;
     } else {
-      out.push(...rawLines.slice(i, j + 1));
+      appendAll(out, rawLines.slice(span.startIndex, span.endIndex + 1));
     }
-    i = j + 1;
+    cursor = span.endIndex + 1;
   }
-  flushPlain();
+  pushPlainRange(cursor, rawLines.length);
 
-  return compacted ? { text: out.join("\n"), compacted: true } : { text, compacted: false };
+  return compacted
+    ? { text: sanitizeHandoffText(out.join("\n")), compacted: true }
+    : { text: sanitizedText, compacted: false };
 }
 
 function collectLatestFencedBlockOwners(
@@ -574,34 +642,9 @@ function collectLatestFencedBlockOwners(
           ? item.markdown
           : undefined;
     if (text === undefined || (!text.includes("```") && !text.includes("~~~"))) continue;
-    const rawLines = text.split(/\r?\n/u);
-    let i = 0;
-    while (i < rawLines.length) {
-      const fenceMatch = /^(`{3,}|~{3,})([^\r\n]*)$/u.exec(rawLines[i]!.trimStart());
-      if (!fenceMatch) {
-        i += 1;
-        continue;
-      }
-      const fenceMarker = fenceMatch[1]!;
-      const fenceChar = fenceMarker[0]!;
-      let j = i + 1;
-      let closed = false;
-      while (j < rawLines.length) {
-        const trimmed = rawLines[j]!.trimStart();
-        if (
-          trimmed.startsWith(fenceChar.repeat(fenceMarker.length)) &&
-          trimmed.replace(new RegExp(`^${fenceChar}+`, "u"), "").trim().length === 0
-        ) {
-          closed = true;
-          break;
-        }
-        j += 1;
-      }
-      if (!closed) {
-        i += 1;
-        continue;
-      }
-      const blockLines = rawLines.slice(i + 1, j);
+    const rawLines = sanitizeHandoffText(text).split(/\r?\n/u);
+    for (const span of scanFencedBlocks(rawLines)) {
+      const blockLines = rawLines.slice(span.startIndex + 1, span.endIndex);
       const body = blockLines.join("\n");
       if (
         body.length >= REFERENCE_DUPLICATE_BLOCK_MIN_CHARS &&
@@ -609,7 +652,6 @@ function collectLatestFencedBlockOwners(
       ) {
         owners.set(normalizeBlockKey(body), item.id);
       }
-      i = j + 1;
     }
   }
   return owners;
@@ -689,9 +731,14 @@ export function prepareReferenceFirstHistory(
           item.type === "user_message" ||
           item.type === "proposed_plan")
       ) {
-        const compact = compactVerboseMessageContent(message.text, item.id, latestBlockOwners);
-        if (compact.compacted) {
-          compactedCount += 1;
+        const compact = compactVerboseMessageContent(
+          message.text,
+          item.threadId,
+          item.id,
+          latestBlockOwners,
+        );
+        if (compact.compacted || compact.text !== message.text) {
+          if (compact.compacted) compactedCount += 1;
           message = { ...message, text: compact.text };
         }
       }
@@ -960,7 +1007,7 @@ export function sanitizeItemsForCrossAccountHandoff(
 }
 
 function compactCheckpointLine(text: string, maxChars = 180): string {
-  const singleLine = stripCrossAccountReasoningMetadata(text).replace(/\s+/g, " ").trim();
+  const singleLine = sanitizeHandoffText(text).replace(/\s+/g, " ").trim();
   if (singleLine.length <= maxChars) return singleLine;
   let end = Math.max(0, maxChars - 1);
   const codeUnit = singleLine.charCodeAt(end - 1);
@@ -1012,13 +1059,15 @@ export function buildStructuredHandoffCheckpoint(input: {
 }): string {
   const maxBytes = Math.max(0, Math.floor(input.maxBytes ?? DEFAULT_CHECKPOINT_MAX_BYTES));
   if (maxBytes === 0) return "";
-  const userMessages = input.items.filter(
+  // Always sanitize before extracting checkpoint signals so orphan/reasoning/secret items cannot leak.
+  const safeItems = sanitizeItemsForCrossAccountHandoff(input.items);
+  const userMessages = safeItems.filter(
     (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "user_message" }> =>
       item.type === "user_message" && item.text.trim().length > 0,
   );
-  const assistantMessages = input.items.filter(
+  const assistantMessages = safeItems.filter(
     (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> =>
-      item.type === "assistant_message" && stripCrossAccountReasoningMetadata(item.text).length > 0,
+      item.type === "assistant_message" && sanitizeHandoffText(item.text).length > 0,
   );
 
   // 1. Goal
@@ -1051,7 +1100,7 @@ export function buildStructuredHandoffCheckpoint(input: {
   const inProgressCandidates: Array<string> = [];
   const blockedCandidates: Array<string> = [];
   let latestUnfinishedTodoSteps: ReadonlyArray<string> = [];
-  for (const item of input.items) {
+  for (const item of safeItems) {
     if (item.type === "command_execution") {
       if (item.status === "completed" && item.exitCode === 0) {
         doneCandidates.push(`Ran \`${compactCheckpointLine(item.input, 90)}\` (exit 0)`);
@@ -1100,7 +1149,7 @@ export function buildStructuredHandoffCheckpoint(input: {
 
   // 4. Modified Files
   const modifiedFileCandidates: Array<string> = [];
-  for (const item of input.items.toReversed()) {
+  for (const item of safeItems.toReversed()) {
     if (item.type === "file_change") {
       if (item.changes && item.changes.length > 0) {
         for (const change of item.changes) modifiedFileCandidates.push(change.path);
@@ -1125,15 +1174,16 @@ export function buildStructuredHandoffCheckpoint(input: {
   // 5. Key Decisions, Refs & Errors
   const decisionCandidates: Array<string> = [];
   const refCandidates: Array<string> = [];
-  for (const item of input.items.toReversed()) {
-    if (item.type === "reasoning") continue;
+  for (const item of safeItems.toReversed()) {
     if (item.type === "command_execution") {
-      refCandidates.push(...extractGitAndPrRefs(`${item.input}\n${item.output ?? ""}`, 4));
+      const sanitizedCmd = sanitizeHandoffText(`${item.input}\n${item.output ?? ""}`);
+      refCandidates.push(...extractGitAndPrRefs(sanitizedCmd, 4));
       if (
         (item.exitCode !== undefined && item.exitCode !== null && item.exitCode !== 0) ||
         item.outputIndicatesFailure === true
       ) {
-        const errorDetail = item.output ? extractErrorSummaryLines(item.output, 1)[0] : undefined;
+        const sanitizedOut = sanitizeHandoffText(item.output ?? "");
+        const errorDetail = sanitizedOut ? extractErrorSummaryLines(sanitizedOut, 1)[0] : undefined;
         decisionCandidates.push(
           errorDetail
             ? `Command failed (exit ${item.exitCode ?? "unknown"}): \`${compactCheckpointLine(item.input, 70)}\`: ${errorDetail}`
@@ -1143,7 +1193,7 @@ export function buildStructuredHandoffCheckpoint(input: {
     } else if (item.type === "error") {
       decisionCandidates.push(`Error: ${compactCheckpointLine(item.failure.message, 150)}`);
     } else if (item.type === "assistant_message" || item.type === "user_message") {
-      const cleaned = stripCrossAccountReasoningMetadata(item.text);
+      const cleaned = sanitizeHandoffText(item.text);
       refCandidates.push(...extractGitAndPrRefs(cleaned, 4));
       if (item.type === "assistant_message") {
         for (const rawLine of cleaned.split(/\r?\n/u)) {
@@ -1219,7 +1269,9 @@ export function buildStructuredHandoffCheckpoint(input: {
     },
   ] as const;
 
-  const fullRendered = [header, ...rawSections.map((s) => `${s.prefix}${s.body}`)].join("\n");
+  const fullRendered = sanitizeHandoffText(
+    [header, ...rawSections.map((s) => `${s.prefix}${s.body}`)].join("\n"),
+  );
   if (Buffer.byteLength(fullRendered) <= maxBytes) {
     return fullRendered;
   }
@@ -1259,10 +1311,14 @@ export function buildStructuredHandoffCheckpoint(input: {
     remaining -= distributed;
   }
 
-  const rendered = [
-    header,
-    ...rawSections.map((s, idx) => `${s.prefix}${truncateUtf8ToBytes(s.body, allocations[idx]!)}`),
-  ].join("\n");
+  const rendered = sanitizeHandoffText(
+    [
+      header,
+      ...rawSections.map(
+        (s, idx) => `${s.prefix}${truncateUtf8ToBytes(s.body, allocations[idx]!)}`,
+      ),
+    ].join("\n"),
+  );
   // Strictly honor any positive maxBytes even when framing alone exceeds an ultra-tight budget.
   return Buffer.byteLength(rendered) <= maxBytes
     ? rendered

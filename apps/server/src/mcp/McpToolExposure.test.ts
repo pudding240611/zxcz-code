@@ -1,7 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
-import { canonicalizeJsonSchema, compareStableKey } from "./advertisedJsonSchema.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 
 describe("McpToolExposure deterministic ordering", () => {
@@ -9,42 +8,42 @@ describe("McpToolExposure deterministic ordering", () => {
     {
       name: "worktree_status",
       description: "Inspect branch and worktree status.",
-      inputSchema: canonicalizeJsonSchema({
+      inputSchema: {
         type: "object",
         properties: { z: { type: "string" }, a: { type: "string" } },
-      }),
+      },
     },
     {
       name: "worktree_list",
       description: "List branch refs and worktree paths.",
-      inputSchema: canonicalizeJsonSchema({
+      inputSchema: {
         type: "object",
         properties: { query: { type: "string" } },
-      }),
+      },
     },
     {
       name: "worktree_handoff",
       description: "Move this thread into a worktree.",
-      inputSchema: canonicalizeJsonSchema({
+      inputSchema: {
         type: "object",
         properties: { branch: { type: "string" } },
-      }),
+      },
     },
   ];
 
   it.effect(
-    "returns byte-identical search results when fed canonicalized tool sets from different registration orders",
+    "returns byte-identical search results for unsorted and reversed tool inputs when sortTiesByName is enabled",
     () =>
       Effect.gen(function* () {
-        const canonicalize = (tools: ReadonlyArray<McpToolExposure.SearchableTool>) =>
-          tools.toSorted((a, b) => compareStableKey(a.name, b.name));
         const exposureA = McpToolExposure.make(
-          () => canonicalize(sampleTools),
+          () => sampleTools,
           () => Effect.void,
+          { sortTiesByName: true },
         );
         const exposureB = McpToolExposure.make(
-          () => canonicalize(sampleTools.toReversed()),
+          () => sampleTools.toReversed(),
           () => Effect.void,
+          { sortTiesByName: true },
         );
 
         for (const mode of ["deferred", "deferred-proxy"] as const) {

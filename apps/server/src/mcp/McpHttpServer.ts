@@ -1462,6 +1462,9 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
               name: tool.name,
               ...(tool.description === undefined ? {} : { description: tool.description }),
               inputSchema: canonicalizeJsonSchema(tool.inputSchema),
+              ...(tool.outputSchema === undefined
+                ? {}
+                : { outputSchema: canonicalizeJsonSchema(tool.outputSchema) }),
               ...(tool.annotations === undefined ? {} : { annotations: tool.annotations }),
             })),
         ).pipe(
@@ -1473,8 +1476,16 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
             ? tool.name
             : "";
         const canonicalRemoteTools = remoteTools.map((tool) =>
-          Predicate.isObject(tool) && !Array.isArray(tool) && "inputSchema" in tool
-            ? { ...tool, inputSchema: canonicalizeJsonSchema(tool.inputSchema) }
+          Predicate.isObject(tool) && !Array.isArray(tool)
+            ? {
+                ...tool,
+                ...("inputSchema" in tool
+                  ? { inputSchema: canonicalizeJsonSchema(tool.inputSchema) }
+                  : {}),
+                ...("outputSchema" in tool
+                  ? { outputSchema: canonicalizeJsonSchema(tool.outputSchema) }
+                  : {}),
+              }
             : tool,
         );
         const mergedTools = [...canonicalRemoteTools, ...orchestrationTools].toSorted((a, b) =>
@@ -2608,6 +2619,9 @@ const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(f
               tool: new McpSchema.Tool({
                 ...options.tool,
                 inputSchema: advertisedJsonSchema(tool),
+                ...(options.tool.outputSchema === undefined
+                  ? {}
+                  : { outputSchema: canonicalizeJsonSchema(options.tool.outputSchema) }),
               }),
             },
       );
@@ -2861,6 +2875,7 @@ const layerToolExposure = Layer.effect(
             requiresPrivateMemory: isMemoryTool(tool.name),
           })),
       () => server.notifications["notifications/tools/list_changed"]({}),
+      { sortTiesByName: true },
     );
   }),
 );

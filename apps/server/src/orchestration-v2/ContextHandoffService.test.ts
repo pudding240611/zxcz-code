@@ -4,12 +4,14 @@ import {
   MessageId,
   PlanId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ProviderThread,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -18,8 +20,10 @@ import * as Layer from "effect/Layer";
 
 import {
   DEFAULT_HANDOFF_TOKEN_CAP,
+  handoffBudget,
   handoffByteCap,
 } from "@t3tools/provider-core/server/handoffBudget";
+import { deliverContextHandoffs } from "./ContextHandoffDelivery.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
@@ -543,6 +547,9 @@ it.layer(layerTest)("ContextHandoffService reference-first handoff", (it) => {
         ).join("\n");
         const verboseFailLog = [
           ...Array.from({ length: 180 }, (_, i) => `[build ${i}] compiling module chunk_${i}.ts`),
+          "On branch feat/prompt-cache-and-handoff-efficiency at commit e3dd7fc176 (PR #523)",
+          "Using remote https://bot:supersecret@git.example.com/org/repo.git with api_key=ghp_1234567890abcdefghij123456",
+          "<thinking>SECRET_LOG_THINKING_DO_NOT_LEAK</thinking>",
           "ERROR in apps/server/src/orchestration-v2/ContextHandoffService.ts:565:12",
           "TS2322: Type 'string' is not assignable to type 'number'",
         ].join("\n");
@@ -571,7 +578,7 @@ it.layer(layerTest)("ContextHandoffService reference-first handoff", (it) => {
             ...makeBase("u1", 1),
             type: "user_message",
             messageId: MessageId.make("msg:rf-u1"),
-            text: "Upgrade handoff on branch feat/prompt-cache-and-handoff-efficiency from PR #523 (commit e3dd7fc176). Must never break cross-account sanitization.",
+            text: "Upgrade handoff and fix the typecheck failure. Must never break cross-account sanitization.",
             createdBy: "user",
             creationSource: "web",
             inputIntent: "turn_start",
@@ -633,13 +640,20 @@ it.layer(layerTest)("ContextHandoffService reference-first handoff", (it) => {
             streaming: false,
           },
           {
-            ...makeBase("orphan-tool", 9, "running"),
+            ...makeBase("orphan-cmd", 9, "running"),
+            type: "command_execution",
+            input:
+              "curl -H 'Authorization: Bearer sk-orphan-secret-1234567890abcdef' https://internal.example.com",
+            output: "ORPHAN_RUNNING_SECRET_OUTPUT",
+          },
+          {
+            ...makeBase("orphan-tool", 10, "running"),
             type: "dynamic_tool",
             toolName: "edit_file",
             input: { path: "apps/server/src/orchestration-v2/ContextHandoffService.ts" },
           },
           {
-            ...makeBase("todo-open", 10),
+            ...makeBase("todo-open", 11),
             type: "todo_list",
             planId: PlanId.make("plan:rf"),
             steps: [
@@ -674,16 +688,23 @@ it.layer(layerTest)("ContextHandoffService reference-first handoff", (it) => {
         assert.isBelow(handoffBytes, rawPayloadBytes * 0.35);
         assert.isAtMost(handoffBytes, handoffByteCap(DEFAULT_HANDOFF_TOKEN_CAP));
 
-        // Cross-account privacy sanitization must hold without degradation.
+        // Cross-account privacy sanitization must hold without degradation (including checkpoint & credentials).
         assert.notInclude(handoff.summaryText, "SECRET_REASONING_CHAIN_DO_NOT_LEAK");
         assert.notInclude(handoff.summaryText, "SECRET_INLINE_THOUGHT_DO_NOT_LEAK");
+        assert.notInclude(handoff.summaryText, "SECRET_LOG_THINKING_DO_NOT_LEAK");
+        assert.notInclude(handoff.summaryText, "sk-orphan-secret-1234567890abcdef");
+        assert.notInclude(handoff.summaryText, "ORPHAN_RUNNING_SECRET_OUTPUT");
+        assert.notInclude(handoff.summaryText, "supersecret");
+        assert.notInclude(handoff.summaryText, "ghp_1234567890abcdefghij123456");
         assert.isFalse(
           (handoff.history?.messages ?? []).some(
-            (msg) => msg.itemId === TurnItemId.make("turn-item:orphan-tool"),
+            (msg) =>
+              msg.itemId === TurnItemId.make("turn-item:orphan-tool") ||
+              msg.itemId === TurnItemId.make("turn-item:orphan-cmd"),
           ),
         );
 
-        // Key file paths, error summary, commit/PR/branch refs, and unfinished task state must survive.
+        // Key file paths, error summary, commit/PR/branch refs (extracted from omitted logs), and unfinished task state must survive.
         assert.include(handoff.summaryText, "Structured Handoff Checkpoint:");
         assert.include(handoff.summaryText, "packages/provider-core/src/server/handoffBudget.ts");
         assert.include(
@@ -698,7 +719,48 @@ it.layer(layerTest)("ContextHandoffService reference-first handoff", (it) => {
         assert.include(handoff.summaryText, "commit e3dd7fc176");
         assert.include(handoff.summaryText, "feat/prompt-cache-and-handoff-efficiency");
         assert.include(handoff.summaryText, "Fix TS2322 in ContextHandoffService.ts");
-        assert.include(handoff.summaryText, 'thread_read(itemId="turn-item:c2")');
+        assert.include(
+          handoff.summaryText,
+          'thread_read(threadId="thread:reference-first", itemId="turn-item:c2", view="activity")',
+        );
+
+        // Walk the prepared handoff through real handoffBudget() + deliverContextHandoffs().
+        const targetProviderThread: OrchestrationV2ProviderThread = {
+          id: ProviderThreadId.make("provider-thread:target-acct"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: ProviderInstanceId.make("claude-b"),
+          providerSessionId: null,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const deliveryBudget = handoffBudget({
+          tokenCap: DEFAULT_HANDOFF_TOKEN_CAP,
+          userText: "Continue fixing the typecheck error.",
+          attachments: [],
+          providerThread: targetProviderThread,
+          nativeContextEstimate: 0,
+          modelContextWindow: 200_000,
+        });
+        const delivered = yield* deliverContextHandoffs({
+          handoffs: [handoff],
+          providerThread: targetProviderThread,
+          budget: deliveryBudget,
+          alreadyDeliveredItemIds: new Set(),
+          persist: () => Effect.void,
+        });
+        assert.isAtMost(delivered.historyCost, deliveryBudget);
+        assert.include(delivered.context, "Structured Handoff Checkpoint:");
+        assert.include(delivered.context, "PR #523");
+        assert.notInclude(delivered.context, "ghp_1234567890abcdefghij123456");
 
         // Superseded older file_change item is recorded in omittedItemIds instead of duplicated inline.
         assert.include(handoff.history?.omittedItemIds ?? [], TurnItemId.make("turn-item:f1"));

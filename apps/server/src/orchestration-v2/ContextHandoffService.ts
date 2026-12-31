@@ -569,9 +569,10 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       // Embed the 6-section structured checkpoint in coverage when history is truncated or
       // compacted so key file/ref/error/task state stays upfront for the next account.
       const checkpoint =
-        (initialSelected.omittedItems > 0 || compacted.compactedCount > 0) && input.items.length > 0
+        (initialSelected.omittedItems > 0 || compacted.compactedCount > 0) &&
+        sanitizedItems.length > 0
           ? buildStructuredHandoffCheckpoint({
-              items: input.items,
+              items: sanitizedItems,
               maxBytes: 1_500,
             })
           : "";

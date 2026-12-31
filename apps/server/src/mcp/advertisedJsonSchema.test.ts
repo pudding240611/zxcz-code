@@ -125,13 +125,13 @@ it("merges disjoint string tags only when the multi-value branches share their c
                     op: { enum: ["equals", "notEquals", "startsWith"] },
                     value: { type: "string" },
                   },
-                  required: ["path", "op", "value"],
+                  required: ["op", "path", "value"],
                 },
                 {
                   properties: { op: { enum: ["in"] }, value: { type: "array" } },
-                  required: ["path", "op", "value"],
+                  required: ["op", "path", "value"],
                 },
-                { properties: { op: { enum: ["exists"] } }, required: ["path", "op"] },
+                { properties: { op: { enum: ["exists"] } }, required: ["op", "path"] },
               ],
             },
           },
@@ -164,8 +164,35 @@ it("serializes advertised JSON schemas with deterministic canonical key order ac
   expect(Object.keys(properties)).toEqual(["alpha", "middle", "zebra"]);
   expect(Object.keys(properties.alpha?.properties ?? {})).toEqual(["first", "second"]);
 
-  const objA = canonicalizeJsonSchema({ z: 1, a: { d: true, b: [3, 1, 2] } });
-  const objB = canonicalizeJsonSchema({ a: { b: [3, 1, 2], d: true }, z: 1 });
+  const objA = canonicalizeJsonSchema({
+    z: 1,
+    required: ["zeta", "alpha", "zeta"],
+    enum: ["second", "first"],
+    a: { d: true, b: [3, 1, 2] },
+  });
+  const objB = canonicalizeJsonSchema({
+    a: { b: [3, 1, 2], d: true },
+    enum: ["second", "first"],
+    required: ["alpha", "zeta"],
+    z: 1,
+  });
   expect(JSON.stringify(objA)).toBe(JSON.stringify(objB));
-  expect(JSON.stringify(objA)).toBe('{"a":{"b":[3,1,2],"d":true},"z":1}');
+  expect(JSON.stringify(objA)).toBe(
+    '{"a":{"b":[3,1,2],"d":true},"enum":["second","first"],"required":["alpha","zeta"],"z":1}',
+  );
+
+  // Own "__proto__" property names must survive canonicalization without mutating prototypes.
+  const withProto = JSON.parse(
+    '{"type":"object","properties":{"__proto__":{"type":"string"},"alpha":{"type":"number"}}}',
+  ) as Record<string, unknown>;
+  const canonicalProto = canonicalizeJsonSchema(withProto);
+  expect(JSON.stringify(canonicalProto)).toBe(
+    '{"properties":{"__proto__":{"type":"string"},"alpha":{"type":"number"}},"type":"object"}',
+  );
+  expect(
+    Object.prototype.hasOwnProperty.call(
+      (canonicalProto as { properties: Record<string, unknown> }).properties,
+      "__proto__",
+    ),
+  ).toBe(true);
 });

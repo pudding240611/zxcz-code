@@ -318,7 +318,9 @@ describe("structured cross-account handoff", () => {
     expect(serializedCompacted).toContain("Diff omitted");
     expect(serializedCompacted).toContain("apps/server/src/mcp/McpHttpServer.ts");
     expect(serializedCompacted).toContain("AssertionError:");
-    expect(serializedCompacted).toContain('thread_read(itemId="item:c-fail")');
+    expect(serializedCompacted).toContain(
+      'thread_read(threadId="thread:handoff-struct", itemId="item:c-fail", view="activity")',
+    );
 
     const checkpoint = buildStructuredHandoffCheckpoint({ items });
     expect(checkpoint).toContain("apps/server/src/mcp/McpHttpServer.ts");
@@ -328,5 +330,54 @@ describe("structured cross-account handoff", () => {
     expect(checkpoint).toContain("feat/prompt-cache-and-handoff-efficiency");
     expect(checkpoint).toContain("AssertionError:");
     expect(checkpoint).toContain("Add reference-first handoff tests");
+  });
+
+  it("handles thousands of unclosed fences linearly without stack overflow and scrubs credentials/thinking before truncation", () => {
+    const unclosedFenceBomb = Array.from({ length: 3_000 }, (_, i) => `\`\`\`ts\nline ${i}`).join(
+      "\n",
+    );
+    const tailThinkingAndSecret = [
+      "x".repeat(2_200),
+      "Authorization: Bearer sk-secret-token-1234567890abcdef",
+      "git clone https://bot:supersecret@git.example.com/org/repo.git",
+      "<thinking>SECRET_TAIL_THINKING_BODY_DO_NOT_LEAK</thinking>",
+    ].join("\n");
+
+    const items: ReadonlyArray<OrchestrationV2TurnItem> = [
+      {
+        ...base("a-unclosed", 1),
+        type: "assistant_message",
+        messageId: MessageId.make("msg:a-unclosed"),
+        text: unclosedFenceBomb,
+        streaming: false,
+      },
+      {
+        ...base("c-secret-fail", 2, "failed"),
+        type: "command_execution",
+        input:
+          "curl -H 'Authorization: Bearer sk-secret-token-1234567890abcdef' https://api.example.com",
+        exitCode: 1,
+        output: tailThinkingAndSecret,
+      },
+      {
+        ...base("c-orphan", 3, "running"),
+        type: "command_execution",
+        input: "export API_KEY=ghp_1234567890abcdefghij123456 && deploy",
+        output: "SECRET_ORPHAN_OUTPUT",
+      },
+    ];
+
+    const compacted = prepareReferenceFirstHistory(sanitizeItemsForCrossAccountHandoff(items));
+    const joined = compacted.messages.map((m) => m.text).join("\n");
+    expect(joined).not.toContain("sk-secret-token-1234567890abcdef");
+    expect(joined).not.toContain("supersecret");
+    expect(joined).not.toContain("SECRET_TAIL_THINKING_BODY_DO_NOT_LEAK");
+    expect(joined).not.toContain("SECRET_ORPHAN_OUTPUT");
+
+    const checkpoint = buildStructuredHandoffCheckpoint({ items });
+    expect(checkpoint).not.toContain("sk-secret-token-1234567890abcdef");
+    expect(checkpoint).not.toContain("ghp_1234567890abcdefghij123456");
+    expect(checkpoint).not.toContain("SECRET_TAIL_THINKING_BODY_DO_NOT_LEAK");
+    expect(checkpoint).not.toContain("SECRET_ORPHAN_OUTPUT");
   });
 });
