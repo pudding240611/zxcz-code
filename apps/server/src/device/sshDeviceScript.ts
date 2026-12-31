@@ -90,9 +90,12 @@ const migrateLegacyRoot = () => {
   }
 };
 if (mode !== 'probe') migrateLegacyRoot();
-const root = fs.existsSync(canonicalRoot)
+const defaultRoot = fs.existsSync(canonicalRoot)
   ? canonicalRoot
   : (fs.existsSync(legacyRoot) ? legacyRoot : canonicalRoot);
+const root = fs.existsSync(path.join(canonicalRoot, 'hosts', owner))
+  ? canonicalRoot
+  : (fs.existsSync(path.join(legacyRoot, 'hosts', owner)) ? legacyRoot : defaultRoot);
 const state = path.join(root, 'hosts', owner);
 const resolveAgentEntry = (recordedEntry) => {
   if (!recordedEntry) {
@@ -123,12 +126,20 @@ const toolVersions = (name, requiredVersion, entry, record) => {
   let runningVersion = null;
   if (record?.entryPath && record?.pid) {
     const command = run('ps', ['-p', String(record.pid), '-o', 'command=']).stdout || '';
-    const candidateDirs = new Set([directory, path.join(canonicalRoot, 'tools'), path.join(legacyRoot, 'tools')]);
-    try { candidateDirs.add(fs.realpathSync(directory)); } catch {}
-    runningVersion = installedVersions.find(version => [...candidateDirs].some(dir => {
-      const install = path.join(dir, prefix + version);
-      return record.entryPath === path.join(install, 'node_modules', name, entry) && command.includes(install + path.sep);
-    })) ?? null;
+    const realDir = (() => { try { return fs.realpathSync(directory); } catch { return directory; } })();
+    const samePhysicalToolDirs = [...new Set([
+      directory,
+      realDir,
+      path.join(canonicalRoot, 'tools'),
+      path.join(legacyRoot, 'tools'),
+    ])].filter(dir => {
+      try { return fs.realpathSync(dir) === realDir; } catch { return dir === directory; }
+    });
+    runningVersion = installedVersions.find(version => {
+      const installAliases = samePhysicalToolDirs.map(dir => path.join(dir, prefix + version));
+      return installAliases.some(alias => record.entryPath === path.join(alias, 'node_modules', name, entry))
+        && installAliases.some(alias => command.includes(alias + path.sep));
+    }) ?? null;
   }
   return { requiredVersion, installedVersions, runningVersion };
 };

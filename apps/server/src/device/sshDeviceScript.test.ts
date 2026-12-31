@@ -579,3 +579,116 @@ it.effect("falls back to valid ~/.t3/device when ~/.zxcz/device is a dangling sy
     });
   }),
 );
+
+it.effect(
+  "detects runningVersion when record.entryPath uses legacy symlink and ps uses canonical path",
+  () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      yield* Effect.promise(async () => {
+        const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "zxcz-ssh-alias-ver-"));
+        try {
+          const canonicalRoot = NodePath.join(home, ".zxcz/device");
+          const legacyRoot = NodePath.join(home, ".t3/device");
+          const state = NodePath.join(canonicalRoot, "hosts/owner");
+          const installDir = NodePath.join(
+            canonicalRoot,
+            "tools",
+            `expo-device-hub@${DEVICE_HUB_VERSION}`,
+          );
+          const canonicalEntry = NodePath.join(
+            installDir,
+            "node_modules/expo-device-hub/dist/server/cli.mjs",
+          );
+          const legacyEntry = NodePath.join(
+            legacyRoot,
+            "tools",
+            `expo-device-hub@${DEVICE_HUB_VERSION}`,
+            "node_modules/expo-device-hub/dist/server/cli.mjs",
+          );
+          await executable(NodePath.join(home, "bin/npm"), "echo 10.0.0");
+          await NodeFSP.mkdir(NodePath.dirname(canonicalEntry), { recursive: true });
+          await NodeFSP.writeFile(
+            NodePath.join(installDir, ".install-complete"),
+            DEVICE_HUB_VERSION,
+          );
+          await NodeFSP.writeFile(canonicalEntry, "");
+          await NodeFSP.mkdir(NodePath.dirname(legacyRoot), { recursive: true });
+          await NodeFSP.symlink(canonicalRoot, legacyRoot, "dir");
+          await NodeFSP.mkdir(state, { recursive: true });
+          await NodeFSP.writeFile(
+            NodePath.join(state, "hub.json"),
+            JSON.stringify({
+              owner: "owner",
+              pid: process.pid,
+              port: 1234,
+              entryPath: legacyEntry,
+            }),
+          );
+
+          const mockPsPrelude = `
+const __cp = require('node:child_process');
+const __origSpawnSync = __cp.spawnSync;
+__cp.spawnSync = (cmd, args, opts) => {
+  if (cmd === 'ps') return { status: 0, stdout: ${JSON.stringify(`node ${canonicalEntry} --port 1234\n`)}, stderr: '' };
+  return __origSpawnSync.call(__cp, cmd, args, opts);
+};
+`;
+          const probed = NodeChildProcess.spawnSync(process.execPath, [], {
+            input: mockPsPrelude + remoteDeviceScript("owner", "probe"),
+            env: { HOME: home, PATH: `${NodePath.join(home, "bin")}:/usr/bin:/bin` },
+            encoding: "utf8",
+          });
+          expect(probed.status).toBe(0);
+          expect(JSON.parse(probed.stdout).tools.hub.runningVersion).toBe(DEVICE_HUB_VERSION);
+        } finally {
+          await NodeFSP.rm(home, { recursive: true, force: true });
+        }
+      });
+    }),
+);
+
+it.effect(
+  "selects legacy root per owner when both ~/.zxcz/device and ~/.t3/device exist independently",
+  () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      yield* Effect.promise(async () => {
+        const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "zxcz-ssh-per-owner-"));
+        try {
+          const canonicalRoot = NodePath.join(home, ".zxcz/device");
+          const legacyRoot = NodePath.join(home, ".t3/device");
+          const legacyOwnerState = NodePath.join(legacyRoot, "hosts/legacy-owner");
+          await executable(NodePath.join(home, "bin/npm"), "echo 10.0.0");
+          await NodeFSP.mkdir(NodePath.join(canonicalRoot, "hosts/other-owner"), {
+            recursive: true,
+          });
+          await NodeFSP.mkdir(legacyOwnerState, { recursive: true });
+          await NodeFSP.writeFile(
+            NodePath.join(legacyOwnerState, "hub.json"),
+            JSON.stringify({
+              owner: "legacy-owner",
+              pid: 999999,
+              port: 1234,
+              entryPath: "/nonexistent/cli.mjs",
+            }),
+          );
+
+          const stopped = NodeChildProcess.spawnSync(process.execPath, [], {
+            input: remoteDeviceScript("legacy-owner", "stop"),
+            env: { HOME: home, PATH: `${NodePath.join(home, "bin")}:/usr/bin:/bin` },
+            encoding: "utf8",
+          });
+          expect(stopped.status).toBe(0);
+          await expect(
+            NodeFSP.access(NodePath.join(legacyOwnerState, "hub.json")),
+          ).rejects.toThrow();
+          await expect(
+            NodeFSP.access(NodePath.join(canonicalRoot, "hosts/legacy-owner")),
+          ).rejects.toThrow();
+        } finally {
+          await NodeFSP.rm(home, { recursive: true, force: true });
+        }
+      });
+    }),
+);
