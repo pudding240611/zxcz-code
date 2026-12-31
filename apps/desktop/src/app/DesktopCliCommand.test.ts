@@ -77,6 +77,7 @@ const fakePowerShell = (
       options?.userPathKind ?? ("ExpandString" as "ExpandString" | "String" | "Invalid"),
     failReads: false,
     failEffective: false,
+    corruptRawBytes: false,
     onBeforeWrite: undefined as undefined | (() => void),
     onAfterCompareBeforeCommit: undefined as undefined | (() => void),
     writes: 0,
@@ -122,7 +123,7 @@ const fakePowerShell = (
       const env = { ...(cmdOptions.extendEnv ? inherited : {}), ...cmdOptions.env };
       let exitCode = 0;
       let stdout = "";
-      if (registry.hasPath && registry.userPathKind === "Invalid") {
+      if (registry.hasPath && (registry.userPathKind === "Invalid" || registry.corruptRawBytes)) {
         exitCode = 13;
       } else if (env.ZXCZ_SET === "1") {
         registry.onBeforeWrite?.();
@@ -909,6 +910,17 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
         const invalidKindErr = yield* Effect.flip(invalidKindCmd.install);
         expect(invalidKindErr.message).toContain("Could not read your PATH");
         expect(invalidKindReg.registry.writes).toBe(0);
+
+        // 11. Corrupt odd-byte-length or invalid UTF-16LE registry Path fails closed with zero writes.
+        const corruptReg = fakePowerShell("C:\\UserTools");
+        corruptReg.registry.corruptRawBytes = true;
+        const corruptCmd = yield* commandIn(
+          { home, platform: "win32", env: {} },
+          corruptReg.spawner,
+        );
+        const corruptErr = yield* Effect.flip(corruptCmd.install);
+        expect(corruptErr.message).toContain("Could not read your PATH");
+        expect(corruptReg.registry.writes).toBe(0);
       }),
   );
 });

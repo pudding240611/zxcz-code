@@ -63,6 +63,7 @@ namespace Zxcz {
     private const int ERROR_FILE_NOT_FOUND = 2;
     private const int ERROR_INVALID_DATA = 13;
     private const int ERROR_MORE_DATA = 234;
+    private static readonly UnicodeEncoding STRICT_UTF16 = new UnicodeEncoding(false, false, true);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
@@ -125,8 +126,15 @@ namespace Zxcz {
       } else {
         return ERROR_INVALID_DATA;
       }
-      int evenBytes = (int)(cbData & ~1u);
-      string decoded = evenBytes > 0 ? Encoding.Unicode.GetString(buf, 0, evenBytes) : "";
+      if ((cbData & 1u) != 0) {
+        return ERROR_INVALID_DATA;
+      }
+      string decoded;
+      try {
+        decoded = cbData >= 2 ? STRICT_UTF16.GetString(buf, 0, (int)cbData) : "";
+      } catch (ArgumentException) {
+        return ERROR_INVALID_DATA;
+      }
       char nul = (char)0;
       raw = decoded.Length > 0 && decoded[decoded.Length - 1] == nul ? decoded.Substring(0, decoded.Length - 1) : decoded;
       return 0;
