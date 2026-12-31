@@ -31,7 +31,7 @@ const event = { threadId, terminalId, sequence: 1, createdAt: "2026-01-01T00:00:
 const openSnapshot = (history: string): TerminalSessionSnapshot => ({
   threadId,
   terminalId,
-  cwd: "/repo/.t3/worktrees/feature",
+  cwd: "/repo/.zxcz/worktrees/feature",
   worktreePath: null,
   status: "running",
   pid: 123,
@@ -114,7 +114,7 @@ const makeHarness = Effect.fn(function* (options: {
   );
   const start = runner.runForThread({
     threadId,
-    worktreePath: "/repo/.t3/worktrees/feature",
+    worktreePath: "/repo/.zxcz/worktrees/feature",
     ...(options.canWriteCommand ? { canWriteCommand: options.canWriteCommand } : {}),
     observeCompletion: { onOutputLine: (line) => Queue.offer(outputLines, line) },
     project: {
@@ -158,7 +158,7 @@ describe("ProjectSetupScriptRunner", () => {
       const { opens } = yield* setup();
       expect(opens[0]?.env?.ZXCZ_TERMINAL_SHELL).toBe("");
       expect(opens[0]?.env?.ZXCZ_PROJECT_ROOT).toBe("/repo");
-      expect(opens[0]?.env?.ZXCZ_WORKTREE_PATH).toBe("/repo/.t3/worktrees/feature");
+      expect(opens[0]?.env?.ZXCZ_WORKTREE_PATH).toBe("/repo/.zxcz/worktrees/feature");
     }),
   );
 

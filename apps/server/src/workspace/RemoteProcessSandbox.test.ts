@@ -49,6 +49,7 @@ it("sanitizes host identity and credential env vars while preserving proxy/loopb
     SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
     T3CODE_THREAD_ID: "thread-1",
     ZXCZ_HOME: "/home/real-user/.zxcz",
+    WEBCODEX_HOME: "/home/real-user/.webcodex-server",
     GITHUB_TOKEN: "ghp_secret",
     AWS_SECRET_ACCESS_KEY: "aws_secret",
     XDG_RUNTIME_DIR: "/run/user/1005",
@@ -90,6 +91,7 @@ it("sanitizes host identity and credential env vars while preserving proxy/loopb
   expect(sanitized.SSH_CONNECTION).toBeUndefined();
   expect(sanitized.T3CODE_THREAD_ID).toBeUndefined();
   expect(sanitized.ZXCZ_HOME).toBeUndefined();
+  expect(sanitized.WEBCODEX_HOME).toBeUndefined();
   expect(sanitized.GITHUB_TOKEN).toBeUndefined();
   expect(sanitized.AWS_SECRET_ACCESS_KEY).toBeUndefined();
   expect(sanitized.XDG_RUNTIME_DIR).toBeUndefined();

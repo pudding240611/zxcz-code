@@ -6,7 +6,8 @@ import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import { runSqliteState } from "./t3-sqlite-state.ts";
+import { runSqliteState as runLegacySqliteState } from "./t3-sqlite-state.ts";
+import { runSqliteState } from "./zxcz-sqlite-state.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
@@ -25,11 +26,11 @@ const createFixtureDatabase = Effect.fn("createSqliteStateFixtureDatabase")(func
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: databasePath })));
 });
 
-it.layer(NodeServices.layer)("t3-sqlite-state", (it) => {
+it.layer(NodeServices.layer)("zxcz-sqlite-state", (it) => {
   it.effect("enables checkpoint_fullfsync on its direct connection", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-state-fsync-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-sqlite-state-fsync-" });
       yield* createFixtureDatabase(baseDir);
 
       const result = yield* runSqliteState({
@@ -45,13 +46,33 @@ it.layer(NodeServices.layer)("t3-sqlite-state", (it) => {
     }),
   );
 
+  // Legacy compatibility: ensure callers still importing t3-sqlite-state.ts delegate cleanly.
+  it.effect("keeps legacy t3-sqlite-state entrypoint delegating to zxcz-sqlite-state", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-sqlite-state-compat-" });
+      yield* createFixtureDatabase(baseDir);
+
+      const result = yield* runLegacySqliteState({
+        operation: "query",
+        baseDir,
+        sql: "SELECT id, label FROM fixtures",
+      });
+
+      assert.equal(result.operation, "query");
+      if (result.operation === "query") {
+        assert.deepStrictEqual(result.rows, [{ id: 1, label: "existing" }]);
+      }
+    }),
+  );
+
   it.effect.skipIf(!symlinksSupported)(
     "backs up isolated state before writes and refuses the shared home",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-state-exec-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-sqlite-state-exec-" });
         yield* createFixtureDatabase(baseDir);
 
         const mutation = yield* runSqliteState({
@@ -75,7 +96,7 @@ it.layer(NodeServices.layer)("t3-sqlite-state", (it) => {
         assert.equal(error._tag, "SqliteStateSharedHomeMutationError");
 
         const aliasParent = yield* fs.makeTempDirectoryScoped({
-          prefix: "t3-sqlite-state-alias-",
+          prefix: "zxcz-sqlite-state-alias-",
         });
         const aliasBaseDir = path.join(aliasParent, "shared-home-alias");
         yield* fs.symlink(baseDir, aliasBaseDir);
@@ -91,11 +112,12 @@ it.layer(NodeServices.layer)("t3-sqlite-state", (it) => {
       }),
   );
 
+  // Legacy compatibility: both ~/.zxcz and ~/.t3 live homes remain write-protected.
   it.effect("refuses mutating either ~/.zxcz or ~/.t3 by default", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-state-planb-" });
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-sqlite-state-planb-" });
       for (const dirName of [".zxcz", ".t3"]) {
         const sharedDir = path.join(home, dirName);
         yield* createFixtureDatabase(sharedDir);
@@ -115,7 +137,7 @@ it.layer(NodeServices.layer)("t3-sqlite-state", (it) => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-state-nested-" });
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-sqlite-state-nested-" });
         const home = path.join(root, "home");
 
         for (const dirName of [".zxcz", ".t3"]) {

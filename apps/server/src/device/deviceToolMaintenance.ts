@@ -61,13 +61,15 @@ async function withToolMaintenance(root, operation) {
     maintenanceFs.rmSync(candidate, { recursive: true, force: true });
   }
 }
-function pruneTools(root, specs, flat) {
+function pruneTools(root, specs, flat = false, aliasRoots = []) {
   return withToolMaintenance(root, () => {
-    // Keep installs used by any running helper, including older T3 releases.
+    // Keep installs used by any running helper, including older releases.
     const scan = process.platform === 'win32'
       ? require('node:child_process').spawnSync((process.env.SystemRoot || process.env.windir || 'C:\\Windows') + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process | Select-Object -ExpandProperty CommandLine'], { encoding: 'utf8', timeout: 10000 })
       : require('node:child_process').spawnSync('ps', ['-ax', '-o', 'command='], { encoding: 'utf8', timeout: 10000 });
     if (scan.status !== 0 || !scan.stdout) return;
+    const matchRoots = new Set([root, ...aliasRoots]);
+    try { matchRoots.add(maintenanceFs.realpathSync(root)); } catch {}
     for (const [name, required] of specs) {
       const parent = flat ? root : maintenancePath.join(root, name);
       let names;
@@ -80,14 +82,15 @@ function pruneTools(root, specs, flat) {
         try {
           if (!maintenanceFs.lstatSync(directory).isDirectory()) continue;
           if (maintenanceFs.readFileSync(maintenancePath.join(directory, '.install-complete'), 'utf8').trim() !== version) continue;
-          completed.push({ version, directory, modified: maintenanceFs.statSync(maintenancePath.join(directory, '.install-complete')).mtimeMs });
+          completed.push({ version, item, directory, modified: maintenanceFs.statSync(maintenancePath.join(directory, '.install-complete')).mtimeMs });
         } catch {}
       }
       // Never prune until the required install has completed. Retain the last other successful install.
       if (!completed.some(value => value.version === required)) continue;
       const previous = completed.filter(value => value.version !== required).sort((a, b) => b.modified - a.modified || b.version.localeCompare(a.version, 'en', { numeric: true }))[0]?.version;
-      for (const { version, directory } of completed) {
-        if (version === required || version === previous || scan.stdout.includes(directory + maintenancePath.sep)) continue;
+      for (const { version, item, directory } of completed) {
+        const inUse = [...matchRoots].some(base => scan.stdout.includes((flat ? maintenancePath.join(base, item) : maintenancePath.join(base, name, item)) + maintenancePath.sep));
+        if (version === required || version === previous || inUse) continue;
         maintenanceFs.rmSync(directory, { recursive: true, force: true });
       }
     }

@@ -28,8 +28,6 @@ const SKIP_PREFIXES: ReadonlyArray<string> = [
   "apps/server/src/orchestration-v2/ContextHandoff",
   "apps/server/src/orchestration-v2/PreTurnQuotaSwitch",
   // Explicit backwards-compatibility shims and retirement cleanup/redaction guards
-  "apps/server/src/workspace/RetiredWebCodexGuard.ts",
-  "apps/server/src/workspace/RetiredLegacyRunnerGuard.ts",
   "packages/shared/src/secretScrubber.ts",
   "packages/shared/src/t3McpToolPresentation.ts",
 ];
@@ -47,17 +45,16 @@ const ALLOWED_PHRASE_PATTERNS: ReadonlyArray<{
   { pathPrefix: "apps/server/src/workflows/stepServices.ts", pattern: /\bisWebCodexBound\b/g },
   // Legacy peer client display name prefix kept for backwards-compatible peer pairing
   { pathPrefix: "apps/server/src/peer/PeerClientPairing.ts", pattern: /"T3 Code · "/g },
-  // Security isolation and redaction rules that must still match retired webcodex paths/schemes
+  // Security isolation, redaction, and legacy-directory cleanup rules that must still match retired webcodex paths/schemes
   { pathPrefix: "apps/server/src/auth/serverInternalPaths.ts", pattern: /"webcodex"/g },
+  {
+    pathPrefix: "apps/server/src/workspace/RetiredLegacyRunnerGuard.ts",
+    pattern: /"webcodex"/g,
+  },
   { pathPrefix: "apps/server/src/workspace/RemotePolicy.ts", pattern: /\bwebcodex\b/gi },
   {
     pathPrefix: "apps/server/src/workspace/RemoteProcessSandbox.ts",
-    pattern: /\.webcodex-server/g,
-  },
-  // Explicit retirement notice for removed WebCodex remote workspaces
-  {
-    pathPrefix: "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
-    pattern: /"retired-webcodex-project"|"WebCodex remote workspace was removed"/g,
+    pattern: /\.webcodex-server|WEBCODEX_\.\*/g,
   },
   // Model-facing triage prompt (covered by evals; keep stable unless evals are updated)
   { pathPrefix: "apps/server/src/triage/triagePrompt.ts", pattern: /\bt3 (?:triage|serve)\b/g },
@@ -76,22 +73,6 @@ const ALLOWED_PHRASE_PATTERNS: ReadonlyArray<{
     pathPrefix: "apps/server/src/cloud/ConnectReachability.ts",
     pattern: /\(or `t3 connect link` on older bundled desktop installs\)/g,
   },
-  // Historical/compat relay and updater hints still asserted by existing tests
-  {
-    pathPrefix: "apps/server/src/cloud/relayResponse.ts",
-    pattern: /`t3 connect(?: [a-z-]+)*`/g,
-  },
-  { pathPrefix: "apps/server/src/cloud/CliTokenManager.ts", pattern: /\bt3 connect login\b/g },
-  { pathPrefix: "apps/server/src/cloud/CloudLink.ts", pattern: /`t3 connect link`/g },
-  {
-    pathPrefix: "apps/server/src/cloud/selfUpdate.ts",
-    pattern: /t3@\$\{[^}]+\}|`t3 service install`/g,
-  },
-  {
-    pathPrefix: "apps/server/src/serverOwnership.ts",
-    pattern: /\\?`t3 (?:update|service(?: [a-z-]+)*)\\?`/g,
-  },
-  { pathPrefix: "apps/server/src/serviceLauncher.ts", pattern: /t3@\$\{version\}/g },
 ];
 
 const FEEDBACK_REPORT_PATH = "apps/server/src/feedback/FeedbackReport.ts";
