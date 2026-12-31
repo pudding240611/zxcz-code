@@ -40,12 +40,31 @@ const canonicalRoot = path.join(os.homedir(), '.zxcz', 'device');
 const legacyRoot = path.join(os.homedir(), '.t3', 'device');
 const migrateLegacyRoot = () => {
   if (fs.existsSync(canonicalRoot) || !fs.existsSync(legacyRoot)) return;
+  let legacyStat;
   try {
-    if (fs.lstatSync(legacyRoot).isSymbolicLink()) return;
+    legacyStat = fs.lstatSync(legacyRoot);
   } catch {
     return;
   }
   fs.mkdirSync(path.dirname(canonicalRoot), { recursive: true, mode: 0o700 });
+  if (legacyStat.isSymbolicLink()) {
+    let target;
+    try {
+      if (!fs.statSync(legacyRoot).isDirectory()) return;
+      target = fs.realpathSync(legacyRoot);
+    } catch {
+      return;
+    }
+    try {
+      fs.symlinkSync(target, canonicalRoot, 'dir');
+    } catch (linkError) {
+      if ((linkError.code === 'EEXIST' || linkError.code === 'ENOTEMPTY') && fs.existsSync(canonicalRoot)) {
+        return;
+      }
+      throw linkError;
+    }
+    return;
+  }
   const linkLegacyCompat = () => {
     try { fs.symlinkSync(canonicalRoot, legacyRoot, 'dir'); } catch {}
   };
@@ -57,25 +76,22 @@ const migrateLegacyRoot = () => {
       return;
     }
     if (error.code !== 'EXDEV') throw error;
-    const staging = fs.mkdtempSync(path.join(path.dirname(canonicalRoot), '.device-migrate-'));
+    // Cross-filesystem: link canonicalRoot -> legacyRoot so both paths share the single
+    // live state tree with zero lockless copy/delete window.
     try {
-      fs.cpSync(legacyRoot, staging, { recursive: true, verbatimSymlinks: true });
-      fs.renameSync(staging, canonicalRoot);
-    } catch (copyError) {
-      if ((copyError.code === 'EEXIST' || copyError.code === 'ENOTEMPTY' || copyError.code === 'ENOENT') && fs.existsSync(canonicalRoot)) {
+      fs.symlinkSync(legacyRoot, canonicalRoot, 'dir');
+    } catch (linkError) {
+      if ((linkError.code === 'EEXIST' || linkError.code === 'ENOTEMPTY') && fs.existsSync(canonicalRoot)) {
         return;
       }
-      throw copyError;
-    } finally {
-      fs.rmSync(staging, { recursive: true, force: true });
+      throw linkError;
     }
-    try { fs.rmSync(legacyRoot, { recursive: true, force: true }); } catch {}
-    linkLegacyCompat();
   }
 };
-const root = mode === 'probe'
-  ? (fs.existsSync(canonicalRoot) ? canonicalRoot : (fs.existsSync(legacyRoot) ? legacyRoot : canonicalRoot))
-  : (migrateLegacyRoot(), canonicalRoot);
+if (mode !== 'probe') migrateLegacyRoot();
+const root = fs.existsSync(canonicalRoot)
+  ? canonicalRoot
+  : (fs.existsSync(legacyRoot) ? legacyRoot : canonicalRoot);
 const state = path.join(root, 'hosts', owner);
 const resolveAgentEntry = (recordedEntry) => {
   if (!recordedEntry) {

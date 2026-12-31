@@ -437,3 +437,113 @@ it.effect("prefers existing ~/.zxcz/device over leftover ~/.t3/device without cl
     });
   }),
 );
+
+it.effect(
+  "links ~/.zxcz/device to the target when legacy ~/.t3/device is a directory symlink",
+  () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      yield* Effect.promise(async () => {
+        const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "zxcz-ssh-symlink-"));
+        try {
+          const externalTarget = NodePath.join(home, "external-mount/device");
+          const legacyRoot = NodePath.join(home, ".t3/device");
+          const canonicalRoot = NodePath.join(home, ".zxcz/device");
+          await executable(NodePath.join(home, "bin/npm"), "echo 10.0.0");
+          await NodeFSP.mkdir(NodePath.join(externalTarget, "hosts/owner"), { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(externalTarget, "marker"), "mounted");
+          await NodeFSP.mkdir(NodePath.dirname(legacyRoot), { recursive: true });
+          await NodeFSP.symlink(externalTarget, legacyRoot, "dir");
+
+          const stopped = NodeChildProcess.spawnSync(process.execPath, [], {
+            input: remoteDeviceScript("owner", "stop"),
+            env: { HOME: home, PATH: `${NodePath.join(home, "bin")}:/usr/bin:/bin` },
+            encoding: "utf8",
+          });
+          expect(stopped.status).toBe(0);
+          expect((await NodeFSP.lstat(canonicalRoot)).isSymbolicLink()).toBe(true);
+          expect(await NodeFSP.realpath(canonicalRoot)).toBe(
+            await NodeFSP.realpath(externalTarget),
+          );
+          expect(await NodeFSP.readFile(NodePath.join(canonicalRoot, "marker"), "utf8")).toBe(
+            "mounted",
+          );
+        } finally {
+          await NodeFSP.rm(home, { recursive: true, force: true });
+        }
+      });
+    }),
+);
+
+it.effect(
+  "links ~/.zxcz/device to ~/.t3/device on EXDEV without copying or deleting legacy tree",
+  () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      yield* Effect.promise(async () => {
+        const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "zxcz-ssh-exdev-"));
+        try {
+          const legacyRoot = NodePath.join(home, ".t3/device");
+          const canonicalRoot = NodePath.join(home, ".zxcz/device");
+          await executable(NodePath.join(home, "bin/npm"), "echo 10.0.0");
+          await NodeFSP.mkdir(NodePath.join(legacyRoot, "hosts/owner"), { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(legacyRoot, "marker"), "live-tree");
+
+          const forceExdevPrelude = `
+const __fs = require('node:fs');
+const __origRename = __fs.renameSync;
+__fs.renameSync = (from, to) => {
+  if (String(from).endsWith('.t3/device') && String(to).endsWith('.zxcz/device')) {
+    const err = new Error('cross-device link not permitted');
+    err.code = 'EXDEV';
+    throw err;
+  }
+  return __origRename.call(__fs, from, to);
+};
+`;
+          const stopped = NodeChildProcess.spawnSync(process.execPath, [], {
+            input: forceExdevPrelude + remoteDeviceScript("owner", "stop"),
+            env: { HOME: home, PATH: `${NodePath.join(home, "bin")}:/usr/bin:/bin` },
+            encoding: "utf8",
+          });
+          expect(stopped.status).toBe(0);
+          expect((await NodeFSP.lstat(canonicalRoot)).isSymbolicLink()).toBe(true);
+          expect((await NodeFSP.lstat(legacyRoot)).isDirectory()).toBe(true);
+          expect(await NodeFSP.realpath(canonicalRoot)).toBe(await NodeFSP.realpath(legacyRoot));
+          expect(await NodeFSP.readFile(NodePath.join(canonicalRoot, "marker"), "utf8")).toBe(
+            "live-tree",
+          );
+        } finally {
+          await NodeFSP.rm(home, { recursive: true, force: true });
+        }
+      });
+    }),
+);
+
+it.effect("executes remote command inside .zxcz or legacy .t3 host cwd via brace group", () =>
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) === "win32") return;
+    yield* Effect.promise(async () => {
+      const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "zxcz-ssh-cwd-"));
+      try {
+        const legacyHost = NodePath.join(home, ".t3/device/hosts/owner");
+        const canonicalHost = NodePath.join(home, ".zxcz/device/hosts/owner");
+        await NodeFSP.mkdir(legacyHost, { recursive: true });
+        const cmd = `{ cd "$HOME/.zxcz/device/hosts/owner" 2>/dev/null || cd "$HOME/.t3/device/hosts/owner"; } && exec pwd`;
+
+        const legacyRun = await exec("/bin/sh", ["-c", cmd], { env: { HOME: home } });
+        expect(await NodeFSP.realpath(legacyRun.stdout.trim())).toBe(
+          await NodeFSP.realpath(legacyHost),
+        );
+
+        await NodeFSP.mkdir(canonicalHost, { recursive: true });
+        const canonicalRun = await exec("/bin/sh", ["-c", cmd], { env: { HOME: home } });
+        expect(await NodeFSP.realpath(canonicalRun.stdout.trim())).toBe(
+          await NodeFSP.realpath(canonicalHost),
+        );
+      } finally {
+        await NodeFSP.rm(home, { recursive: true, force: true });
+      }
+    });
+  }),
+);

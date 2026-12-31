@@ -157,7 +157,7 @@ it.effect("preserves installed status after probes and cleans failed agent activ
       expect(failed.stderr).toMatch(/PANIC: emulator SDK is broken$/);
       const runArgs = commandArgs.at(-1)?.join(" ") ?? "";
       expect(runArgs).toContain(
-        `(cd "$HOME/.zxcz/device/hosts/${owners[0]}" 2>/dev/null || cd "$HOME/.t3/device/hosts/${owners[0]}") && exec`,
+        `{ cd "$HOME/.zxcz/device/hosts/${owners[0]}" 2>/dev/null || cd "$HOME/.t3/device/hosts/${owners[0]}"; } && exec`,
       );
     }
     yield* host.platformAvailability("ios");
