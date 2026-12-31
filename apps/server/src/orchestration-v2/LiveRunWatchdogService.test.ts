@@ -1116,31 +1116,35 @@ describe("LiveRunWatchdogService", () => {
           const s3 = yield* watchdog.sweep;
           assert.strictEqual(s3.stalledTerminalized, 3);
 
-          const releases = yield* Ref.get(releasedCalls);
-          const detaches = yield* Ref.get(detachedCalls);
+          const releases = (yield* Ref.get(releasedCalls)).toSorted((a, b) =>
+            a.providerSessionId.localeCompare(b.providerSessionId),
+          );
+          const detaches = (yield* Ref.get(detachedCalls)).toSorted((a, b) =>
+            a.providerSessionId.localeCompare(b.providerSessionId),
+          );
 
           assert.deepStrictEqual(releases, [
-            {
-              providerSessionId: sessionDedicated,
-              ownProviderThreadIds: [pThreadDedicated],
-              throughRunOrdinal: 1,
-              reason: "runtime_error",
-            },
             {
               providerSessionId: sessionBusyFallback,
               ownProviderThreadIds: [pThreadBusyFallback],
               throughRunOrdinal: 1,
               reason: "runtime_error",
             },
+            {
+              providerSessionId: sessionDedicated,
+              ownProviderThreadIds: [pThreadDedicated],
+              throughRunOrdinal: 1,
+              reason: "runtime_error",
+            },
           ]);
           assert.deepStrictEqual(detaches, [
             {
-              providerSessionId: sessionShared,
-              threadId: threadShared,
-            },
-            {
               providerSessionId: sessionBusyFallback,
               threadId: threadBusyFallback,
+            },
+            {
+              providerSessionId: sessionShared,
+              threadId: threadShared,
             },
           ]);
         }).pipe(Effect.provide(layer));

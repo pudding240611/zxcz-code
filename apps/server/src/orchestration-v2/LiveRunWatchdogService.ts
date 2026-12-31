@@ -865,6 +865,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
                 cause: Cause.pretty(cause),
               }),
           ),
+          Effect.orElseSucceed(() => undefined),
         );
 
     const others = yield* sessions
@@ -925,6 +926,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
               cause: Cause.pretty(cause),
             }).pipe(Effect.as(false)),
         ),
+        Effect.orElseSucceed(() => false),
         Effect.forkIn(layerScope),
       );
 
