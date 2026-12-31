@@ -783,6 +783,10 @@ it.layer(
         undefined,
         "narrow",
       );
+      yield* manager.claimControl(
+        { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID },
+        "narrow",
+      );
       const process = ptyAdapter.processes[0]!;
 
       yield* manager.resize(
@@ -823,6 +827,10 @@ it.layer(
         openInput({ cols: 54, rows: 15 }),
         () => Effect.void,
         undefined,
+        "phone",
+      );
+      yield* manager.claimControl(
+        { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID },
         "phone",
       );
       const process = ptyAdapter.processes[0]!;
@@ -3795,6 +3803,10 @@ it.layer(
           manager.attachOutputStream(openInput({ cols: 54, rows: 15 }), "narrow"),
         );
         expect(yield* pull).toMatchObject([{ type: "snapshot" }]);
+        yield* manager.claimControl(
+          { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID },
+          "narrow",
+        );
         expect(process.resizeCalls.at(-1)).toEqual({ cols: 54, rows: 15 });
         // Overflow releases the inner subscription before any recovery pull.
         yield* publishPastOutputBudget(manager, process);
@@ -3847,6 +3859,7 @@ it.layer(
           ...fullSnapshot,
           snapshot: {
             ...fullSnapshot.snapshot,
+            viewerId: "bounded",
             history: retainedTerminalHistory(fullSnapshot.snapshot.history, maxHistoryBytes),
           },
         });

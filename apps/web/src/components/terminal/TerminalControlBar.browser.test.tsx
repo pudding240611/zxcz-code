@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { render } from "../../test/render";
+import { render } from "../../../test/render";
 
 import { TerminalControlBar } from "./TerminalControlBar";
 

@@ -4204,7 +4204,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         terminalId,
       });
     }
-    if (!isControlOwner(toSessionKey(input.threadId, terminalId), viewerId)) {
+    if (!input.reply && !isControlOwner(toSessionKey(input.threadId, terminalId), viewerId)) {
       return false;
     }
     if (input.reply && !acceptsQueryReply(toSessionKey(input.threadId, terminalId), viewerId)) {
