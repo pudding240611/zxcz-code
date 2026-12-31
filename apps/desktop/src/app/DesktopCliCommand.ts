@@ -279,6 +279,12 @@ if ($env:ZXCZ_SET -eq '1') {
 }
 `;
 
+const UserPathSnapshotSchema = Schema.Struct({
+  kind: Schema.Literals(["Missing", "String", "ExpandString"]),
+  raw: Schema.String,
+});
+const decodeUserPathSnapshot = Schema.decodeEffect(Schema.fromJsonString(UserPathSnapshotSchema));
+
 export class DesktopCliCommand extends Context.Service<
   DesktopCliCommand,
   {
@@ -371,21 +377,7 @@ export const make = Effect.gen(function* () {
   // Explicit ZXCZ_SET and ZXCZ_SCOPE so inherited env vars can never alter the mode or scope.
   const readUserPathSnapshot = powershell({ ZXCZ_SET: "0", ZXCZ_SCOPE: "user-snapshot" }).pipe(
     Effect.flatMap((encoded) =>
-      Effect.try({
-        try: () => {
-          const parsed = JSON.parse(Buffer.from(encoded.trim(), "base64").toString("utf8")) as {
-            readonly kind?: unknown;
-            readonly raw?: unknown;
-          };
-          const kind: UserPathKind =
-            parsed.kind === "Missing" || parsed.kind === "String" || parsed.kind === "ExpandString"
-              ? parsed.kind
-              : "ExpandString";
-          const raw = typeof parsed.raw === "string" ? parsed.raw : "";
-          return { kind, raw } as const;
-        },
-        catch: () => "invalid snapshot",
-      }),
+      decodeUserPathSnapshot(Buffer.from(encoded.trim(), "base64").toString("utf8")),
     ),
     Effect.mapError(() => fail("Could not read your PATH, so it was left unchanged.")),
   );
