@@ -92,6 +92,8 @@ function isAllowedLegacyReferenceLine(relPath: string, line: string): boolean {
       ((relPath === "apps/desktop/src/app/DesktopUserData.ts" ||
         relPath === "apps/desktop/src/app/DesktopLegacyLocalStorage.ts") &&
         line.includes('"T3 Code (Alpha)"')) ||
+      (relPath === "apps/desktop/src/app/DesktopCliShim.ts" &&
+        line.includes("Written by T3 Code: runs the desktop app's bundled t3 CLI.")) ||
       ((relPath === "apps/desktop/src/app/DesktopAppIdentity.ts" ||
         relPath === "apps/web/src/components/settings/SettingsPanels.tsx" ||
         relPath.startsWith("apps/marketing/src/")) &&

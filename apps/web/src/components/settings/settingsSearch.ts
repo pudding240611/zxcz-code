@@ -1024,9 +1024,9 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "cli-command",
-    title: msg("t3 command"),
+    title: msg("zxcz command"),
     to: "/settings/about",
-    searchTerms: [msg("cli terminal shell path install command line")],
+    searchTerms: [msg("cli terminal shell path install command line t3")],
     desktopOnly: true,
   },
   {
