@@ -895,4 +895,86 @@ describe("handoff delivery", () => {
       assert.equal(calls, 0);
     }),
   );
+
+  it.effect(
+    "preserves the latest structured checkpoint under fallback coverage and coalesces duplicate file_change items across handoffs",
+    () =>
+      Effect.gen(function* () {
+        const duplicateOld: OrchestrationV2HistoricalMessage = {
+          ...message(
+            "item:fc-old",
+            "assistant",
+            "File change: apps/server/src/mcp/McpHttpServer.ts",
+          ),
+          kind: "file_change",
+        };
+        const duplicateNew: OrchestrationV2HistoricalMessage = {
+          ...message(
+            "item:fc-new",
+            "assistant",
+            "File change: apps/server/src/mcp/McpHttpServer.ts",
+          ),
+          kind: "file_change",
+        };
+        const checkpointText = [
+          "Structured Handoff Checkpoint:",
+          "## Goal: Keep prompt cache deterministic",
+          "## Modified Files: apps/server/src/mcp/McpHttpServer.ts",
+          "## Next Steps: Verify PR #523",
+        ].join("\n");
+        const first: OrchestrationV2ContextHandoff = {
+          ...handoff,
+          id: ContextHandoffId.make("handoff:batch-1"),
+          history: {
+            messages: [duplicateOld],
+            coverage: `Provider context handoff.\n${"x".repeat(3_000)}`,
+            omittedItems: 0,
+          },
+        };
+        const second: OrchestrationV2ContextHandoff = {
+          ...handoff,
+          id: ContextHandoffId.make("handoff:batch-2"),
+          history: {
+            messages: [duplicateNew, messages[1]!],
+            coverage: `Provider context handoff.\n${"y".repeat(3_000)}\n\n${checkpointText}`,
+            omittedItems: 0,
+          },
+        };
+        let captured: ProviderAdapter.ProviderAdapterV2HistoricalContext | undefined;
+        const persisted = new Map<string, OrchestrationV2ContextHandoff>();
+        const result = yield* deliverContextHandoffs({
+          handoffs: [first, second],
+          providerThread,
+          budget: 8_000,
+          alreadyDeliveredItemIds: new Set(),
+          inject: (history) =>
+            Effect.sync(() => {
+              captured = history;
+              return true;
+            }),
+          persist: (value) =>
+            Effect.sync(() => {
+              persisted.set(value.id, value);
+            }),
+        });
+        assert.equal(result.context, "");
+        assert.isDefined(captured);
+        assert.include(captured.context, "detailed coverage references omitted");
+        assert.include(captured.context, "Structured Handoff Checkpoint:");
+        assert.include(captured.context, "Verify PR #523");
+        assert.notInclude(
+          captured.messages.map((item) => item.itemId),
+          duplicateOld.itemId,
+        );
+        assert.include(
+          captured.messages.map((item) => item.itemId),
+          duplicateNew.itemId,
+        );
+        assert.include(
+          persisted.get(first.id)?.delivery?.omittedItemIds ?? [],
+          duplicateOld.itemId,
+        );
+        assert.isAtMost(historyCost(captured.messages, captured.context), 8_000);
+      }),
+  );
 });

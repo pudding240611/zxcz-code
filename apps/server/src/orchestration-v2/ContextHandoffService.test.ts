@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import {
   ContextTransferId,
   MessageId,
+  PlanId,
   ProjectId,
   ProviderInstanceId,
   ProviderThreadId,
@@ -15,6 +16,10 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import {
+  DEFAULT_HANDOFF_TOKEN_CAP,
+  handoffByteCap,
+} from "@t3tools/provider-core/server/handoffBudget";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
@@ -501,3 +506,207 @@ it.effect("portable fork history keeps history past a restarted scheduled fresh 
     ]);
   }),
 );
+
+it.layer(layerTest)("ContextHandoffService reference-first handoff", (it) => {
+  it.effect(
+    "shrinks bulky command/diff/file projections while preserving cross-account sanitization and key refs",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+        const now = DateTime.makeUnsafe("2026-12-31T02:00:00.000Z");
+        const threadId = ThreadId.make("thread:reference-first");
+        const runId = RunId.make("run:quota-switch-source");
+        const makeBase = (
+          id: string,
+          ordinal: number,
+          status: OrchestrationV2TurnItem["status"] = "completed",
+        ) => ({
+          id: TurnItemId.make(`turn-item:${id}`),
+          threadId,
+          runId,
+          nodeId: null,
+          providerThreadId: ProviderThreadId.make("provider-thread:source-acct"),
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal,
+          status,
+          title: null,
+          startedAt: now,
+          completedAt: status === "completed" ? now : null,
+          updatedAt: now,
+        });
+
+        const verbosePassLog = Array.from(
+          { length: 220 },
+          (_, i) => `[test ${i}] PASS packages/provider-core/src/server/handoffBudget.ts check ok`,
+        ).join("\n");
+        const verboseFailLog = [
+          ...Array.from({ length: 180 }, (_, i) => `[build ${i}] compiling module chunk_${i}.ts`),
+          "ERROR in apps/server/src/orchestration-v2/ContextHandoffService.ts:565:12",
+          "TS2322: Type 'string' is not assignable to type 'number'",
+        ].join("\n");
+        const largeDiff = [
+          "```diff",
+          "diff --git a/apps/server/src/orchestration-v2/ContextHandoffService.ts b/apps/server/src/orchestration-v2/ContextHandoffService.ts",
+          "--- a/apps/server/src/orchestration-v2/ContextHandoffService.ts",
+          "+++ b/apps/server/src/orchestration-v2/ContextHandoffService.ts",
+          "@@ -540,12 +540,36 @@",
+          ...Array.from({ length: 60 }, (_, i) => `+  const compactedLine${i} = ${i};`),
+          ...Array.from({ length: 25 }, (_, i) => `-  const legacyLine${i} = ${i};`),
+          "```",
+        ].join("\n");
+        const repeatedFileBlock = [
+          "```ts",
+          ...Array.from(
+            { length: 25 },
+            (_, i) =>
+              `export const handoffHelper${i} = "packages/provider-core/src/server/handoffBudget.ts:${i}";`,
+          ),
+          "```",
+        ].join("\n");
+
+        const items: ReadonlyArray<OrchestrationV2TurnItem> = [
+          {
+            ...makeBase("u1", 1),
+            type: "user_message",
+            messageId: MessageId.make("msg:rf-u1"),
+            text: "Upgrade handoff on branch feat/prompt-cache-and-handoff-efficiency from PR #523 (commit e3dd7fc176). Must never break cross-account sanitization.",
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            attachments: [],
+          },
+          {
+            ...makeBase("reasoning-secret", 2),
+            type: "reasoning",
+            text: "SECRET_REASONING_CHAIN_DO_NOT_LEAK",
+            streaming: false,
+          },
+          {
+            ...makeBase("f1", 3),
+            type: "file_change",
+            fileName: "packages/provider-core/src/server/handoffBudget.ts",
+            diffStr: largeDiff,
+            changes: [
+              { path: "packages/provider-core/src/server/handoffBudget.ts", operation: "update" },
+            ],
+          },
+          {
+            ...makeBase("c1", 4),
+            type: "command_execution",
+            input: "vp test run packages/provider-core/src/server/handoffBudget.test.ts",
+            exitCode: 0,
+            output: verbosePassLog,
+          },
+          {
+            ...makeBase("a1", 5),
+            type: "assistant_message",
+            messageId: MessageId.make("msg:rf-a1"),
+            text: `<thinking>SECRET_INLINE_THOUGHT_DO_NOT_LEAK</thinking>\nWe decided to switch handoff to reference-first compaction.\n${largeDiff}\n${repeatedFileBlock}`,
+            streaming: false,
+          },
+          {
+            ...makeBase("c2", 6, "failed"),
+            type: "command_execution",
+            input: "vp run typecheck",
+            exitCode: 1,
+            output: verboseFailLog,
+          },
+          {
+            ...makeBase("f2", 7),
+            type: "file_change",
+            fileName: "packages/provider-core/src/server/handoffBudget.ts",
+            changes: [
+              { path: "packages/provider-core/src/server/handoffBudget.ts", operation: "update" },
+              {
+                path: "apps/server/src/orchestration-v2/ContextHandoffService.ts",
+                operation: "update",
+              },
+            ],
+          },
+          {
+            ...makeBase("a2", 8),
+            type: "assistant_message",
+            messageId: MessageId.make("msg:rf-a2"),
+            text: `Updated snippet:\n${repeatedFileBlock}`,
+            streaming: false,
+          },
+          {
+            ...makeBase("orphan-tool", 9, "running"),
+            type: "dynamic_tool",
+            toolName: "edit_file",
+            input: { path: "apps/server/src/orchestration-v2/ContextHandoffService.ts" },
+          },
+          {
+            ...makeBase("todo-open", 10),
+            type: "todo_list",
+            planId: PlanId.make("plan:rf"),
+            steps: [
+              { id: "step-1", text: "Compact large command logs", status: "completed" },
+              { id: "step-2", text: "Fix TS2322 in ContextHandoffService.ts", status: "running" },
+            ],
+          },
+        ];
+
+        const rawPayloadBytes = Buffer.byteLength(
+          [verbosePassLog, verboseFailLog, largeDiff, repeatedFileBlock, repeatedFileBlock].join(
+            "\n",
+          ),
+          "utf8",
+        );
+
+        const handoff = yield* service.prepareProviderHandoff({
+          threadId,
+          targetRunId: RunId.make("run:quota-switch-target"),
+          transferId: null,
+          fromProviderThreadIds: [ProviderThreadId.make("provider-thread:source-acct")],
+          toProviderThreadId: ProviderThreadId.make("provider-thread:target-acct"),
+          fromProviderInstanceId: ProviderInstanceId.make("claude-a"),
+          toProviderInstanceId: ProviderInstanceId.make("claude-b"),
+          coveredRunOrdinals: { from: 1, to: 1 },
+          strategy: "full_thread_summary",
+          items,
+          createdAt: now,
+        });
+
+        const handoffBytes = Buffer.byteLength(handoff.summaryText, "utf8");
+        assert.isBelow(handoffBytes, rawPayloadBytes * 0.35);
+        assert.isAtMost(handoffBytes, handoffByteCap(DEFAULT_HANDOFF_TOKEN_CAP));
+
+        // Cross-account privacy sanitization must hold without degradation.
+        assert.notInclude(handoff.summaryText, "SECRET_REASONING_CHAIN_DO_NOT_LEAK");
+        assert.notInclude(handoff.summaryText, "SECRET_INLINE_THOUGHT_DO_NOT_LEAK");
+        assert.isFalse(
+          (handoff.history?.messages ?? []).some(
+            (msg) => msg.itemId === TurnItemId.make("turn-item:orphan-tool"),
+          ),
+        );
+
+        // Key file paths, error summary, commit/PR/branch refs, and unfinished task state must survive.
+        assert.include(handoff.summaryText, "Structured Handoff Checkpoint:");
+        assert.include(handoff.summaryText, "packages/provider-core/src/server/handoffBudget.ts");
+        assert.include(
+          handoff.summaryText,
+          "apps/server/src/orchestration-v2/ContextHandoffService.ts",
+        );
+        assert.include(
+          handoff.summaryText,
+          "TS2322: Type 'string' is not assignable to type 'number'",
+        );
+        assert.include(handoff.summaryText, "PR #523");
+        assert.include(handoff.summaryText, "commit e3dd7fc176");
+        assert.include(handoff.summaryText, "feat/prompt-cache-and-handoff-efficiency");
+        assert.include(handoff.summaryText, "Fix TS2322 in ContextHandoffService.ts");
+        assert.include(handoff.summaryText, 'thread_read(itemId="turn-item:c2")');
+
+        // Superseded older file_change item is recorded in omittedItemIds instead of duplicated inline.
+        assert.include(handoff.history?.omittedItemIds ?? [], TurnItemId.make("turn-item:f1"));
+        assert.isFalse(
+          (handoff.history?.messages ?? []).some(
+            (msg) => msg.itemId === TurnItemId.make("turn-item:f1"),
+          ),
+        );
+      }),
+  );
+});

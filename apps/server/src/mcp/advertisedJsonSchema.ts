@@ -5,6 +5,21 @@ import { Tool } from "effect/ai";
 type Json = unknown;
 type JsonObject = { [key: string]: Json };
 
+export const compareStableKey = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/** Recursively sorts plain JSON object keys in stable ASCII order without reordering arrays. */
+export const canonicalizeJsonSchema = <T>(value: T): T => {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeJsonSchema(item)) as T;
+  }
+  if (!Predicate.isObject(value)) return value;
+  const sorted: JsonObject = {};
+  for (const key of Object.keys(value).toSorted(compareStableKey)) {
+    sorted[key] = canonicalizeJsonSchema((value as JsonObject)[key]);
+  }
+  return sorted as T;
+};
+
 const isNullSchema = (value: Json) =>
   Predicate.isObject(value) && value.type === "null" && Object.keys(value).length === 1;
 
@@ -54,11 +69,13 @@ const mergeTaggedObjects = (branches: ReadonlyArray<Json>): JsonObject | undefin
       Predicate.isObject(branch.properties),
   );
   if (objects.length !== branches.length) return undefined;
-  const tag = Object.keys(objects[0]!.properties).find((key) => {
-    const tags = objects.map((object) => tagsOf(object, key));
-    const values = tags.flat();
-    return tags.every((group) => group.length > 0) && new Set(values).size === values.length;
-  });
+  const tag = Object.keys(objects[0]!.properties)
+    .toSorted(compareStableKey)
+    .find((key) => {
+      const tags = objects.map((object) => tagsOf(object, key));
+      const values = tags.flat();
+      return tags.every((group) => group.length > 0) && new Set(values).size === values.length;
+    });
   if (tag === undefined) return undefined;
   const values = objects.flatMap((object) => tagsOf(object, tag));
   if (values.length > objects.length) {
@@ -159,11 +176,14 @@ export const advertisedJsonSchema = (
   const peerFields = Object.hasOwn(peerParameters, tool.name)
     ? peerParameters[tool.name]
     : undefined;
-  if (options?.linkedPeer === true || peerFields === undefined) return schema;
-  return {
-    ...schema,
-    properties: Object.fromEntries(
-      Object.entries(schema.properties ?? {}).filter(([name]) => !peerFields.includes(name)),
-    ),
-  };
+  const filtered =
+    options?.linkedPeer === true || peerFields === undefined
+      ? schema
+      : {
+          ...schema,
+          properties: Object.fromEntries(
+            Object.entries(schema.properties ?? {}).filter(([name]) => !peerFields.includes(name)),
+          ),
+        };
+  return canonicalizeJsonSchema(filtered);
 };

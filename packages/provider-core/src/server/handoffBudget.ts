@@ -7,6 +7,7 @@ import type {
   OrchestrationV2HistoricalMessage,
   OrchestrationV2ProviderThread,
   OrchestrationV2TurnItem,
+  TurnItemId,
 } from "@t3tools/contracts";
 import { withMessageSenderNote } from "@t3tools/contracts";
 import { zxczConfigWithDefault } from "@t3tools/shared/zxczEnv";
@@ -138,6 +139,16 @@ export function handoffBudget(input: {
 }
 
 export const HANDOFF_COMMAND_OUTPUT_CHARS = 2_000;
+const REFERENCE_COMMAND_INLINE_CHARS = 400;
+const REFERENCE_COMMAND_INLINE_LINES = 8;
+const REFERENCE_FENCE_INLINE_CHARS = 700;
+const REFERENCE_FENCE_INLINE_LINES = 18;
+const REFERENCE_DIFF_INLINE_CHARS = 400;
+const REFERENCE_DIFF_INLINE_LINES = 12;
+const REFERENCE_DUPLICATE_BLOCK_MIN_CHARS = 240;
+const REFERENCE_DUPLICATE_BLOCK_MIN_LINES = 6;
+const REFERENCE_COMMAND_INPUT_MAX_CHARS = 240;
+const REFERENCE_ERROR_TAIL_CHARS = 260;
 
 // Keep handed-off command evidence small so it cannot crowd out conversation; verdicts are at the tail.
 export function limitCommandOutput(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
@@ -145,6 +156,553 @@ export function limitCommandOutput(item: OrchestrationV2TurnItem): Orchestration
   if (item.output.length <= HANDOFF_COMMAND_OUTPUT_CHARS) return item;
   const tail = item.output.slice(-HANDOFF_COMMAND_OUTPUT_CHARS).replace(/^[\uDC00-\uDFFF]/u, "");
   return { ...item, output: `[truncated]\n${tail}` };
+}
+
+const ERROR_LINE_PATTERN =
+  /\b(?:error|failed|failure|exception|traceback|assertionerror|typeerror|referenceerror|syntaxerror|fatal|panic|ts\d{4}|err_[a-z0-9_]+|exit\s+code\s+[1-9]\d*|enoent|eacces|econnrefused)\b|^\s*(?:FAIL|ERROR|✖|×)\b/iu;
+const DIAGNOSTIC_ERROR_PATTERN =
+  /\b(?:assertionerror|typeerror|referenceerror|syntaxerror|rangeerror|exception|traceback|ts\d{4}|err_[a-z0-9_]+|enoent|eacces|econnrefused|fatal|panic)\b|\berror\s*:/iu;
+const STACK_NODE_MODULES_PATTERN = /^\s*at\s+.*node_modules/u;
+const FILE_PATH_PATTERN =
+  /(?:^|[\s"'`(,=:])((?:\.{1,2}\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10})(?::\d+(?::\d+)?)?(?=$|[\s"'`),;:!?\]])/gu;
+const DIFF_FILE_HEADER_PATTERN = /^(?:diff --git a\/.+ b\/(.+)|\+\+\+ b\/(.+)|--- a\/(.+))$/gmu;
+const PR_REF_PATTERN = /\bPR\s*#(\d{1,7})\b|\/pull\/(\d{1,7})\b|\(#(\d{1,7})\)/giu;
+const COMMIT_SHA_PATTERN =
+  /\b(?:commit|HEAD(?:\s+at|\s*->)?)\s+([0-9a-f]{7,40})\b|\[[A-Za-z0-9._/-]+\s+([0-9a-f]{7,12})\]/giu;
+const BRANCH_REF_PATTERN =
+  /\b((?:origin|upstream|feat|fix|chore|refactor|docs|test|ci|hotfix|release)\/[A-Za-z0-9._/-]+)\b|\b(?:on\s+branch|git\s+checkout(?:\s+-b)?|git\s+switch(?:\s+-c)?)\s+['"`]?([A-Za-z0-9._/-]{2,80})['"`]?|\bbranch\s+['"`]([A-Za-z0-9._/-]{2,80})['"`]/giu;
+const BRANCH_STOP_WORDS = new Set([
+  "is",
+  "was",
+  "to",
+  "for",
+  "the",
+  "with",
+  "name",
+  "from",
+  "into",
+  "that",
+  "this",
+]);
+
+function isClosingFence(line: string, fenceChar: string, minLength: number): boolean {
+  const trimmed = line.trimStart();
+  let count = 0;
+  while (count < trimmed.length && trimmed[count] === fenceChar) {
+    count += 1;
+  }
+  return count >= minLength && trimmed.slice(count).trim().length === 0;
+}
+
+function lineCount(text: string): number {
+  if (text.length === 0) return 0;
+  let count = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+}
+
+function safeSliceHead(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = Math.max(0, maxChars - 1);
+  const codeUnit = text.charCodeAt(end - 1);
+  if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) end -= 1;
+  return `${text.slice(0, end)}…`;
+}
+
+function safeSliceTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return text.slice(-maxChars).replace(/^[\uDC00-\uDFFF]/u, "");
+}
+
+function extractFilePaths(text: string, limit = 8): ReadonlyArray<string> {
+  const cleaned = stripCrossAccountReasoningMetadata(text);
+  const found: Array<string> = [];
+  const seen = new Set<string>();
+  const pushPath = (raw: string | undefined) => {
+    if (raw === undefined) return;
+    const path = raw.trim().replace(/^['"`]|['"`]$/gu, "");
+    if (
+      path.length === 0 ||
+      path === "/dev/null" ||
+      path.startsWith("http://") ||
+      path.startsWith("https://") ||
+      seen.has(path)
+    ) {
+      return;
+    }
+    seen.add(path);
+    found.push(path);
+  };
+
+  DIFF_FILE_HEADER_PATTERN.lastIndex = 0;
+  for (const match of cleaned.matchAll(DIFF_FILE_HEADER_PATTERN)) {
+    pushPath(match[1] ?? match[2] ?? match[3]);
+    if (found.length >= limit) return found;
+  }
+
+  FILE_PATH_PATTERN.lastIndex = 0;
+  for (const match of cleaned.matchAll(FILE_PATH_PATTERN)) {
+    const candidate = match[1];
+    if (candidate === undefined) continue;
+    // Skip URL path segments that follow a host/scheme delimiter in the full match prefix.
+    const index = match.index ?? 0;
+    const before = cleaned.slice(Math.max(0, index - 8), index + 1);
+    if (before.includes("://")) continue;
+    // Skip git diff `a/...` and `b/...` prefixes once the bare repo path is already extracted.
+    const unprefixed =
+      candidate.startsWith("a/") || candidate.startsWith("b/") ? candidate.slice(2) : undefined;
+    if (unprefixed !== undefined && seen.has(unprefixed)) continue;
+    pushPath(candidate);
+    if (found.length >= limit) return found;
+  }
+  return found;
+}
+
+function extractGitAndPrRefs(text: string, limit = 6): ReadonlyArray<string> {
+  const cleaned = stripCrossAccountReasoningMetadata(text);
+  const found: Array<string> = [];
+  const seen = new Set<string>();
+  const pushRef = (ref: string) => {
+    if (!ref || seen.has(ref)) return;
+    seen.add(ref);
+    found.push(ref);
+  };
+
+  PR_REF_PATTERN.lastIndex = 0;
+  for (const match of cleaned.matchAll(PR_REF_PATTERN)) {
+    const num = match[1] ?? match[2] ?? match[3];
+    if (num) pushRef(`PR #${num}`);
+    if (found.length >= limit) return found;
+  }
+
+  COMMIT_SHA_PATTERN.lastIndex = 0;
+  for (const match of cleaned.matchAll(COMMIT_SHA_PATTERN)) {
+    const sha = match[1] ?? match[2];
+    if (sha && /[0-9]/u.test(sha)) pushRef(`commit ${sha.slice(0, 10)}`);
+    if (found.length >= limit) return found;
+  }
+
+  BRANCH_REF_PATTERN.lastIndex = 0;
+  for (const match of cleaned.matchAll(BRANCH_REF_PATTERN)) {
+    const branch = (match[1] ?? match[2] ?? match[3])?.replace(/[.,;:!?)]+$/u, "");
+    if (
+      branch &&
+      branch !== "--" &&
+      !branch.startsWith("-") &&
+      !branch.includes("://") &&
+      !BRANCH_STOP_WORDS.has(branch.toLowerCase()) &&
+      !/^\d+$/u.test(branch)
+    ) {
+      pushRef(`branch ${branch}`);
+    }
+    if (found.length >= limit) return found;
+  }
+
+  return found;
+}
+
+function extractErrorSummaryLines(text: string, limit = 3): ReadonlyArray<string> {
+  const cleaned = stripCrossAccountReasoningMetadata(text);
+  const diagnostics: Array<string> = [];
+  const general: Array<string> = [];
+  const fallback: Array<string> = [];
+  for (const rawLine of cleaned.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (line.length < 4) continue;
+    if (!ERROR_LINE_PATTERN.test(line)) continue;
+    const compact = compactCheckpointLine(line, 160);
+    if (STACK_NODE_MODULES_PATTERN.test(line)) {
+      fallback.push(compact);
+    } else if (DIAGNOSTIC_ERROR_PATTERN.test(line)) {
+      diagnostics.push(compact);
+    } else {
+      general.push(compact);
+    }
+  }
+  const source = diagnostics.length > 0 ? diagnostics : general.length > 0 ? general : fallback;
+  if (source.length <= limit) return dedupeCapped(source, limit);
+  // Keep the earliest root error plus the newest terminal verdicts.
+  const first = source[0]!;
+  const tail = source.slice(-(limit - 1));
+  return dedupeCapped([first, ...tail], limit);
+}
+
+function summarizeDiffLines(
+  lines: ReadonlyArray<string>,
+  itemId: string,
+): { readonly summary: string; readonly chars: number } {
+  const body = lines.join("\n");
+  let additions = 0;
+  let deletions = 0;
+  for (const line of lines) {
+    if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
+    else if (line.startsWith("-") && !line.startsWith("---")) deletions += 1;
+  }
+  const files = extractFilePaths(body, 6);
+  const refs = extractGitAndPrRefs(body, 4);
+  const parts = [
+    `Diff omitted (${lines.length} lines, ${body.length} chars; +${additions}/-${deletions})`,
+    ...(files.length > 0 ? [`files=${files.join(", ")}`] : []),
+    ...(refs.length > 0 ? [`refs=${refs.join(", ")}`] : []),
+    `recover via thread_read(itemId="${itemId}")`,
+  ];
+  return { summary: `[${parts.join("; ")}]`, chars: body.length };
+}
+
+function looksLikeUnifiedDiff(lines: ReadonlyArray<string>, lang: string): boolean {
+  const lowerLang = lang.toLowerCase();
+  if (lowerLang === "diff" || lowerLang === "patch") return true;
+  let hasDiffHeader = false;
+  let hasHunk = false;
+  for (const line of lines) {
+    if (line.startsWith("diff --git ") || line.startsWith("+++ ") || line.startsWith("--- ")) {
+      hasDiffHeader = true;
+    } else if (line.startsWith("@@ ")) {
+      hasHunk = true;
+    }
+    if (hasDiffHeader && hasHunk) return true;
+  }
+  return false;
+}
+
+function normalizeBlockKey(body: string): string {
+  return body.trim().replace(/\r\n/gu, "\n");
+}
+
+function compactCommandForReferenceFirst(
+  item: Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }>,
+): { readonly text: string; readonly compacted: boolean } {
+  const output = item.output ?? "";
+  const lines = lineCount(output);
+  if (output.length <= REFERENCE_COMMAND_INLINE_CHARS && lines <= REFERENCE_COMMAND_INLINE_LINES) {
+    return {
+      text: [`Command: ${item.input}`, `Exit code: ${item.exitCode ?? "unknown"}`, output].join(
+        "\n",
+      ),
+      compacted: false,
+    };
+  }
+  const failed =
+    (item.exitCode !== undefined && item.exitCode !== 0) ||
+    item.outputIndicatesFailure === true ||
+    item.status === "failed";
+  const combined = `${item.input}\n${output}`;
+  const files = extractFilePaths(combined, 6);
+  const refs = extractGitAndPrRefs(combined, 4);
+  const errors = failed ? extractErrorSummaryLines(output, 3) : [];
+  const compactTail =
+    failed && errors.length === 0
+      ? compactCheckpointLine(safeSliceTail(output.trim(), REFERENCE_ERROR_TAIL_CHARS), 260)
+      : "";
+  const parts = [
+    `Command: ${safeSliceHead(item.input.replace(/\s+/gu, " ").trim(), REFERENCE_COMMAND_INPUT_MAX_CHARS)}`,
+    `Exit code: ${item.exitCode ?? "unknown"}`,
+    `[Output omitted: ${output.length} chars, ${lines} lines; recover via thread_read(itemId="${item.id}")]`,
+    ...(errors.length > 0 ? [`Errors: ${errors.join(" | ")}`] : []),
+    ...(compactTail.length > 0 ? [`Tail: ${compactTail}`] : []),
+    ...(files.length > 0 ? [`Files: ${files.join(", ")}`] : []),
+    ...(refs.length > 0 ? [`Refs: ${refs.join(", ")}`] : []),
+  ];
+  return { text: parts.join("\n"), compacted: true };
+}
+
+function compactUnfencedDiffs(
+  lines: ReadonlyArray<string>,
+  itemId: string,
+): { readonly lines: ReadonlyArray<string>; readonly compacted: boolean } {
+  const out: Array<string> = [];
+  let compacted = false;
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const startsGitDiff = line.startsWith("diff --git ");
+    const startsUnifiedHeader =
+      line.startsWith("--- ") && i + 1 < lines.length && lines[i + 1]!.startsWith("+++ ");
+    if (!startsGitDiff && !startsUnifiedHeader) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    let hasHunk = false;
+    while (j < lines.length) {
+      const candidate = lines[j]!;
+      if (candidate.startsWith("@@ ")) {
+        hasHunk = true;
+        j += 1;
+        continue;
+      }
+      if (
+        candidate.startsWith("diff --git ") ||
+        candidate.startsWith("index ") ||
+        candidate.startsWith("--- ") ||
+        candidate.startsWith("+++ ") ||
+        candidate.startsWith("+") ||
+        candidate.startsWith("-") ||
+        candidate.startsWith(" ") ||
+        candidate.startsWith("\\ No newline") ||
+        candidate.startsWith("new file mode") ||
+        candidate.startsWith("deleted file mode") ||
+        candidate.startsWith("rename ") ||
+        candidate.startsWith("similarity index") ||
+        candidate === ""
+      ) {
+        j += 1;
+        continue;
+      }
+      break;
+    }
+    const block = lines.slice(i, j);
+    const charLen = block.reduce((sum, entry) => sum + entry.length + 1, 0);
+    if (
+      hasHunk &&
+      (block.length > REFERENCE_DIFF_INLINE_LINES || charLen > REFERENCE_DIFF_INLINE_CHARS)
+    ) {
+      out.push(summarizeDiffLines(block, itemId).summary);
+      compacted = true;
+    } else {
+      out.push(...block);
+    }
+    i = j;
+  }
+  return { lines: out, compacted };
+}
+
+function compactVerboseMessageContent(
+  text: string,
+  itemId: string,
+  latestOccurrenceByDigest: ReadonlyMap<string, string>,
+): { readonly text: string; readonly compacted: boolean } {
+  const rawLines = text.split(/\r?\n/u);
+  const out: Array<string> = [];
+  let pendingPlain: Array<string> = [];
+  let compacted = false;
+
+  const flushPlain = () => {
+    if (pendingPlain.length === 0) return;
+    const processed = compactUnfencedDiffs(pendingPlain, itemId);
+    if (processed.compacted) compacted = true;
+    out.push(...processed.lines);
+    pendingPlain = [];
+  };
+
+  let i = 0;
+  while (i < rawLines.length) {
+    const line = rawLines[i]!;
+    const fenceMatch = /^(`{3,}|~{3,})([^\r\n]*)$/u.exec(line.trimStart());
+    if (!fenceMatch) {
+      pendingPlain.push(line);
+      i += 1;
+      continue;
+    }
+    const fenceMarker = fenceMatch[1]!;
+    const fenceChar = fenceMarker[0]!;
+    const lang = fenceMatch[2]!.trim().split(/\s+/u)[0] ?? "";
+    let j = i + 1;
+    let closed = false;
+    while (j < rawLines.length) {
+      if (isClosingFence(rawLines[j]!, fenceChar, fenceMarker.length)) {
+        closed = true;
+        break;
+      }
+      j += 1;
+    }
+    if (!closed) {
+      pendingPlain.push(line);
+      i += 1;
+      continue;
+    }
+    flushPlain();
+    const blockLines = rawLines.slice(i + 1, j);
+    const body = blockLines.join("\n");
+    const key = normalizeBlockKey(body);
+    const latestOwner =
+      body.length >= REFERENCE_DUPLICATE_BLOCK_MIN_CHARS &&
+      blockLines.length >= REFERENCE_DUPLICATE_BLOCK_MIN_LINES
+        ? latestOccurrenceByDigest.get(key)
+        : undefined;
+    if (latestOwner !== undefined && latestOwner !== itemId) {
+      const label = lang || "code/content";
+      out.push(
+        `[Duplicate ${label} block omitted (${blockLines.length} lines, ${body.length} chars); latest in item=${latestOwner}; recover via thread_read(itemId="${itemId}")]`,
+      );
+      compacted = true;
+    } else if (
+      looksLikeUnifiedDiff(blockLines, lang) &&
+      (blockLines.length > REFERENCE_DIFF_INLINE_LINES || body.length > REFERENCE_DIFF_INLINE_CHARS)
+    ) {
+      out.push(summarizeDiffLines(blockLines, itemId).summary);
+      compacted = true;
+    } else if (
+      blockLines.length > REFERENCE_FENCE_INLINE_LINES ||
+      body.length > REFERENCE_FENCE_INLINE_CHARS
+    ) {
+      const files = extractFilePaths(body, 6);
+      const refs = extractGitAndPrRefs(body, 4);
+      const errors = extractErrorSummaryLines(body, 2);
+      const label = lang || "code/log";
+      const parts = [
+        `${label} block omitted (${blockLines.length} lines, ${body.length} chars)`,
+        ...(files.length > 0 ? [`files=${files.join(", ")}`] : []),
+        ...(errors.length > 0 ? [`errors=${errors.join(" | ")}`] : []),
+        ...(refs.length > 0 ? [`refs=${refs.join(", ")}`] : []),
+        `recover via thread_read(itemId="${itemId}")`,
+      ];
+      out.push(`[${parts.join("; ")}]`);
+      compacted = true;
+    } else {
+      out.push(...rawLines.slice(i, j + 1));
+    }
+    i = j + 1;
+  }
+  flushPlain();
+
+  return compacted ? { text: out.join("\n"), compacted: true } : { text, compacted: false };
+}
+
+function collectLatestFencedBlockOwners(
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+): ReadonlyMap<string, string> {
+  const owners = new Map<string, string>();
+  for (const item of items) {
+    const text =
+      item.type === "assistant_message" || item.type === "user_message"
+        ? item.text
+        : item.type === "proposed_plan"
+          ? item.markdown
+          : undefined;
+    if (text === undefined || (!text.includes("```") && !text.includes("~~~"))) continue;
+    const rawLines = text.split(/\r?\n/u);
+    let i = 0;
+    while (i < rawLines.length) {
+      const fenceMatch = /^(`{3,}|~{3,})([^\r\n]*)$/u.exec(rawLines[i]!.trimStart());
+      if (!fenceMatch) {
+        i += 1;
+        continue;
+      }
+      const fenceMarker = fenceMatch[1]!;
+      const fenceChar = fenceMarker[0]!;
+      let j = i + 1;
+      let closed = false;
+      while (j < rawLines.length) {
+        const trimmed = rawLines[j]!.trimStart();
+        if (
+          trimmed.startsWith(fenceChar.repeat(fenceMarker.length)) &&
+          trimmed.replace(new RegExp(`^${fenceChar}+`, "u"), "").trim().length === 0
+        ) {
+          closed = true;
+          break;
+        }
+        j += 1;
+      }
+      if (!closed) {
+        i += 1;
+        continue;
+      }
+      const blockLines = rawLines.slice(i + 1, j);
+      const body = blockLines.join("\n");
+      if (
+        body.length >= REFERENCE_DUPLICATE_BLOCK_MIN_CHARS &&
+        blockLines.length >= REFERENCE_DUPLICATE_BLOCK_MIN_LINES
+      ) {
+        owners.set(normalizeBlockKey(body), item.id);
+      }
+      i = j + 1;
+    }
+  }
+  return owners;
+}
+
+function fileChangePaths(
+  item: Extract<OrchestrationV2TurnItem, { readonly type: "file_change" }>,
+): ReadonlyArray<string> {
+  if (item.changes && item.changes.length > 0) {
+    return item.changes.map((change) => change.path);
+  }
+  return [item.fileName];
+}
+
+interface ReferenceFirstHistoryResult {
+  readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
+  readonly supersededItemIds: ReadonlyArray<TurnItemId>;
+  readonly compactedCount: number;
+}
+
+/**
+ * Converts sanitized turn items into reference-first historical messages:
+ * - replaces bulky command output, unified diffs, and oversized/duplicate fenced blocks with
+ *   compact summaries retaining file paths, commit/PR/branch refs, error summaries, and item IDs;
+ * - coalesces earlier duplicate `file_change` entries whose paths are covered by a later change.
+ */
+export function prepareReferenceFirstHistory(
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+  options?: {
+    readonly runStatuses?: ReadonlyMap<string, OrchestrationV2HistoricalMessage["runStatus"]>;
+  },
+): ReferenceFirstHistoryResult {
+  const latestBlockOwners = collectLatestFencedBlockOwners(items);
+  const laterChangedPaths = new Set<string>();
+  const supersededFileChangeIndices = new Set<number>();
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index]!;
+    if (item.type !== "file_change") continue;
+    const paths = fileChangePaths(item);
+    if (paths.length > 0 && paths.every((path) => laterChangedPaths.has(path))) {
+      supersededFileChangeIndices.add(index);
+    }
+    for (const path of paths) laterChangedPaths.add(path);
+  }
+
+  const messages: Array<OrchestrationV2HistoricalMessage> = [];
+  const supersededItemIds: Array<TurnItemId> = [];
+  let compactedCount = 0;
+
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]!;
+    if (supersededFileChangeIndices.has(index)) {
+      supersededItemIds.push(item.id);
+      compactedCount += 1;
+      continue;
+    }
+
+    let message: OrchestrationV2HistoricalMessage | null;
+    if (item.type === "command_execution") {
+      const compact = compactCommandForReferenceFirst(item);
+      if (compact.compacted) compactedCount += 1;
+      message = {
+        role: "assistant",
+        text: compact.text,
+        threadId: item.threadId,
+        runId: item.runId,
+        itemId: item.id,
+        providerThreadId: item.providerThreadId,
+        status: item.status,
+        kind: item.type,
+      };
+    } else {
+      message = historicalMessage(limitCommandOutput(item));
+      if (
+        message !== null &&
+        (item.type === "assistant_message" ||
+          item.type === "user_message" ||
+          item.type === "proposed_plan")
+      ) {
+        const compact = compactVerboseMessageContent(message.text, item.id, latestBlockOwners);
+        if (compact.compacted) {
+          compactedCount += 1;
+          message = { ...message, text: compact.text };
+        }
+      }
+    }
+
+    if (message === null) continue;
+    const runStatus = item.runId === null ? undefined : options?.runStatuses?.get(item.runId);
+    messages.push(runStatus === undefined ? message : { ...message, runStatus });
+  }
+
+  return { messages, supersededItemIds, compactedCount };
 }
 
 export function historicalMessage(
@@ -492,6 +1050,7 @@ export function buildStructuredHandoffCheckpoint(input: {
   const doneCandidates: Array<string> = [];
   const inProgressCandidates: Array<string> = [];
   const blockedCandidates: Array<string> = [];
+  let latestUnfinishedTodoSteps: ReadonlyArray<string> = [];
   for (const item of input.items) {
     if (item.type === "command_execution") {
       if (item.status === "completed" && item.exitCode === 0) {
@@ -507,7 +1066,18 @@ export function buildStructuredHandoffCheckpoint(input: {
       blockedCandidates.push(compactCheckpointLine(item.failure.message, 160));
     } else if (item.type === "proposed_plan") {
       doneCandidates.push(`Plan drafted: ${compactCheckpointLine(item.markdown, 140)}`);
+    } else if (item.type === "todo_list") {
+      const unfinished = item.steps
+        .filter((step) => step.status !== "completed")
+        .map(
+          (step) =>
+            `${step.status === "running" ? "In progress" : "Pending"}: ${compactCheckpointLine(step.text, 120)}`,
+        );
+      latestUnfinishedTodoSteps = unfinished;
     }
+  }
+  for (const step of latestUnfinishedTodoSteps) {
+    inProgressCandidates.push(step);
   }
   const latestCompletedAssistant = assistantMessages.findLast(
     (item) => item.status === "completed",
@@ -525,7 +1095,7 @@ export function buildStructuredHandoffCheckpoint(input: {
     blockedCandidates.push(compactCheckpointLine(input.reason, 160));
   }
   const done = dedupeCapped(doneCandidates.toReversed(), 3);
-  const inProgress = dedupeCapped(inProgressCandidates.toReversed(), 2);
+  const inProgress = dedupeCapped(inProgressCandidates.toReversed(), 3);
   const blocked = dedupeCapped(blockedCandidates.toReversed(), 2);
 
   // 4. Modified Files
@@ -537,44 +1107,67 @@ export function buildStructuredHandoffCheckpoint(input: {
       } else if (item.fileName) {
         modifiedFileCandidates.push(item.fileName);
       }
+      if (item.diffStr) {
+        modifiedFileCandidates.push(...extractFilePaths(item.diffStr, 6));
+      }
     } else if (item.type === "checkpoint") {
       for (const file of item.files) {
         if (typeof file.path === "string") modifiedFileCandidates.push(file.path);
+      }
+    } else if (item.type === "assistant_message" || item.type === "user_message") {
+      if (item.text.includes("diff --git ") || item.text.includes("+++ b/")) {
+        modifiedFileCandidates.push(...extractFilePaths(item.text, 6));
       }
     }
   }
   const modifiedFiles = dedupeCapped(modifiedFileCandidates, 12);
 
-  // 5. Key Decisions & Errors
+  // 5. Key Decisions, Refs & Errors
   const decisionCandidates: Array<string> = [];
-  for (const msg of assistantMessages.toReversed()) {
-    for (const rawLine of stripCrossAccountReasoningMetadata(msg.text).split(/\r?\n/u)) {
-      const cleaned = rawLine.replace(/^[-*•\d.)\s]+/u, "").trim();
-      if (cleaned.length >= 12 && DECISION_LINE_PATTERN.test(cleaned)) {
-        decisionCandidates.push(compactCheckpointLine(cleaned, 160));
+  const refCandidates: Array<string> = [];
+  for (const item of input.items.toReversed()) {
+    if (item.type === "reasoning") continue;
+    if (item.type === "command_execution") {
+      refCandidates.push(...extractGitAndPrRefs(`${item.input}\n${item.output ?? ""}`, 4));
+      if (
+        (item.exitCode !== undefined && item.exitCode !== null && item.exitCode !== 0) ||
+        item.outputIndicatesFailure === true
+      ) {
+        const errorDetail = item.output ? extractErrorSummaryLines(item.output, 1)[0] : undefined;
+        decisionCandidates.push(
+          errorDetail
+            ? `Command failed (exit ${item.exitCode ?? "unknown"}): \`${compactCheckpointLine(item.input, 70)}\`: ${errorDetail}`
+            : `Command failed (exit ${item.exitCode ?? "unknown"}): \`${compactCheckpointLine(item.input, 90)}\``,
+        );
+      }
+    } else if (item.type === "error") {
+      decisionCandidates.push(`Error: ${compactCheckpointLine(item.failure.message, 150)}`);
+    } else if (item.type === "assistant_message" || item.type === "user_message") {
+      const cleaned = stripCrossAccountReasoningMetadata(item.text);
+      refCandidates.push(...extractGitAndPrRefs(cleaned, 4));
+      if (item.type === "assistant_message") {
+        for (const rawLine of cleaned.split(/\r?\n/u)) {
+          const line = rawLine.replace(/^[-*•\d.)\s]+/u, "").trim();
+          if (line.length >= 12 && DECISION_LINE_PATTERN.test(line)) {
+            decisionCandidates.push(compactCheckpointLine(line, 160));
+          }
+        }
       }
     }
   }
-  for (const item of input.items.toReversed()) {
-    if (
-      item.type === "command_execution" &&
-      item.exitCode !== undefined &&
-      item.exitCode !== null &&
-      item.exitCode !== 0
-    ) {
-      decisionCandidates.push(
-        `Command failed (exit ${item.exitCode}): \`${compactCheckpointLine(item.input, 90)}\``,
-      );
-    } else if (item.type === "error") {
-      decisionCandidates.push(`Error: ${compactCheckpointLine(item.failure.message, 150)}`);
-    }
+  const keyRefs = dedupeCapped(refCandidates, 5);
+  if (keyRefs.length > 0) {
+    decisionCandidates.unshift(`Refs: ${keyRefs.join(", ")}`);
   }
-  const decisionsAndErrors = dedupeCapped(decisionCandidates, 4);
+  const decisionsAndErrors = dedupeCapped(decisionCandidates, 5);
 
   // 6. Next Steps
   const nextSteps = dedupeCapped(
     [
-      ...(inProgress.length > 0
+      ...(latestUnfinishedTodoSteps.length > 0
+        ? [`Finish open tasks (${latestUnfinishedTodoSteps.slice(0, 2).join("; ")}).`]
+        : []),
+      ...(inProgress.length > 0 && latestUnfinishedTodoSteps.length === 0
         ? [
             `Resume interrupted work (${inProgress[0]}), verifying state before repeating mutations.`,
           ]

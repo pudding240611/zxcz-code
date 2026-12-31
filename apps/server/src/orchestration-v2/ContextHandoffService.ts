@@ -23,6 +23,7 @@ import {
   handoffCoverage,
   historicalMessage,
   limitCommandOutput,
+  prepareReferenceFirstHistory,
   renderHistory,
   sanitizeItemsForCrossAccountHandoff,
   selectHistory,
@@ -557,26 +558,18 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         items: sanitizedItems,
         threadId: input.sourceThreadId ?? input.threadId,
       });
-      const historicalMessages = sanitizedItems.flatMap((item) => {
-        const message = historicalMessage(limitCommandOutput(item));
-        return message === null
-          ? []
-          : [
-              {
-                ...message,
-                ...(item.runId === null ? {} : { runStatus: runStatuses.get(item.runId) }),
-              },
-            ];
-      });
+      const compacted = prepareReferenceFirstHistory(sanitizedItems, { runStatuses });
       const initialSelected = selectHistory({
-        messages: historicalMessages,
+        messages: compacted.messages,
         coverage: baseCoverage,
+        omittedItems: compacted.supersededItemIds.length,
+        omittedItemIds: compacted.supersededItemIds,
         budget: historyBudget,
       });
-      // Embed the 6-section structured checkpoint in coverage when history is truncated so no
-      // omitted context is lost, while preserving exact chronological ordering for intact replays.
+      // Embed the 6-section structured checkpoint in coverage when history is truncated or
+      // compacted so key file/ref/error/task state stays upfront for the next account.
       const checkpoint =
-        initialSelected.omittedItems > 0 && input.items.length > 0
+        (initialSelected.omittedItems > 0 || compacted.compactedCount > 0) && input.items.length > 0
           ? buildStructuredHandoffCheckpoint({
               items: input.items,
               maxBytes: 1_500,
@@ -585,11 +578,14 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       const coverage = checkpoint ? `${baseCoverage}\n\n${checkpoint}` : baseCoverage;
       const selected = checkpoint
         ? selectHistory({
-            messages: historicalMessages,
+            messages: compacted.messages,
             coverage,
+            omittedItems: compacted.supersededItemIds.length,
+            omittedItemIds: compacted.supersededItemIds,
             budget: historyBudget,
           })
         : initialSelected;
+      const allOmittedItemIds = [...compacted.supersededItemIds, ...selected.omittedItemIds];
       return {
         id: handoffId,
         transferId: input.transferId,
@@ -606,7 +602,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           messages: selected.messages,
           coverage,
           omittedItems: selected.omittedItems,
-          omittedItemIds: selected.omittedItemIds,
+          omittedItemIds: allOmittedItemIds,
         },
         createdByProviderInstanceId: null,
         createdAt: input.createdAt,

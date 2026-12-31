@@ -2,7 +2,7 @@ import { expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
-import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { advertisedJsonSchema, canonicalizeJsonSchema } from "./advertisedJsonSchema.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 
@@ -139,4 +139,33 @@ it("merges disjoint string tags only when the multi-value branches share their c
       },
     },
   });
+});
+
+it("serializes advertised JSON schemas with deterministic canonical key order across builds", () => {
+  const tool = Tool.make("canonical_check", {
+    parameters: Schema.Struct({
+      zebra: Schema.String,
+      alpha: Schema.Struct({
+        second: Schema.Int,
+        first: Schema.String,
+      }),
+      middle: Schema.optional(Schema.Boolean),
+    }),
+  });
+
+  const firstBuild = advertisedJsonSchema(tool);
+  const secondBuild = advertisedJsonSchema(tool);
+  expect(JSON.stringify(firstBuild)).toBe(JSON.stringify(secondBuild));
+  expect(Object.keys(firstBuild)).toEqual(["properties", "required", "type"]);
+  const properties = (firstBuild.properties ?? {}) as Record<
+    string,
+    { properties?: Record<string, unknown> }
+  >;
+  expect(Object.keys(properties)).toEqual(["alpha", "middle", "zebra"]);
+  expect(Object.keys(properties.alpha?.properties ?? {})).toEqual(["first", "second"]);
+
+  const objA = canonicalizeJsonSchema({ z: 1, a: { d: true, b: [3, 1, 2] } });
+  const objB = canonicalizeJsonSchema({ a: { b: [3, 1, 2], d: true }, z: 1 });
+  expect(JSON.stringify(objA)).toBe(JSON.stringify(objB));
+  expect(JSON.stringify(objA)).toBe('{"a":{"b":[3,1,2],"d":true},"z":1}');
 });

@@ -3169,3 +3169,157 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect(
+  "serializes tools/list byte-identically across independent builds with reversed registration order and no volatile fields",
+  () =>
+    Effect.gen(function* () {
+      const makeTestTools = (names: ReadonlyArray<string>) =>
+        Toolkit.make(
+          ...names.map((name) =>
+            Tool.make(name, {
+              description: `Static description for ${name}.`,
+              parameters: Schema.Struct({
+                zeta: Schema.optional(Schema.String),
+                alpha: Schema.String,
+                nested: Schema.optional(
+                  Schema.Struct({
+                    second: Schema.Int,
+                    first: Schema.Boolean,
+                  }),
+                ),
+              }),
+              success: Schema.Struct({ ok: Schema.Boolean }),
+              failure: OrchestratorMcpFailure,
+              failureMode: "return",
+            }),
+          ),
+        );
+
+      const groupOne = makeTestTools(["worktree_status", "delegate_task", "thread_read"]);
+      const groupTwo = makeTestTools(["project_list", "orchestrator_capabilities", "task_status"]);
+      const reads = McpToolAccess.reads(() => Effect.succeed({ ok: true }));
+      const noopHandlers = <Tools extends Record<string, Tool.Any>>(
+        toolkit: Toolkit.Toolkit<Tools>,
+      ) =>
+        McpToolAccess.toLayer(
+          toolkit,
+          Object.fromEntries(Object.keys(toolkit.tools).map((name) => [name, reads])) as never,
+        );
+
+      const listWithOrder = (reversed: boolean, token: string, sessionId: string) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const regOne = McpHttpServer.toolkitRegistration(groupOne, noopHandlers(groupOne));
+            const regTwo = McpHttpServer.toolkitRegistration(groupTwo, noopHandlers(groupTwo));
+            const routes = McpHttpServer.layerMcpTransport(
+              reversed ? Layer.mergeAll(regTwo, regOne) : Layer.mergeAll(regOne, regTwo),
+            ).pipe(
+              Layer.provide(ServerSettings.layerTest()),
+              Layer.provide(
+                Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+                  authenticate: () => Effect.undefined,
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+                  resolve: (candidate) =>
+                    Effect.succeed(
+                      candidate === token
+                        ? {
+                            ...invocation,
+                            requestNamespace: sessionId,
+                            thread: { ...invocation.thread, providerSessionId: sessionId },
+                            capabilities: new Set([
+                              "orchestration",
+                              "worktree",
+                              "preview",
+                            ] as const),
+                          }
+                        : undefined,
+                    ),
+                }),
+              ),
+            );
+            const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
+            yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+            const listForProtocol = async (version: "2025-06-18" | "2026-07-28") => {
+              const clientInfo = { name: "cache-determinism-test", version: "1.0.0" };
+              const post = (method: string, params: object, mcpSession?: string) =>
+                handler(
+                  new Request("http://localhost/mcp", {
+                    method: "POST",
+                    headers: {
+                      accept: "application/json, text/event-stream",
+                      authorization: `Bearer ${token}`,
+                      "content-type": "application/json",
+                      "mcp-method": method,
+                      "mcp-protocol-version": version,
+                      ...(mcpSession === undefined ? {} : { "mcp-session-id": mcpSession }),
+                    },
+                    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+                  }),
+                );
+              let mcpSession: string | undefined;
+              if (version === "2025-06-18") {
+                const init = await post("initialize", {
+                  protocolVersion: version,
+                  capabilities: {},
+                  clientInfo,
+                });
+                await init.text();
+                mcpSession = init.headers.get("mcp-session-id") ?? undefined;
+              }
+              const res = await post(
+                "tools/list",
+                mcpSession === undefined
+                  ? {
+                      _meta: {
+                        "io.modelcontextprotocol/protocolVersion": version,
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                        "io.modelcontextprotocol/clientInfo": clientInfo,
+                      },
+                    }
+                  : {},
+                mcpSession,
+              );
+              expect(res.status).toBe(200);
+              const payload = (await res.json()) as { result: McpSchema.ListToolsResult };
+              return payload.result.tools;
+            };
+
+            return {
+              v2025: yield* Effect.promise(() => listForProtocol("2025-06-18")),
+              v2026: yield* Effect.promise(() => listForProtocol("2026-07-28")),
+            };
+          }),
+        );
+
+      const first = yield* listWithOrder(false, "tok-first-999", "sess-first-999");
+      const second = yield* listWithOrder(true, "tok-second-888", "sess-second-888");
+
+      const serializedFirst2025 = JSON.stringify(first.v2025);
+      const serializedSecond2025 = JSON.stringify(second.v2025);
+      const serializedFirst2026 = JSON.stringify(first.v2026);
+      const serializedSecond2026 = JSON.stringify(second.v2026);
+
+      expect(serializedFirst2025).toBe(serializedSecond2025);
+      expect(serializedFirst2026).toBe(serializedSecond2026);
+      expect(serializedFirst2025).toBe(serializedFirst2026);
+      expect(first.v2025.map((tool) => tool.name)).toEqual([
+        "delegate_task",
+        "orchestrator_capabilities",
+        "project_list",
+        "task_status",
+        "thread_read",
+        "worktree_status",
+      ]);
+
+      // Serialized tool manifest must contain no volatile timestamps, tokens, session IDs, or temp paths.
+      expect(serializedFirst2025).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+      expect(serializedFirst2025).not.toContain("tok-first-999");
+      expect(serializedFirst2025).not.toContain("sess-first-999");
+      expect(serializedFirst2025).not.toMatch(/\/tmp\/|t3-mcp-/);
+    }),
+);

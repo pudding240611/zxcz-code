@@ -9,6 +9,7 @@ import {
   buildStructuredHandoffCheckpoint,
   DEFAULT_HANDOFF_TOKEN_CAP,
   handoffTokenCapConfig,
+  prepareReferenceFirstHistory,
   sanitizeItemsForCrossAccountHandoff,
 } from "./handoffBudget.ts";
 
@@ -225,5 +226,107 @@ describe("structured cross-account handoff", () => {
     expect(Buffer.byteLength(ultraTight, "utf8")).toBeLessThanOrEqual(200);
     expect(Buffer.byteLength(ultraTight, "utf8")).toBeGreaterThan(0);
     expect(Buffer.from(ultraTight, "utf8").toString("utf8")).toBe(ultraTight);
+  });
+
+  it("compacts verbose command output, unified diffs, duplicate code blocks, and repeated file changes into reference-first summaries", () => {
+    const repeatedFileSnippet = Array.from(
+      { length: 10 },
+      (_, idx) => `export const line${idx} = "apps/server/src/mcp/McpHttpServer.ts:${idx}";`,
+    ).join("\n");
+    const hugeDiff = [
+      "diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts",
+      "index 1111111..2222222 100644",
+      "--- a/apps/server/src/mcp/McpHttpServer.ts",
+      "+++ b/apps/server/src/mcp/McpHttpServer.ts",
+      "@@ -1,20 +1,20 @@",
+      ...Array.from({ length: 40 }, (_, i) => `+const addedLine${i} = ${i};`),
+      ...Array.from({ length: 20 }, (_, i) => `-const removedLine${i} = ${i};`),
+    ].join("\n");
+    const bigFailingLog = [
+      ...Array.from({ length: 80 }, (_, i) => `info step ${i} checking modules...`),
+      "FAIL apps/server/src/mcp/McpToolExposure.test.ts",
+      "AssertionError: expected tool order to be deterministic on branch feat/prompt-cache-and-handoff-efficiency (commit e3dd7fc176, PR #523)",
+      "    at apps/server/src/mcp/McpToolExposure.ts:133:12",
+    ].join("\n");
+
+    const items: ReadonlyArray<OrchestrationV2TurnItem> = [
+      {
+        ...base("u-ref", 1),
+        type: "user_message",
+        messageId: MessageId.make("msg:u-ref"),
+        text: "Fix prompt cache determinism on branch feat/prompt-cache-and-handoff-efficiency based on PR #523 (commit e3dd7fc176).",
+        createdBy: "user",
+        creationSource: "web",
+        inputIntent: "turn_start",
+        attachments: [],
+      },
+      {
+        ...base("f-old", 2),
+        type: "file_change",
+        fileName: "apps/server/src/mcp/McpHttpServer.ts",
+        changes: [{ path: "apps/server/src/mcp/McpHttpServer.ts", operation: "update" }],
+      },
+      {
+        ...base("a-dup-1", 3),
+        type: "assistant_message",
+        messageId: MessageId.make("msg:a-dup-1"),
+        text: `First paste:\n\`\`\`ts\n${repeatedFileSnippet}\n\`\`\`\n\nAnd diff:\n${hugeDiff}`,
+        streaming: false,
+      },
+      {
+        ...base("c-fail", 4, "failed"),
+        type: "command_execution",
+        input: "vp test run apps/server/src/mcp/McpToolExposure.test.ts",
+        exitCode: 1,
+        output: bigFailingLog,
+      },
+      {
+        ...base("f-new", 5),
+        type: "file_change",
+        fileName: "apps/server/src/mcp/McpHttpServer.ts",
+        changes: [
+          { path: "apps/server/src/mcp/McpHttpServer.ts", operation: "update" },
+          { path: "apps/server/src/mcp/McpToolExposure.ts", operation: "update" },
+        ],
+      },
+      {
+        ...base("a-dup-2", 6),
+        type: "assistant_message",
+        messageId: MessageId.make("msg:a-dup-2"),
+        text: `Latest paste:\n\`\`\`ts\n${repeatedFileSnippet}\n\`\`\``,
+        streaming: false,
+      },
+      {
+        ...base("todo-1", 7),
+        type: "todo_list",
+        planId: "plan:1" as never,
+        steps: [
+          { id: "s1", text: "Sort tools/list output", status: "completed" },
+          { id: "s2", text: "Add reference-first handoff tests", status: "running" },
+        ],
+      },
+    ];
+
+    const compacted = prepareReferenceFirstHistory(items);
+    expect(compacted.supersededItemIds).toEqual([TurnItemId.make("item:f-old")]);
+    expect(compacted.compactedCount).toBeGreaterThanOrEqual(3);
+
+    const serializedCompacted = compacted.messages.map((m) => m.text).join("\n");
+    const rawSize = repeatedFileSnippet.length * 2 + hugeDiff.length + bigFailingLog.length;
+    expect(serializedCompacted.length).toBeLessThan(rawSize * 0.45);
+    expect(serializedCompacted).toContain("Duplicate ts block omitted");
+    expect(serializedCompacted).toContain("Diff omitted");
+    expect(serializedCompacted).toContain("apps/server/src/mcp/McpHttpServer.ts");
+    expect(serializedCompacted).toContain("AssertionError:");
+    expect(serializedCompacted).toContain('thread_read(itemId="item:c-fail")');
+
+    const checkpoint = buildStructuredHandoffCheckpoint({ items });
+    expect(checkpoint).toContain("apps/server/src/mcp/McpHttpServer.ts");
+    expect(checkpoint).toContain("apps/server/src/mcp/McpToolExposure.ts");
+    expect(checkpoint).toContain("PR #523");
+    expect(checkpoint).toContain("commit e3dd7fc176");
+    expect(checkpoint).toContain("feat/prompt-cache-and-handoff-efficiency");
+    expect(checkpoint).toContain("AssertionError:");
+    expect(checkpoint).toContain("Add reference-first handoff tests");
   });
 });
