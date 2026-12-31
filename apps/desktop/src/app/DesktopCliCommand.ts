@@ -173,7 +173,28 @@ export const make = Effect.gen(function* () {
     Effect.orElseSucceed(() => false),
   );
 
+  const windowsFirstOnPath = Effect.gen(function* () {
+    const userPath = yield* readUserPath.pipe(Effect.orElseSucceed(() => ""));
+    const dirs = [...pathEntries(env.Path ?? env.PATH, ";"), ...pathEntries(userPath, ";")];
+    for (const directory of dirs) {
+      if (sameWindowsPath(directory, binDirectory)) {
+        if (yield* exists(launcher)) return Option.some(launcher);
+        continue;
+      }
+      for (const name of ["zxcz.com", "zxcz.exe", "zxcz.cmd", "zxcz.bat"]) {
+        const candidate = path.join(directory, name);
+        const isFile = yield* fs.stat(candidate).pipe(
+          Effect.map((info) => info.type === "File"),
+          Effect.orElseSucceed(() => false),
+        );
+        if (isFile) return Option.some(candidate);
+      }
+    }
+    return Option.none<string>();
+  });
+
   const firstOnPath = Effect.gen(function* () {
+    if (windows) return yield* windowsFirstOnPath;
     for (const directory of pathEntries(env.PATH, ":")) {
       const candidate = path.join(directory, "zxcz");
       if (yield* isExecutableFile(candidate)) return Option.some(candidate);
@@ -182,9 +203,14 @@ export const make = Effect.gen(function* () {
   });
 
   const foreignFirstOnPath = Effect.gen(function* () {
-    if (windows) return Option.none<string>();
     const first = yield* firstOnPath;
-    if (Option.isNone(first) || (yield* runsOurLauncher(first.value))) return Option.none<string>();
+    if (Option.isNone(first)) return Option.none<string>();
+    if (windows) {
+      return sameWindowsPath(path.dirname(first.value), binDirectory)
+        ? Option.none<string>()
+        : first;
+    }
+    if (yield* runsOurLauncher(first.value)) return Option.none<string>();
     return first;
   });
 
@@ -192,6 +218,18 @@ export const make = Effect.gen(function* () {
   const leadsHere = (link: string) =>
     fs.readLink(link).pipe(
       Effect.map((target) => target === launcher),
+      Effect.orElseSucceed(() => false),
+    );
+
+  /** A legacy `t3` link belonging to this home (including an in-place `.t3` -> `.zxcz` upgrade). */
+  const leadsHereLegacy = (link: string) =>
+    fs.readLink(link).pipe(
+      Effect.map((target) => {
+        if (target === launcher || target === legacyLauncher) return true;
+        const defaultZxczHome = path.join(environment.homeDirectory, ".zxcz");
+        const legacyDefaultLauncher = path.join(environment.homeDirectory, ".t3", "bin", "t3");
+        return environment.baseDir === defaultZxczHome && target === legacyDefaultLauncher;
+      }),
       Effect.orElseSucceed(() => false),
     );
 
@@ -254,7 +292,7 @@ export const make = Effect.gen(function* () {
     const shadow = Option.isSome(shadowedBy) ? { shadowedBy: shadowedBy.value } : {};
     const first = yield* firstOnPath;
     const onPath = windows
-      ? Option.isSome(installed)
+      ? Option.isSome(installed) && Option.isNone(shadowedBy)
       : Option.isSome(first) && (yield* runsOurLauncher(first.value));
     // Only a folder missing from PATH, with no other t3 first: with one, the added folder (last
     // on PATH) would still not run this t3.
@@ -299,6 +337,12 @@ export const make = Effect.gen(function* () {
     if (!environment.isPackaged) return yield* fail("The zxcz command needs an installed app.");
     yield* ensureLauncher;
     if (windows) {
+      const shadowedBy = yield* foreignFirstOnPath;
+      if (Option.isSome(shadowedBy)) {
+        return yield* fail(
+          `Another zxcz at ${shadowedBy.value} runs first in a new terminal. Remove it, or run the launcher directly at ${launcher}.`,
+        );
+      }
       // PATH would split the folder at the `;`, leaving two wrong entries behind.
       if (binDirectory.includes(";")) {
         return yield* fail(
@@ -365,16 +409,17 @@ export const make = Effect.gen(function* () {
       if (replaced !== undefined && replaced !== link) {
         yield* fs.remove(replaced).pipe(Effect.ignore);
       }
-      // Keep/update a legacy `t3` symlink in the same directory when it is ours or absent.
+      // Keep/update a legacy `t3` symlink in the same directory only when absent or owned by this home.
       const legacyLink = path.join(directory, "t3");
-      const legacyOwned = yield* isOurLink(legacyLink);
+      const legacyOwnedHere =
+        (yield* isOurLink(legacyLink)) && (yield* leadsHereLegacy(legacyLink));
       const legacyPresent =
         (yield* exists(legacyLink)) ||
         Option.isSome(yield* fs.readLink(legacyLink).pipe(Effect.option));
-      if (legacyOwned || !legacyPresent) {
+      if (legacyOwnedHere || !legacyPresent) {
         const legacyStaging = `${legacyLink}.${yield* Random.nextIntBetween(0, 0xffffff)}.tmp`;
         yield* (
-          legacyOwned
+          legacyOwnedHere
             ? fs
                 .symlink(launcher, legacyStaging)
                 .pipe(
@@ -407,11 +452,17 @@ export const make = Effect.gen(function* () {
       return yield* state;
     }
     for (const directory of knownLocations(environment.homeDirectory, environment.platform)) {
-      for (const name of ["zxcz", "t3"]) {
-        const link = path.join(directory, name);
-        if (yield* isOurLink(link)) {
-          yield* fs.remove(link).pipe(Effect.mapError(() => fail(`Could not remove ${link}.`)));
-        }
+      const zxczLink = path.join(directory, "zxcz");
+      if (yield* isOurLink(zxczLink)) {
+        yield* fs
+          .remove(zxczLink)
+          .pipe(Effect.mapError(() => fail(`Could not remove ${zxczLink}.`)));
+      }
+      const legacyLink = path.join(directory, "t3");
+      if ((yield* isOurLink(legacyLink)) && (yield* leadsHereLegacy(legacyLink))) {
+        yield* fs
+          .remove(legacyLink)
+          .pipe(Effect.mapError(() => fail(`Could not remove ${legacyLink}.`)));
       }
     }
     return yield* state;

@@ -479,4 +479,64 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
       expect(yield* fs.exists(path.join(binDir, "t3"))).toBe(false);
     }),
   );
+
+  it.effect("does not overwrite or remove another home's t3 compatibility symlink", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "desktop-cli-cross-home-" });
+      const binDir = path.join(home, ".local", "bin");
+      const otherHomeLauncher = path.join(home, "other-home", "bin", "t3");
+      yield* fs.makeDirectory(binDir, { recursive: true });
+      yield* fs.makeDirectory(path.dirname(otherHomeLauncher), { recursive: true });
+      yield* fs.writeFileString(
+        otherHomeLauncher,
+        `#!/bin/sh\n# ${DesktopCliShim.LEGACY_MARKERS[0]}\n`,
+        { mode: 0o755 },
+      );
+      yield* fs.symlink(otherHomeLauncher, path.join(binDir, "t3"));
+
+      const command = yield* commandIn({
+        home,
+        baseDir: path.join(home, "this-home"),
+        env: { PATH: binDir },
+      });
+      yield* command.install;
+      expect(yield* fs.readLink(path.join(binDir, "zxcz"))).toBe(
+        path.join(home, "this-home", "bin", "zxcz"),
+      );
+      // Another home's `t3` symlink is preserved untouched.
+      expect(yield* fs.readLink(path.join(binDir, "t3"))).toBe(otherHomeLauncher);
+
+      yield* command.uninstall;
+      expect(yield* fs.exists(path.join(binDir, "zxcz"))).toBe(false);
+      expect(yield* fs.readLink(path.join(binDir, "t3"))).toBe(otherHomeLauncher);
+    }),
+  );
+
+  it.effect(
+    "reports Windows PATH shadowing when a third-party zxcz binary precedes binDirectory",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "desktop-cli-win-shadow-" });
+        const shadowDir = path.join(home, "third-party-bin");
+        const shadowBinary = path.join(shadowDir, "zxcz.exe");
+        yield* fs.makeDirectory(shadowDir, { recursive: true });
+        yield* fs.writeFileString(shadowBinary, "foreign");
+
+        const { spawner } = fakePowerShell(shadowDir);
+        const command = yield* commandIn(
+          { home, platform: "win32", env: { Path: shadowDir } },
+          spawner,
+        );
+        const current = yield* command.state;
+        expect(current.onPath).toBe(false);
+        expect(current.shadowedBy).toBe(shadowBinary);
+
+        const error = yield* Effect.flip(command.install);
+        expect(error.message).toContain(shadowBinary);
+      }),
+  );
 });

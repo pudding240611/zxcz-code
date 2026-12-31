@@ -204,9 +204,13 @@ export const install = Effect.gen(function* () {
 
   return yield* Effect.gen(function* () {
     const installedPrimary = yield* writeShim(shimPath);
+    const existingLegacy = yield* fs.readFileString(legacyShimPath).pipe(Effect.option);
+    const legacyOwned = Option.isSome(existingLegacy) && isOwnedShimContent(existingLegacy.value);
+    if (installedPrimary || legacyOwned) {
+      // Preserve/refresh the legacy `t3` compatibility shim when primary succeeded or it is already ours.
+      yield* writeShim(legacyShimPath).pipe(Effect.ignore);
+    }
     if (!installedPrimary) return Option.none<string>();
-    // Preserve/install the legacy `t3` compatibility shim when not owned by a third party.
-    yield* writeShim(legacyShimPath).pipe(Effect.ignore);
     return Option.some(shimPath);
   }).pipe(
     Effect.catchCause((cause) =>
