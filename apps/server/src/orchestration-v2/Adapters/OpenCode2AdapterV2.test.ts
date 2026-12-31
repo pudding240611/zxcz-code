@@ -942,7 +942,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         });
         yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
         const workspaceInstructionsWithoutMcp =
-          "WebCodex is unavailable. Leave the placeholder checkout alone.";
+          "Remote workspace is unavailable. Leave the placeholder checkout alone.";
         const scope = yield* Scope.make();
         const { runtime, thread } = yield* resumed(
           [

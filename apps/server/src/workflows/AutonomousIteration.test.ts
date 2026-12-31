@@ -491,7 +491,7 @@ const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
   let holdWriter = behavior === "hold";
   let overQuota = behavior === "quota";
   const agents = Layer.succeed(WorkflowAgents, {
-    isWebCodexBound: () => Effect.succeed(false),
+    isRemoteWorkspaceBound: () => Effect.succeed(false),
     isSettled: () => Effect.succeed(!holdWriter),
     interrupt: () => Effect.succeed("stopped"),
     start: (request) =>

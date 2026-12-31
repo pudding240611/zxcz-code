@@ -491,7 +491,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
   }
   if (selection?.quarantine?.[targetVersion] !== undefined) {
     return yield* new CliUpdateError({
-      reason: `t3@${targetVersion} is quarantined. Run t3 update --clear-quarantine ${targetVersion} to retry it.`,
+      reason: `zxcz@${targetVersion} is quarantined. Run zxcz update --clear-quarantine ${targetVersion} to retry it.`,
     });
   }
 
@@ -499,10 +499,10 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
   if (targetChannel === "preview" && currentChannel !== "preview") {
     yield* Console.log(
       [
-        `t3@${targetVersion} is a preview build.`,
+        `zxcz@${targetVersion} is a preview build.`,
         "  Preview builds are cut by maintainers from unreleased branches to exercise the release",
         "  pipeline. They can be broken, receive no fixes, and are never offered as updates; you",
-        `  will have to switch back to ${currentChannel} yourself with \`t3 update --channel ${currentChannel} --allow-downgrade\`.`,
+        `  will have to switch back to ${currentChannel} yourself with \`zxcz update --channel ${currentChannel} --allow-downgrade\`.`,
       ].join("\n"),
     );
     if (!(process.stdin.isTTY && process.stdout.isTTY)) {
@@ -543,8 +543,8 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
   if (executableCurrent && serviceCurrent) {
     yield* Console.log(
       serviceVersion !== undefined
-        ? `t3 and its background service are already on ${targetVersion} (${targetChannel}).`
-        : `t3 is already on ${targetVersion} (${targetChannel}).`,
+        ? `zxcz and its background service are already on ${targetVersion} (${targetChannel}).`
+        : `zxcz is already on ${targetVersion} (${targetChannel}).`,
     );
     return;
   }
@@ -589,7 +589,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
       ).pipe(Effect.catchTags({ QuitError: () => Effect.succeed(false) }));
     } else {
       yield* Console.log(
-        "  Not a terminal, so the service keeps running its current version. Rerun with --yes to restart it now, or run `t3 service restart` later.",
+        "  Not a terminal, so the service keeps running its current version. Rerun with --yes to restart it now, or run `zxcz service restart` later.",
       );
     }
   }
@@ -729,7 +729,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
 
   progress.success(`Installed zxcz Code ${targetVersion}`);
   if (Option.isSome(repointed)) {
-    yield* Console.log("  Run t3 to get started.\n");
+    yield* Console.log("  Run zxcz to get started.\n");
   } else {
     yield* Console.log(`  Run ${runtime.entryPath}\n`);
   }
@@ -750,7 +750,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
           ? `the version before ${serviceVersion}`
           : serviceVersion;
     yield* Console.log(
-      `  Background service still running ${running}. Run \`t3 service restart\` when you are ready to switch it to ${targetVersion}.`,
+      `  Background service still running ${running}. Run \`zxcz service restart\` when you are ready to switch it to ${targetVersion}.`,
     );
   } else if (status.installed && !servesThisHome) {
     yield* Console.log(

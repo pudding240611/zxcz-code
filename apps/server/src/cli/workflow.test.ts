@@ -229,7 +229,7 @@ it.effect("signal from an agent's shell answers in the name of the agent's threa
       T3CODE_THREAD_ID: "thread-7",
     });
     assert.isUndefined(fromBlankZxcz.error);
-    assert.strictEqual(sessionLabels.at(-1), "t3 workflow signal");
+    assert.strictEqual(sessionLabels.at(-1), "zxcz workflow signal");
 
     // A thread it cannot read, or no thread at all, answers as the command.
     for (const [env, call] of [
@@ -245,7 +245,7 @@ it.effect("signal from an agent's shell answers in the name of the agent's threa
       sessionLabels.length = 0;
       const { error } = yield* runCli(answer, call, env);
       assert.isUndefined(error);
-      assert.strictEqual(sessionLabels.at(-1), "t3 workflow signal");
+      assert.strictEqual(sessionLabels.at(-1), "zxcz workflow signal");
     }
   }),
 );

@@ -288,7 +288,9 @@ const make = Effect.gen(function* () {
         outbox.hasPendingSessionDetach(threadId),
       ).pipe(Effect.mapError(failed("Could not confirm the writer settled")));
     }),
-    isWebCodexBound: Effect.fn("WorkflowAgentThreads.isWebCodexBound")(() => Effect.succeed(false)),
+    isRemoteWorkspaceBound: Effect.fn("WorkflowAgentThreads.isRemoteWorkspaceBound")(() =>
+      Effect.succeed(false),
+    ),
     start: Effect.fn("WorkflowAgentThreads.start")(function* (input) {
       const id = yield* idOf(input.key);
       const environment = elsewhere(input.environment);
@@ -608,7 +610,7 @@ const make = Effect.gen(function* () {
   });
   // Thread launches and sends are user work, not engine bookkeeping, so they are never sampled.
   return WorkflowAgents.of({
-    isWebCodexBound: agents.isWebCodexBound,
+    isRemoteWorkspaceBound: agents.isRemoteWorkspaceBound,
     isSettled: agents.isSettled,
     start: Effect.fnUntraced(function* (input) {
       return yield* withoutRoutineSpans(agents.start(input));

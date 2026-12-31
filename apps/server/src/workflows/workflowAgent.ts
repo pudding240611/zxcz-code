@@ -56,7 +56,7 @@ export interface AgentOptions<A, I> extends AgentLaunch {
   readonly model?: AgentModel;
   readonly project?: string;
   readonly environment?: string;
-  /** Only run in a project on this server that has no WebCodex binding. */
+  /** Only run in a project on this server that has no remote workspace binding. */
   readonly localWorkspaceOnly?: boolean;
   readonly role?: ModelOrchestrationTaskRole;
   readonly thread?: AgentThread;

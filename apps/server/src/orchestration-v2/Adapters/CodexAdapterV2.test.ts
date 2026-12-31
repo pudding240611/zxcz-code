@@ -416,7 +416,8 @@ describe("CodexAdapterV2 runtime policy", () => {
           interactionMode: "default",
           cwd: null,
           workspaceInstructions: "Target changed. Use remote_read_files.",
-          workspaceInstructionsWithoutMcp: "Target changed. WebCodex tools are unavailable.",
+          workspaceInstructionsWithoutMcp:
+            "Target changed. Remote workspace tools are unavailable.",
           resourceBudget: {
             effectiveCpuCores: 3,
             memoryMaxBytes: 8 * 1024 ** 3,

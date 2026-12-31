@@ -267,9 +267,22 @@ export const resolveT3ToolName = (name: string, toolNames: ReadonlyArray<string>
     .toSorted((a, b) => b.length - a.length)[0];
 };
 
-/** The stored subject, or undefined when the value names no zxcz Code tool, `t3` command, or `general`. */
+const normalizeCliFeedbackSubject = (subject: string): string | undefined => {
+  const legacyKey =
+    subject === "zxcz"
+      ? "t3"
+      : subject.startsWith("zxcz ")
+        ? `t3 ${subject.slice("zxcz ".length)}`
+        : subject;
+  if (!T3_CLI_COMMANDS.includes(legacyKey)) return undefined;
+  return legacyKey === "t3" ? "zxcz" : `zxcz ${legacyKey.slice("t3 ".length)}`;
+};
+
+/** The stored subject, or undefined when the value names no zxcz Code tool, CLI command, or `general`. */
 export const resolveFeedbackSubject = (value: string, toolNames: ReadonlyArray<string>) => {
   const subject = value.trim();
-  if (subject === "general" || T3_CLI_COMMANDS.includes(subject)) return subject;
+  if (subject === "general") return subject;
+  const cliSubject = normalizeCliFeedbackSubject(subject);
+  if (cliSubject !== undefined) return cliSubject;
   return resolveT3ToolName(subject, toolNames);
 };

@@ -21,13 +21,16 @@ it.each([
         "</dict>",
       ].join("\n"),
   },
-])("$name reads nonblank ZXCZ_HOME and ignores legacy T3CODE_HOME", ({ unit }) => {
-  expect(serviceUnitBaseDirOf(unit(undefined, "/example/legacy home"))).toBeUndefined();
-  expect(serviceUnitBaseDirOf(unit(" \t ", "/example/legacy home"))).toBeUndefined();
+])("$name reads nonblank ZXCZ_HOME and falls back to legacy T3CODE_HOME", ({ unit }) => {
+  expect(serviceUnitBaseDirOf(unit(undefined, "/example/legacy home"))).toBe(
+    "/example/legacy home",
+  );
+  expect(serviceUnitBaseDirOf(unit(" \t ", "/example/legacy home"))).toBe("/example/legacy home");
   expect(serviceUnitBaseDirOf(unit("/example/new home ", "/example/legacy home"))).toBe(
     "/example/new home ",
   );
   expect(serviceUnitBaseDirOf(unit("  ", " \t "))).toBeUndefined();
+  expect(serviceUnitBaseDirOf(unit(undefined, undefined))).toBeUndefined();
 });
 
 it("keeps reading a Windows task's explicit base directory", () => {

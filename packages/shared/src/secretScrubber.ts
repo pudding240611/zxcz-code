@@ -304,7 +304,7 @@ const URL_USERINFO_SECRET_RE =
 const BEARER_TOKEN_RE =
   /(?:(?<=\\[nrt])|(?<![A-Za-z0-9_-]))(Bearer(?:[ \t]|\\t)+)([A-Za-z0-9._~+/-]{16,}=*)/gi;
 
-const WEBCODEX_TOKEN_SUFFIX_PATTERN = "[A-Za-z0-9._-]{7,}[A-Za-z0-9_-]";
+const LEGACY_RUNNER_TOKEN_SUFFIX_PATTERN = "[A-Za-z0-9._-]{7,}[A-Za-z0-9_-]";
 
 /**
  * Curated high-value MIT secret token patterns (aligned with betterleaks MIT catalog).
@@ -356,8 +356,8 @@ const BETTERLEAKS_TOKEN_PATTERNS: ReadonlyArray<string> = [
   "sq0(?:atp|csp)-[A-Za-z0-9_-]{22,43}",
   "shp(?:at|ca|pa|ss)_[A-Fa-f0-9]{32}",
   "tfp_[A-Za-z0-9_-]{32,}",
-  // Historical WebCodex tokens
-  `wc_(?:pat|pair|agent)_${WEBCODEX_TOKEN_SUFFIX_PATTERN}`,
+  // Historical legacy runner tokens
+  `wc_(?:pat|pair|agent)_${LEGACY_RUNNER_TOKEN_SUFFIX_PATTERN}`,
 ];
 
 const BETTERLEAKS_ALNUM_TOKEN_PATTERNS = BETTERLEAKS_TOKEN_PATTERNS.filter(
@@ -371,7 +371,7 @@ const BETTERLEAKS_ALNUM_TOKEN_PATTERNS = BETTERLEAKS_TOKEN_PATTERNS.filter(
     !pattern.endsWith("_-]{22,43}") &&
     !pattern.endsWith(".-]{20,}") &&
     !pattern.endsWith("-]{10,}") &&
-    !pattern.includes("WEBCODEX") &&
+    !pattern.includes("LEGACY_RUNNER") &&
     !pattern.startsWith("wc_") &&
     !pattern.startsWith("PMAK-") &&
     !pattern.startsWith("dapi") &&
