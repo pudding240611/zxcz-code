@@ -977,4 +977,68 @@ describe("handoff delivery", () => {
         assert.isAtMost(historyCost(captured.messages, captured.context), 8_000);
       }),
   );
+
+  it.effect(
+    "preserves cross-thread file_change attribution and multi-source recovery pointers under fallback coverage",
+    () =>
+      Effect.gen(function* () {
+        const forkThreadId = ThreadId.make("thread:fork-source");
+        const completedMain: OrchestrationV2HistoricalMessage = {
+          ...message("item:fc-main-ok", "assistant", "File change: src/shared.ts"),
+          status: "completed",
+          kind: "file_change",
+        };
+        const failedMain: OrchestrationV2HistoricalMessage = {
+          ...message("item:fc-main-fail", "assistant", "File change: src/shared.ts"),
+          status: "failed",
+          kind: "file_change",
+        };
+        const completedFork: OrchestrationV2HistoricalMessage = {
+          ...message("item:fc-fork-ok", "assistant", "File change: src/shared.ts"),
+          threadId: forkThreadId,
+          status: "completed",
+          kind: "file_change",
+        };
+        const h1: OrchestrationV2ContextHandoff = {
+          ...handoff,
+          id: ContextHandoffId.make("handoff:multi-1"),
+          history: {
+            messages: [completedMain, failedMain],
+            coverage: `Main handoff.\n${"x".repeat(3_000)}`,
+            omittedItems: 0,
+          },
+        };
+        const h2: OrchestrationV2ContextHandoff = {
+          ...handoff,
+          id: ContextHandoffId.make("handoff:multi-2"),
+          strategy: "fork_delta_summary",
+          history: {
+            messages: [completedFork],
+            coverage: `Fork handoff.\n${"y".repeat(3_000)}`,
+            omittedItems: 0,
+          },
+        };
+        let captured: ProviderAdapter.ProviderAdapterV2HistoricalContext | undefined;
+        yield* deliverContextHandoffs({
+          handoffs: [h1, h2],
+          providerThread,
+          budget: 8_000,
+          alreadyDeliveredItemIds: new Set(),
+          inject: (history) =>
+            Effect.sync(() => {
+              captured = history;
+              return true;
+            }),
+          persist: () => Effect.void,
+        });
+        assert.isDefined(captured);
+        const ids = captured.messages.map((item) => item.itemId);
+        assert.include(ids, completedMain.itemId);
+        assert.include(ids, failedMain.itemId);
+        assert.include(ids, completedFork.itemId);
+        assert.include(captured.context, forkThreadId);
+        assert.include(captured.context, threadId);
+        assert.include(captured.context, 'threadId:"<source threadId>"');
+      }),
+  );
 });

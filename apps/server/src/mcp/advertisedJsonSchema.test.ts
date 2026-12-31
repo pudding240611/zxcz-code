@@ -195,4 +195,35 @@ it("serializes advertised JSON schemas with deterministic canonical key order ac
       "__proto__",
     ),
   ).toBe(true);
+
+  // Literal contexts (const, enum, default, examples) and schema-map keys must not mutate array order.
+  const withLiterals = canonicalizeJsonSchema({
+    type: "object",
+    required: ["z", "a", "z"],
+    properties: {
+      required: {
+        type: "object",
+        const: { required: ["z", "a", "z"] },
+        default: { required: ["b", "a"] },
+      },
+      choice: {
+        enum: [{ required: ["z", "a"] }, { required: ["b", "a"] }],
+      },
+    },
+  });
+  expect(withLiterals.required).toEqual(["a", "z"]);
+  expect(
+    (
+      withLiterals.properties as {
+        required: { const: { required: string[] }; default: { required: string[] } };
+      }
+    ).required.const.required,
+  ).toEqual(["z", "a", "z"]);
+  expect(
+    (withLiterals.properties as { required: { default: { required: string[] } } }).required.default
+      .required,
+  ).toEqual(["b", "a"]);
+  expect(
+    (withLiterals.properties as { choice: { enum: Array<{ required: string[] }> } }).choice.enum,
+  ).toEqual([{ required: ["z", "a"] }, { required: ["b", "a"] }]);
 });

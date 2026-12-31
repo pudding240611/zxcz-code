@@ -187,7 +187,6 @@ const BRANCH_STOP_WORDS = new Set([
 
 const CREDENTIAL_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s"',;)}\]]+/giu, "$1[REDACTED]"],
-  [/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^:@\s/]+:[^@\s/]+)@/gu, "$1[REDACTED]@"],
   [
     /\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/gu,
     "[REDACTED]",
@@ -202,8 +201,71 @@ const CREDENTIAL_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   ],
 ];
 
+const isSchemeChar = (code: number): boolean =>
+  (code >= 65 && code <= 90) ||
+  (code >= 97 && code <= 122) ||
+  (code >= 48 && code <= 57) ||
+  code === 43 ||
+  code === 45 ||
+  code === 46;
+
+const isAsciiLetter = (code: number): boolean =>
+  (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+
+const isAuthorityStopChar = (code: number): boolean =>
+  code <= 32 ||
+  code === 47 ||
+  code === 63 ||
+  code === 35 ||
+  code === 34 ||
+  code === 39 ||
+  code === 60 ||
+  code === 62;
+
+/** Linear-time URL `scheme://user:pass@host` scrubber (no regex backtracking on long tokens). */
+function scrubUrlCredentials(text: string): string {
+  if (!text.includes("://")) return text;
+  let out = "";
+  let copied = 0;
+  let cursor = 0;
+  while (cursor < text.length) {
+    const sep = text.indexOf("://", cursor);
+    if (sep === -1) break;
+    // Validate scheme immediately preceding "://".
+    let schemeStart = sep;
+    while (schemeStart > copied && isSchemeChar(text.charCodeAt(schemeStart - 1))) {
+      schemeStart -= 1;
+    }
+    const authorityStart = sep + 3;
+    if (schemeStart < sep && isAsciiLetter(text.charCodeAt(schemeStart))) {
+      let i = authorityStart;
+      let colonPos = -1;
+      let atPos = -1;
+      while (i < text.length) {
+        const code = text.charCodeAt(i);
+        if (code === 64) {
+          atPos = i;
+          break;
+        }
+        if (isAuthorityStopChar(code)) break;
+        if (code === 58 && colonPos === -1) colonPos = i;
+        i += 1;
+      }
+      if (atPos !== -1 && colonPos > authorityStart && colonPos + 1 < atPos) {
+        out += text.slice(copied, authorityStart);
+        out += "[REDACTED]";
+        copied = atPos;
+        cursor = atPos + 1;
+        continue;
+      }
+    }
+    cursor = authorityStart;
+  }
+  return copied === 0 ? text : out + text.slice(copied);
+}
+
 function sanitizeHandoffText(text: string): string {
-  let cleaned = stripCrossAccountReasoningMetadata(text);
+  let cleaned = scrubUrlCredentials(stripCrossAccountReasoningMetadata(text));
   for (const [pattern, replacement] of CREDENTIAL_PATTERNS) {
     pattern.lastIndex = 0;
     cleaned = cleaned.replace(pattern, replacement);
@@ -682,19 +744,32 @@ export function prepareReferenceFirstHistory(
   items: ReadonlyArray<OrchestrationV2TurnItem>,
   options?: {
     readonly runStatuses?: ReadonlyMap<string, OrchestrationV2HistoricalMessage["runStatus"]>;
+    readonly fallbackThreadId?: string | undefined;
   },
 ): ReferenceFirstHistoryResult {
   const latestBlockOwners = collectLatestFencedBlockOwners(items);
-  const laterChangedPaths = new Set<string>();
+  // Key by (threadId, path) so cross-thread provenance is never collapsed, and never let a
+  // failed/incomplete later attempt erase evidence of an earlier completed file change.
+  const laterCompletedKeys = new Set<string>();
+  const laterAnyKeys = new Set<string>();
   const supersededFileChangeIndices = new Set<number>();
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index]!;
     if (item.type !== "file_change") continue;
     const paths = fileChangePaths(item);
-    if (paths.length > 0 && paths.every((path) => laterChangedPaths.has(path))) {
+    const threadKey = item.threadId ?? options?.fallbackThreadId ?? "";
+    const keys = paths.map((path) => `${threadKey}\0${path}`);
+    const isCompleted = item.status === "completed";
+    if (
+      keys.length > 0 &&
+      keys.every((key) => (isCompleted ? laterCompletedKeys.has(key) : laterAnyKeys.has(key)))
+    ) {
       supersededFileChangeIndices.add(index);
     }
-    for (const path of paths) laterChangedPaths.add(path);
+    for (const key of keys) {
+      laterAnyKeys.add(key);
+      if (isCompleted) laterCompletedKeys.add(key);
+    }
   }
 
   const messages: Array<OrchestrationV2HistoricalMessage> = [];
@@ -786,10 +861,10 @@ export function historicalMessage(
       break;
     }
     case "error":
-      text = item.failure.message;
+      text = sanitizeHandoffText(item.failure.message);
       break;
     case "run_interrupt_result":
-      text = item.message;
+      text = sanitizeHandoffText(item.message);
       break;
     case "file_change":
       text = `File change: ${item.changes?.length ? item.changes.map((change) => change.path).join(", ") : item.fileName}`;
@@ -1063,7 +1138,7 @@ export function buildStructuredHandoffCheckpoint(input: {
   const safeItems = sanitizeItemsForCrossAccountHandoff(input.items);
   const userMessages = safeItems.filter(
     (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "user_message" }> =>
-      item.type === "user_message" && item.text.trim().length > 0,
+      item.type === "user_message" && sanitizeHandoffText(item.text).trim().length > 0,
   );
   const assistantMessages = safeItems.filter(
     (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> =>
@@ -1083,10 +1158,10 @@ export function buildStructuredHandoffCheckpoint(input: {
     2,
   );
 
-  // 2. Constraints
+  // 2. Constraints (strip multiline <thinking> and credentials BEFORE splitting lines)
   const constraintCandidates: Array<string> = [];
   for (const msg of userMessages) {
-    for (const rawLine of msg.text.split(/\r?\n/u)) {
+    for (const rawLine of sanitizeHandoffText(msg.text).split(/\r?\n/u)) {
       const cleaned = rawLine.replace(/^[-*•\d.)\s]+/u, "").trim();
       if (cleaned.length >= 8 && CONSTRAINT_LINE_PATTERN.test(cleaned)) {
         constraintCandidates.push(compactCheckpointLine(cleaned, 160));

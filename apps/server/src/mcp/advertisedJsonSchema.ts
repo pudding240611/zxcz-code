@@ -7,21 +7,43 @@ type JsonObject = { [key: string]: Json };
 
 export const compareStableKey = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
-/** Recursively sorts plain JSON object keys in stable ASCII order without reordering enum/tuple arrays. */
-export const canonicalizeJsonSchema = <T>(value: T): T => {
+const LITERAL_SCHEMA_KEYS = new Set(["const", "enum", "default", "examples"]);
+const SCHEMA_MAP_KEYS = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+  "dependentSchemas",
+]);
+
+type CanonicalizeMode = "schema" | "schemaMap" | "literal";
+
+const canonicalizeNode = (value: Json, mode: CanonicalizeMode): Json => {
   if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeJsonSchema(item)) as T;
+    return value.map((item) => canonicalizeNode(item, mode === "literal" ? "literal" : "schema"));
   }
   if (!Predicate.isObject(value)) return value;
   const sorted: JsonObject = {};
   for (const key of Object.keys(value).toSorted(compareStableKey)) {
     const raw = (value as JsonObject)[key];
-    const normalized =
+    let normalized: Json;
+    if (mode === "literal") {
+      normalized = canonicalizeNode(raw, "literal");
+    } else if (mode === "schemaMap") {
+      normalized = canonicalizeNode(raw, "schema");
+    } else if (
       key === "required" &&
       Array.isArray(raw) &&
       raw.every((item): item is string => typeof item === "string")
-        ? Array.from(new Set(raw)).toSorted(compareStableKey)
-        : canonicalizeJsonSchema(raw);
+    ) {
+      normalized = Array.from(new Set(raw)).toSorted(compareStableKey);
+    } else if (LITERAL_SCHEMA_KEYS.has(key)) {
+      normalized = canonicalizeNode(raw, "literal");
+    } else if (SCHEMA_MAP_KEYS.has(key)) {
+      normalized = canonicalizeNode(raw, "schemaMap");
+    } else {
+      normalized = canonicalizeNode(raw, "schema");
+    }
     // Use defineProperty so own property names like "__proto__" are preserved instead of mutating the prototype.
     Object.defineProperty(sorted, key, {
       value: normalized,
@@ -30,8 +52,11 @@ export const canonicalizeJsonSchema = <T>(value: T): T => {
       writable: true,
     });
   }
-  return sorted as T;
+  return sorted;
 };
+
+/** Recursively sorts plain JSON object keys in stable ASCII order without mutating literal/enum/tuple arrays. */
+export const canonicalizeJsonSchema = <T>(value: T): T => canonicalizeNode(value, "schema") as T;
 
 const isNullSchema = (value: Json) =>
   Predicate.isObject(value) && value.type === "null" && Object.keys(value).length === 1;

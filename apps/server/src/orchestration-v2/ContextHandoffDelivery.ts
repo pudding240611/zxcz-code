@@ -46,16 +46,21 @@ function coalesceBatchFileChanges(messages: ReadonlyArray<OrchestrationV2Histori
   readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
   readonly supersededIds: ReadonlyArray<string>;
 } {
-  const seenFileChangeTexts = new Set<string>();
+  // Key by (threadId, text) so cross-thread edits stay attributed to each source thread, and
+  // never let a failed/incomplete later attempt erase an earlier completed edit.
+  const laterCompletedKeys = new Set<string>();
+  const laterAnyKeys = new Set<string>();
   const supersededIndices = new Set<number>();
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]!;
     if (message.kind !== "file_change") continue;
-    if (seenFileChangeTexts.has(message.text)) {
+    const key = `${message.threadId}\0${message.text}`;
+    const isCompleted = message.status === "completed";
+    if (isCompleted ? laterCompletedKeys.has(key) : laterAnyKeys.has(key)) {
       supersededIndices.add(index);
-    } else {
-      seenFileChangeTexts.add(message.text);
     }
+    laterAnyKeys.add(key);
+    if (isCompleted) laterCompletedKeys.add(key);
   }
   if (supersededIndices.size === 0) return { messages, supersededIds: [] };
   const kept: Array<OrchestrationV2HistoricalMessage> = [];
@@ -118,7 +123,20 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     const coverageCap = Math.min(4_000, budget / 2);
     if (measureHistoryCost([], coverage) > coverageCap) {
       const strategies = Array.from(new Set(pending.map((handoff) => handoff.strategy)));
-      const fallback = `Context handoff (${strategies.join(", ")}). ${pending.length} handoff records; detailed coverage references omitted. Recover an omitted item only when the request needs it, with thread_read({threadId:"${input.providerThread.appThreadId ?? pending[0]!.threadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Follow fork/handoff source references in activity. Items included below need no read.`;
+      const sourceThreadIds = Array.from(
+        new Set([
+          ...pending.flatMap((handoff) =>
+            (handoff.history?.messages ?? []).map((message) => message.threadId),
+          ),
+          ...pending.map((handoff) => handoff.threadId),
+        ]),
+      );
+      const defaultThreadId = input.providerThread.appThreadId ?? pending[0]!.threadId;
+      const recoveryHint =
+        sourceThreadIds.length > 1
+          ? `Source threads: ${sourceThreadIds.slice(0, 6).join(", ")}. Recover an omitted item only when the request needs it, using that item's source threadId with thread_read({threadId:"<source threadId>",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null.`
+          : `Recover an omitted item only when the request needs it, with thread_read({threadId:"${sourceThreadIds[0] ?? defaultThreadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null.`;
+      const fallback = `Context handoff (${strategies.join(", ")}). ${pending.length} handoff records; detailed coverage references omitted. ${recoveryHint} Follow fork/handoff source references in activity. Items included below need no read.`;
       const checkpoint = latestStructuredCheckpoint(pending);
       const withCheckpoint = checkpoint ? `${fallback}\n\n${checkpoint}` : fallback;
       coverage = measureHistoryCost([], withCheckpoint) <= coverageCap ? withCheckpoint : fallback;

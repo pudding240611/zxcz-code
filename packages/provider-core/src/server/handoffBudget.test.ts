@@ -380,4 +380,95 @@ describe("structured cross-account handoff", () => {
     expect(checkpoint).not.toContain("SECRET_TAIL_THINKING_BODY_DO_NOT_LEAK");
     expect(checkpoint).not.toContain("SECRET_ORPHAN_OUTPUT");
   });
+
+  it("strips multiline thinking before extracting Constraints, redacts error failure.message, scrubs 64k continuous strings linearly, and preserves completed file_change over failed attempts", () => {
+    const longAlpha = "A".repeat(64_000);
+    const items: ReadonlyArray<OrchestrationV2TurnItem> = [
+      {
+        ...base("u-multiline-think", 1),
+        type: "user_message",
+        messageId: MessageId.make("msg:u-multiline-think"),
+        text: [
+          "Fix the proxy retry handler.",
+          "<thinking>",
+          "We must never leak sk-multiline-secret-1234567890abcdef here.",
+          "</thinking>",
+          "Must keep backward compatibility.",
+        ].join("\n"),
+        createdBy: "user",
+        creationSource: "web",
+        inputIntent: "turn_start",
+        attachments: [],
+      },
+      {
+        ...base("err-cred", 2, "failed"),
+        type: "error",
+        failure: {
+          class: "provider_error",
+          code: "provider_error",
+          message:
+            "Proxy failed via https://proxyuser:proxypass@proxy.internal:8080 with token sk-err-secret-1234567890abcdef",
+          retryable: false,
+        },
+      },
+      {
+        ...base("c-diag-past-2k", 3, "failed"),
+        type: "command_execution",
+        input: "vp run typecheck",
+        exitCode: 1,
+        output: [
+          longAlpha,
+          "https://ciuser:cisecret@git.internal/org/repo.git",
+          "AssertionError: auth failed for https://diaguser:diagsecret@api.internal/v1 with api_key=ghp_1234567890abcdefghij999999",
+        ].join("\n"),
+      },
+      {
+        ...base("fc-completed", 4, "completed"),
+        type: "file_change",
+        fileName: "src/shared.ts",
+        changes: [{ path: "src/shared.ts", operation: "update" }],
+      },
+      {
+        ...base("fc-failed", 5, "failed"),
+        type: "file_change",
+        fileName: "src/shared.ts",
+        changes: [{ path: "src/shared.ts", operation: "update" }],
+      },
+      {
+        ...base("fc-other-thread", 6, "completed"),
+        threadId: ThreadId.make("thread:other-source"),
+        type: "file_change",
+        fileName: "src/shared.ts",
+        changes: [{ path: "src/shared.ts", operation: "update" }],
+      },
+    ];
+
+    const compacted = prepareReferenceFirstHistory(sanitizeItemsForCrossAccountHandoff(items));
+    const checkpoint = buildStructuredHandoffCheckpoint({ items });
+
+    const joined = compacted.messages.map((m) => m.text).join("\n");
+    // 1. Multiline thinking with "must" never leaks into Constraints or history.
+    expect(checkpoint).toContain("Must keep backward compatibility.");
+    expect(checkpoint).not.toContain("sk-multiline-secret-1234567890abcdef");
+    expect(joined).not.toContain("sk-multiline-secret-1234567890abcdef");
+
+    // 2. Error failure.message credentials are redacted.
+    expect(joined).not.toContain("proxypass");
+    expect(joined).not.toContain("sk-err-secret-1234567890abcdef");
+    expect(joined).toContain("https://[REDACTED]@proxy.internal:8080");
+
+    // 3. Diagnostic line past 2,000 chars selected into checkpoint is redacted.
+    expect(checkpoint).toContain("AssertionError:");
+    expect(checkpoint).not.toContain("diagsecret");
+    expect(checkpoint).not.toContain("cisecret");
+    expect(checkpoint).not.toContain("ghp_1234567890abcdefghij999999");
+
+    // 4. Earlier completed file_change is NOT erased by later failed attempt, and cross-thread edit is preserved.
+    const keptFileChangeIds = compacted.messages
+      .filter((m) => m.kind === "file_change")
+      .map((m) => m.itemId);
+    expect(keptFileChangeIds).toContain(TurnItemId.make("item:fc-completed"));
+    expect(keptFileChangeIds).toContain(TurnItemId.make("item:fc-failed"));
+    expect(keptFileChangeIds).toContain(TurnItemId.make("item:fc-other-thread"));
+  });
 });
