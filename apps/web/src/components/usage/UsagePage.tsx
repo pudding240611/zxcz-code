@@ -864,38 +864,7 @@ function UsageOverview({
         </div>
       </section>
 
-      <section className="flex flex-col gap-2">
-        <h2 className="text-sm font-medium text-foreground">
-          <T>Totals</T>
-        </h2>
-        <dl className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
-          <Metric
-            loading={loadingPartial}
-            label={gt("Processed tokens")}
-            value={formatTokens(merged.totalTokens)}
-          />
-          <Metric
-            loading={loadingPartial}
-            label={gt("Cached input")}
-            value={formatTokens(merged.cachedInputTokens)}
-          />
-          <Metric
-            loading={loadingPartial}
-            label={gt("Uncached input")}
-            value={formatTokens(merged.uncachedInputTokens)}
-          />
-          <Metric
-            loading={loadingPartial}
-            label={gt("Output", { $context: "output tokens" })}
-            value={formatTokens(merged.outputTokens)}
-          />
-          <Metric
-            loading={loadingPartial}
-            label={gt("Cache savings")}
-            value={formatUsd(merged.costQuality.cacheSavingsUsd, locale)}
-          />
-        </dl>
-      </section>
+      <UsageTotals merged={merged} loading={loadingPartial} />
 
       {merged.totalTokens > 0 ? (
         <section
@@ -1146,13 +1115,74 @@ function figureClass(loading: boolean) {
   return cn("transition-opacity", loading && "opacity-40 delay-150");
 }
 
+export function UsageTotals({
+  merged,
+  loading,
+}: {
+  readonly merged: Pick<
+    MergedUsage,
+    | "totalTokens"
+    | "cachedInputTokens"
+    | "uncachedInputTokens"
+    | "outputTokens"
+    | "reasoningTokens"
+    | "costQuality"
+  >;
+  readonly loading: boolean;
+}) {
+  const gt = useGT();
+  const locale = useLocale();
+
+  return (
+    <section className="flex flex-col gap-2">
+      <h2 className="text-sm font-medium text-foreground">
+        <T>Totals</T>
+      </h2>
+      <dl className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
+        <Metric
+          loading={loading}
+          label={gt("Processed tokens")}
+          value={formatTokens(merged.totalTokens)}
+        />
+        <Metric
+          loading={loading}
+          label={gt("Cached input")}
+          value={formatTokens(merged.cachedInputTokens)}
+        />
+        <Metric
+          loading={loading}
+          label={gt("Uncached input")}
+          value={formatTokens(merged.uncachedInputTokens)}
+        />
+        <Metric
+          loading={loading}
+          label={gt("Output", { $context: "output tokens" })}
+          value={formatTokens(merged.outputTokens)}
+          detail={
+            merged.reasoningTokens > 0
+              ? gt("incl. {tokens} reasoning", { tokens: formatTokens(merged.reasoningTokens) })
+              : undefined
+          }
+        />
+        <Metric
+          loading={loading}
+          label={gt("Cache savings")}
+          value={formatUsd(merged.costQuality.cacheSavingsUsd, locale)}
+        />
+      </dl>
+    </section>
+  );
+}
+
 function Metric({
   label,
   value,
+  detail,
   loading,
 }: {
   readonly label: string;
   readonly value: string;
+  readonly detail?: string | undefined;
   readonly loading: boolean;
 }) {
   return (
@@ -1163,6 +1193,11 @@ function Metric({
       >
         {value}
       </dd>
+      {detail ? (
+        <dd className={cn("text-xs text-muted-foreground tabular-nums", figureClass(loading))}>
+          {detail}
+        </dd>
+      ) : null}
     </div>
   );
 }
