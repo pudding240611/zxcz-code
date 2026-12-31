@@ -74,7 +74,7 @@ import {
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
-import * as RetiredWebCodexGuard from "../workspace/RetiredWebCodexGuard.ts";
+import * as RetiredLegacyRunnerGuard from "../workspace/RetiredLegacyRunnerGuard.ts";
 import * as EventSink from "./EventSink.ts";
 import { withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
@@ -168,12 +168,12 @@ class RemoteWorkspaceCapabilityError extends Schema.TaggedError<
   }
 }
 
-class RetiredWebCodexProjectError extends Schema.TaggedError<
-  RetiredWebCodexProjectError,
+class RetiredLegacyRunnerProjectError extends Schema.TaggedError<
+  RetiredLegacyRunnerProjectError,
   { readonly brand: unique symbol }
->()("RetiredWebCodexProjectError", {}) {
+>()("RetiredLegacyRunnerProjectError", {}) {
   override get message(): string {
-    return RetiredWebCodexGuard.RETIRED_WEBCODEX_PROJECT_ERROR;
+    return RetiredLegacyRunnerGuard.RETIRED_LEGACY_RUNNER_PROJECT_ERROR;
   }
 }
 
@@ -1179,13 +1179,13 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      if (RetiredWebCodexGuard.isRetiredWebCodexProject(bindings.value, projectId)) {
+      if (RetiredLegacyRunnerGuard.isRetiredLegacyRunnerProject(bindings.value, projectId)) {
         routes?.markRemote(threadId);
         yield* settleStartFailure({
-          signal: "retired-webcodex-project",
-          title: "WebCodex remote workspace was removed",
-          error: new RetiredWebCodexProjectError({}),
-          message: RetiredWebCodexGuard.RETIRED_WEBCODEX_PROJECT_ERROR,
+          signal: "retired-legacy-runner-project",
+          title: "Legacy remote workspace runner was removed",
+          error: new RetiredLegacyRunnerProjectError({}),
+          message: RetiredLegacyRunnerGuard.RETIRED_LEGACY_RUNNER_PROJECT_ERROR,
         });
         return;
       }

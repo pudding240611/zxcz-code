@@ -47,17 +47,17 @@ export const resolveNewestVersion = Effect.fn("ReleaseSelection.resolveNewest")(
     const body = yield* httpClient.execute(authenticatedRequest).pipe(
       Effect.flatMap(HttpClientResponse.filterStatusOk),
       Effect.flatMap((response) => response.text),
-      Effect.mapError(() => new ReleaseSelectionError({ reason: "Could not list t3 releases." })),
+      Effect.mapError(() => new ReleaseSelectionError({ reason: "Could not list zxcz releases." })),
       Effect.timeoutOrElse({
         duration: RELEASE_INDEX_TIMEOUT,
         orElse: () =>
-          Effect.fail(new ReleaseSelectionError({ reason: "Timed out listing t3 releases." })),
+          Effect.fail(new ReleaseSelectionError({ reason: "Timed out listing zxcz releases." })),
       }),
     );
     const releases = yield* decodeReleaseIndex(body).pipe(
       Effect.mapError(
         () =>
-          new ReleaseSelectionError({ reason: "The t3 release index had an unexpected shape." }),
+          new ReleaseSelectionError({ reason: "The zxcz release index had an unexpected shape." }),
       ),
     );
     const version = newestCliReleaseVersion(releases, channel, platformKey);

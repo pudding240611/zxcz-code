@@ -64,7 +64,7 @@ function recoveryHint(error: RelayProtectedError): string {
     case "RelayEnvironmentLinkLimitExceededError":
       return "Unlink an unused environment in T3 Connect, then restart zxcz Code on this machine.";
     case "RelayAuthInvalidError":
-      return "Run `t3 connect login` to check this machine's authorization. If the stored credential was revoked, sign out with `t3 connect logout`, then run `t3 connect` again. Restart zxcz Code after signing in.";
+      return "Run `zxcz connect login` to check this machine's authorization. If the stored credential was revoked, sign out with `zxcz connect logout`, then run `zxcz connect` again. Restart zxcz Code after signing in.";
     case "RelayEnvironmentLinkProofInvalidError":
       if (error.reason === "environment_key_mismatch") {
         return "T3 Connect already has this environment linked with a different key. Unlink it in T3 Connect, then restart zxcz Code on this machine.";

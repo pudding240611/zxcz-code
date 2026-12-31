@@ -149,7 +149,7 @@ describe("RemoteBinding allowlisted cross-project delegation", () => {
       },
       "retired-target": {
         workspaceKind: "remote",
-        backend: "legacy-webcodex",
+        backend: "legacy-runner",
       },
     };
 

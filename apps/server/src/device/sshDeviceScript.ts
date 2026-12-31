@@ -36,8 +36,58 @@ const path = require('node:path');
 const os = require('node:os');
 const net = require('node:net');
 const { spawn, spawnSync } = require('node:child_process');
-const root = path.join(os.homedir(), '.t3', 'device');
+const canonicalRoot = path.join(os.homedir(), '.zxcz', 'device');
+const legacyRoot = path.join(os.homedir(), '.t3', 'device');
+const migrateLegacyRoot = () => {
+  if (fs.existsSync(canonicalRoot) || !fs.existsSync(legacyRoot)) return;
+  try {
+    if (fs.lstatSync(legacyRoot).isSymbolicLink()) return;
+  } catch {
+    return;
+  }
+  fs.mkdirSync(path.dirname(canonicalRoot), { recursive: true, mode: 0o700 });
+  const linkLegacyCompat = () => {
+    try { fs.symlinkSync(canonicalRoot, legacyRoot, 'dir'); } catch {}
+  };
+  try {
+    fs.renameSync(legacyRoot, canonicalRoot);
+    linkLegacyCompat();
+  } catch (error) {
+    if ((error.code === 'EEXIST' || error.code === 'ENOTEMPTY' || error.code === 'ENOENT') && fs.existsSync(canonicalRoot)) {
+      return;
+    }
+    if (error.code !== 'EXDEV') throw error;
+    const staging = fs.mkdtempSync(path.join(path.dirname(canonicalRoot), '.device-migrate-'));
+    try {
+      fs.cpSync(legacyRoot, staging, { recursive: true, verbatimSymlinks: true });
+      fs.renameSync(staging, canonicalRoot);
+    } catch (copyError) {
+      if ((copyError.code === 'EEXIST' || copyError.code === 'ENOTEMPTY' || copyError.code === 'ENOENT') && fs.existsSync(canonicalRoot)) {
+        return;
+      }
+      throw copyError;
+    } finally {
+      fs.rmSync(staging, { recursive: true, force: true });
+    }
+    try { fs.rmSync(legacyRoot, { recursive: true, force: true }); } catch {}
+    linkLegacyCompat();
+  }
+};
+const root = mode === 'probe'
+  ? (fs.existsSync(canonicalRoot) ? canonicalRoot : (fs.existsSync(legacyRoot) ? legacyRoot : canonicalRoot))
+  : (migrateLegacyRoot(), canonicalRoot);
 const state = path.join(root, 'hosts', owner);
+const resolveAgentEntry = (recordedEntry) => {
+  if (!recordedEntry) {
+    return path.join(root, 'tools', 'agent-device@' + agentVersion, 'node_modules', 'agent-device', 'bin', 'agent-device.mjs');
+  }
+  if (fs.existsSync(recordedEntry)) return recordedEntry;
+  if (recordedEntry.startsWith(legacyRoot + path.sep)) {
+    const migrated = path.join(canonicalRoot, recordedEntry.slice(legacyRoot.length + 1));
+    if (fs.existsSync(migrated)) return migrated;
+  }
+  return recordedEntry;
+};
 const run = (command, args, options = {}) => spawnSync(command, args, { encoding: 'utf8', timeout: 30000, ...options });
 const read = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
 const write = (file, value) => { const tmp = file + '.' + process.pid; fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 }); fs.renameSync(tmp, file); };
@@ -171,7 +221,7 @@ async function install(name, version, entry) {
   const daemonFile = path.join(state, 'daemon.json');
   const agentFile = path.join(state, 'agent.json');
   const stopAgent = () => {
-    const entry = read(agentFile)?.entryPath || path.join(root, 'tools', 'agent-device@' + agentVersion, 'node_modules', 'agent-device', 'bin', 'agent-device.mjs');
+    const entry = resolveAgentEntry(read(agentFile)?.entryPath);
     if (fs.existsSync(entry)) return run(process.execPath, [entry, 'daemon', 'stop', '--state-dir', state]).status === 0;
     // A running daemon outlives its deleted CLI, so without one only a recorded pid that is gone counts as stopped.
     const pid = read(daemonFile)?.pid;
@@ -243,10 +293,11 @@ async function install(name, version, entry) {
   let agentResult = {};
   if (mode === 'agent-start') {
   const agentEntry = await install('agent-device', agentVersion, 'bin/agent-device.mjs');
-  const previousAgent = read(agentFile)?.entryPath;
+  const recordedPreviousAgent = read(agentFile)?.entryPath;
   let daemon = read(daemonFile);
-  if (daemon && (previousAgent !== agentEntry || !await healthy(daemon.httpPort, '/health'))) {
-    const stopped = run(process.execPath, [previousAgent || agentEntry, 'daemon', 'stop', '--state-dir', state]);
+  if (daemon && (recordedPreviousAgent !== agentEntry || !await healthy(daemon.httpPort, '/health'))) {
+    const stopEntry = recordedPreviousAgent ? resolveAgentEntry(recordedPreviousAgent) : agentEntry;
+    const stopped = run(process.execPath, [stopEntry, 'daemon', 'stop', '--state-dir', state]);
     if (stopped.status !== 0) throw Error('Could not stop the previous agent-device version.');
     fs.rmSync(daemonFile, { force: true });
     daemon = null;

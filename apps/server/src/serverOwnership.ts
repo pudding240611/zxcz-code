@@ -63,7 +63,7 @@ export class OlderBootServiceError extends Schema.TaggedError<OlderBootServiceEr
   override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_STATE_DIR_OWNED;
 
   override get message(): string {
-    return `A zxcz Code background service set up for ${this.baseDir} may still run a release without the ownership lock. On that machine, try \`t3 update\` and let it restart (or run \`t3 service restart\` if the update is already installed). If the older launcher cannot update, run \`t3 service uninstall\`, then reinstall with \`t3 service install\` from a current CLI. You can also leave the service uninstalled. Pass \`--base-dir ${this.baseDir}\` to each command, and install a current CLI from ${CLI_RELEASES_PAGE_URL} if \`t3\` is unavailable or outdated. Then retry. No server was stopped.`;
+    return `A zxcz Code background service set up for ${this.baseDir} may still run a release without the ownership lock. On that machine, try \`zxcz update\` and let it restart (or run \`zxcz service restart\` if the update is already installed). If the older launcher cannot update, run \`zxcz service uninstall\`, then reinstall with \`zxcz service install\` from a current CLI. You can also leave the service uninstalled. Pass \`--base-dir ${this.baseDir}\` to each command, and install a current CLI from ${CLI_RELEASES_PAGE_URL} if \`zxcz\` is unavailable or outdated. Then retry. No server was stopped.`;
   }
 }
 

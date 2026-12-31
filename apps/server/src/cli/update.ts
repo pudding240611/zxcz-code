@@ -119,7 +119,7 @@ export const repointLauncher = Effect.fn("cli.update.repoint_launcher")(function
   const remember = (launcher: string) =>
     recordPinnedRuntimeLauncher({ baseDir: input.baseDir, launcher }).pipe(
       Effect.mapError(
-        () => new CliUpdateError({ reason: `Could not record the t3 launcher at ${launcher}.` }),
+        () => new CliUpdateError({ reason: `Could not record the zxcz launcher at ${launcher}.` }),
       ),
     );
 
@@ -134,7 +134,8 @@ export const repointLauncher = Effect.fn("cli.update.repoint_launcher")(function
       .writeFileString(shimPath, `@echo off\r\n"${input.targetEntryPath}" %*`)
       .pipe(
         Effect.mapError(
-          () => new CliUpdateError({ reason: `Could not rewrite the t3 launcher at ${shimPath}.` }),
+          () =>
+            new CliUpdateError({ reason: `Could not rewrite the zxcz launcher at ${shimPath}.` }),
         ),
       );
     return Option.some(shimPath);
@@ -150,7 +151,10 @@ export const repointLauncher = Effect.fn("cli.update.repoint_launcher")(function
   }).pipe(
     Effect.mapError(
       (cause) =>
-        new CliUpdateError({ reason: `Could not repoint the t3 launcher at ${launcher}.`, cause }),
+        new CliUpdateError({
+          reason: `Could not repoint the zxcz launcher at ${launcher}.`,
+          cause,
+        }),
     ),
   );
   return Option.some(launcher);
@@ -205,7 +209,7 @@ const updateFlags = {
   ...projectLocationFlags,
   channel: Flag.Literals("channel", CLI_RELEASE_CHANNELS).pipe(
     Flag.withDescription(
-      "Release channel to follow. Defaults to the channel this t3 was published on.",
+      "Release channel to follow. Defaults to the channel this zxcz CLI was published on.",
     ),
     Flag.optional,
   ),
@@ -236,7 +240,7 @@ export const updateCommand = Command.make("update", {
   version: versionArgument,
 }).pipe(
   Command.withDescription(
-    "Download a newer t3 and switch this machine to it, including the background service when one is installed.",
+    "Download a newer zxcz CLI and switch this machine to it, including the background service when one is installed.",
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
@@ -369,7 +373,7 @@ export const manageUpdateQuarantine = Effect.fn("CliUpdate.manageQuarantine")(fu
     return;
   }
   if (!isExactServiceVersion(version)) {
-    return yield* new CliUpdateError({ reason: `'${version}' is not an exact t3 version.` });
+    return yield* new CliUpdateError({ reason: `'${version}' is not an exact zxcz version.` });
   }
   const policy = yield* ManagedPolicy.ManagedPolicy;
   const refusal = managedUpdateRefusal(policy.document, cliReleaseChannelOf(version));
@@ -466,7 +470,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
   }
   if (input.requestedVersion !== undefined && !isExactServiceVersion(input.requestedVersion)) {
     return yield* new CliUpdateError({
-      reason: `'${input.requestedVersion}' is not an exact t3 version.`,
+      reason: `'${input.requestedVersion}' is not an exact zxcz version.`,
     });
   }
   const progress = createUpdateProgress();
