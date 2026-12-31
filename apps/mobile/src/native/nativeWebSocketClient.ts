@@ -217,7 +217,7 @@ function layerFromModule(native: NativeModule): Layer.Layer<Socket.WebSocketCons
   );
 }
 
-const native = requireOptionalNativeModule<NativeModule>("T3WebSocket");
+const native = requireOptionalNativeModule<NativeModule>("ZxczWebSocket");
 
 let sharedSockets: Sockets | null = null;
 

@@ -121,7 +121,7 @@ function checkAborted(signal: AbortSignal): void {
 const nativeClipboard = () =>
   requireNativeModule<{
     writeContextClipboard: (text: string, fragment: string) => Promise<void>;
-  }>("T3ComposerEditor");
+  }>("ZxczComposerEditor");
 
 export function writeComposerContextClipboard(
   text: string,
