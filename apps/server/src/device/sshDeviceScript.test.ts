@@ -692,3 +692,104 @@ it.effect(
       });
     }),
 );
+
+it.effect(
+  "stopHub matches physical entry aliases on stop and preserves hub.json if identity cannot be confirmed",
+  () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      yield* Effect.promise(async () => {
+        const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "zxcz-ssh-stophub-"));
+        try {
+          const canonicalRoot = NodePath.join(home, ".zxcz/device");
+          const legacyRoot = NodePath.join(home, ".t3/device");
+          const state = NodePath.join(canonicalRoot, "hosts/owner");
+          const installDir = NodePath.join(
+            canonicalRoot,
+            "tools",
+            `expo-device-hub@${DEVICE_HUB_VERSION}`,
+          );
+          const canonicalEntry = NodePath.join(
+            installDir,
+            "node_modules/expo-device-hub/dist/server/cli.mjs",
+          );
+          const legacyEntry = NodePath.join(
+            legacyRoot,
+            "tools",
+            `expo-device-hub@${DEVICE_HUB_VERSION}`,
+            "node_modules/expo-device-hub/dist/server/cli.mjs",
+          );
+          const hubFile = NodePath.join(state, "hub.json");
+          const killedFile = NodePath.join(home, "killed");
+          await executable(NodePath.join(home, "bin/npm"), "echo 10.0.0");
+          await NodeFSP.mkdir(NodePath.dirname(canonicalEntry), { recursive: true });
+          await NodeFSP.writeFile(canonicalEntry, "");
+          await NodeFSP.mkdir(NodePath.dirname(legacyRoot), { recursive: true });
+          await NodeFSP.symlink(canonicalRoot, legacyRoot, "dir");
+          await NodeFSP.mkdir(state, { recursive: true });
+
+          // 1. hub.json records legacy .t3 path while ps reports canonical .zxcz path -> SIGTERM sent & hub.json removed.
+          await NodeFSP.writeFile(
+            hubFile,
+            JSON.stringify({
+              owner: "owner",
+              pid: process.pid,
+              port: 4321,
+              entryPath: legacyEntry,
+            }),
+          );
+          const aliasPrelude = `
+const __fs = require('node:fs');
+const __cp = require('node:child_process');
+const __origSpawnSync = __cp.spawnSync;
+__cp.spawnSync = (cmd, args, opts) => {
+  if (cmd === 'ps') return { status: 0, stdout: ${JSON.stringify(`node ${canonicalEntry} --port 4321\n`)}, stderr: '' };
+  return __origSpawnSync.call(__cp, cmd, args, opts);
+};
+const __origKill = process.kill;
+process.kill = (pid, sig) => {
+  if (sig === 'SIGTERM') { __fs.writeFileSync(${JSON.stringify(killedFile)}, String(pid)); return true; }
+  return __origKill.call(process, pid, sig);
+};
+`;
+          const stoppedOk = NodeChildProcess.spawnSync(process.execPath, [], {
+            input: aliasPrelude + remoteDeviceScript("owner", "stop"),
+            env: { HOME: home, PATH: `${NodePath.join(home, "bin")}:/usr/bin:/bin` },
+            encoding: "utf8",
+          });
+          expect(stoppedOk.status).toBe(0);
+          expect(await NodeFSP.readFile(killedFile, "utf8")).toBe(String(process.pid));
+          await expect(NodeFSP.access(hubFile)).rejects.toThrow();
+
+          // 2. Live process whose ps command cannot be confirmed -> fails and preserves hub.json.
+          await NodeFSP.writeFile(
+            hubFile,
+            JSON.stringify({
+              owner: "owner",
+              pid: process.pid,
+              port: 4321,
+              entryPath: legacyEntry,
+            }),
+          );
+          const unconfirmedPrelude = `
+const __cp = require('node:child_process');
+const __origSpawnSync = __cp.spawnSync;
+__cp.spawnSync = (cmd, args, opts) => {
+  if (cmd === 'ps') return { status: 1, stdout: '', stderr: 'ps unavailable' };
+  return __origSpawnSync.call(__cp, cmd, args, opts);
+};
+`;
+          const stoppedFail = NodeChildProcess.spawnSync(process.execPath, [], {
+            input: unconfirmedPrelude + remoteDeviceScript("owner", "stop"),
+            env: { HOME: home, PATH: `${NodePath.join(home, "bin")}:/usr/bin:/bin` },
+            encoding: "utf8",
+          });
+          expect(stoppedFail.status).not.toBe(0);
+          expect(stoppedFail.stderr).toContain("Could not confirm or stop the device hub");
+          await expect(NodeFSP.access(hubFile)).resolves.toBeUndefined();
+        } finally {
+          await NodeFSP.rm(home, { recursive: true, force: true });
+        }
+      });
+    }),
+);

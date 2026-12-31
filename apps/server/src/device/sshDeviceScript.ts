@@ -150,12 +150,46 @@ const versions = () => {
   };
   return result.hub && result.agent ? result : undefined;
 };
-const stopHub = hub => {
-  if (!hub || hub.owner !== owner) return;
-  const command = run('ps', ['-p', String(hub.pid), '-o', 'command=']).stdout || '';
-  if (command.includes(hub.entryPath) && command.includes(String(hub.port))) {
-    try { process.kill(hub.pid, 'SIGTERM'); } catch {}
+const tryRealpath = (p) => { try { return fs.realpathSync(p); } catch { return p; } };
+const samePhysicalToolDirsFor = (baseDir) => {
+  const realDir = tryRealpath(baseDir);
+  return [...new Set([
+    baseDir,
+    realDir,
+    path.join(root, 'tools'),
+    path.join(canonicalRoot, 'tools'),
+    path.join(legacyRoot, 'tools'),
+  ])].filter(dir => {
+    try { return fs.realpathSync(dir) === realDir; } catch { return dir === baseDir; }
+  });
+};
+const entryAliases = (recordedPath) => {
+  if (!recordedPath) return [];
+  const aliases = new Set([recordedPath, tryRealpath(recordedPath)]);
+  for (const baseTools of [path.join(root, 'tools'), path.join(canonicalRoot, 'tools'), path.join(legacyRoot, 'tools')]) {
+    const prefix = baseTools + path.sep;
+    if (recordedPath.startsWith(prefix)) {
+      const rel = recordedPath.slice(prefix.length);
+      for (const dir of samePhysicalToolDirsFor(baseTools)) {
+        aliases.add(path.join(dir, rel));
+      }
+    }
   }
+  return [...aliases];
+};
+const stopHub = async (hub) => {
+  if (!hub || hub.owner !== owner) return true;
+  if (!Number.isSafeInteger(hub.pid) || hub.pid <= 0 || !maintenanceAlive(hub.pid)) return true;
+  const ps = run('ps', ['-p', String(hub.pid), '-o', 'command=']);
+  const command = ps.stdout || '';
+  if (entryAliases(hub.entryPath).some(alias => command.includes(alias)) && command.includes(String(hub.port))) {
+    try { process.kill(hub.pid, 'SIGTERM'); } catch (error) { if (error?.code !== 'ESRCH') throw error; }
+    return true;
+  }
+  if (ps.status === 0 && command.trim().length > 0 && !(await healthy(hub.port, '/readyz'))) {
+    return true;
+  }
+  return false;
 };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const healthy = async (port, route) => { try { return (await fetch('http://127.0.0.1:' + port + route, { signal: AbortSignal.timeout(2000) })).ok; } catch { return false; } };
@@ -242,6 +276,7 @@ async function install(name, version, entry) {
     if (run('npm', ['--version']).status !== 0) throw Error('npm is missing from the non-interactive SSH PATH.');
     console.log(JSON.stringify({ nodePath: process.execPath, platforms, tools: versions() })); return;
   }
+  if ((mode === 'stop' || mode === 'stop-agent') && !fs.existsSync(state)) return;
   fs.mkdirSync(state, { recursive: true, mode: 0o700 });
   // Serialize starts and stops for this environment/host owner, including agent startup.
   const hostLock = path.join(state, 'runtime.lock');
@@ -260,7 +295,7 @@ async function install(name, version, entry) {
   if (mode === 'stop' || mode === 'stop-agent') {
     const hub = read(hubFile);
     if (mode === 'stop' && hub && hub.owner === owner) {
-      stopHub(hub);
+      if (!(await stopHub(hub))) throw Error('Could not confirm or stop the device hub in ' + state);
       fs.rmSync(hubFile, { force: true });
     }
     stopAgent();
@@ -274,6 +309,7 @@ async function install(name, version, entry) {
     fs.rmSync(daemonFile, { force: true });
   }
   if (!ios && !android) throw Error(platforms.map(p => p.reason).join(' '));
+  if ((mode === 'stop' || mode === 'stop-agent') && !fs.existsSync(state)) return;
   fs.mkdirSync(state, { recursive: true, mode: 0o700 });
   const hubEntry = await install('expo-device-hub', hubVersion, 'dist/server/cli.mjs');
   // Only a Mac can list Apple simulators. Recording the filter replaces hubs started without it.
@@ -288,8 +324,8 @@ async function install(name, version, entry) {
   const emulatorExtraArgs = [cameraArgs.join(' '), process.env.EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS].filter(Boolean).join(' ');
   let hub = read(hubFile);
   // A hub recorded without a token predates --require-token and is replaced.
-  if (!hub || hub.owner !== owner || !hub.token || hub.entryPath !== hubEntry || hub.platform !== hubPlatform || hub.emulatorExtraArgs !== emulatorExtraArgs || !await healthy(hub.port, '/readyz')) {
-    stopHub(hub);
+  if (!hub || hub.owner !== owner || !hub.token || !entryAliases(hub.entryPath).includes(hubEntry) || hub.platform !== hubPlatform || hub.emulatorExtraArgs !== emulatorExtraArgs || !await healthy(hub.port, '/readyz')) {
+    await stopHub(hub);
     for (let attempt = 0; attempt < 5; attempt++) {
       const hubPort = await port();
       // The hub prints the session token it generates, so its log is private and read from here on.
@@ -311,7 +347,7 @@ async function install(name, version, entry) {
       let listening = false;
       while (child.exitCode === null && child.signalCode === null) {
         if (await healthy(hub.port, '/readyz') && (hub.token = announcedToken())) { write(hubFile, hub); listening = true; break; }
-        if (Date.now() > deadline) { stopHub(hub); throw Error('Device hub did not become ready. See ' + path.join(state, 'hub.log')); }
+        if (Date.now() > deadline) { await stopHub(hub); throw Error('Device hub did not become ready. See ' + path.join(state, 'hub.log')); }
         await sleep(200);
       }
       if (listening) break;
