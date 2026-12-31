@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -61,6 +62,15 @@ const USAGE_OUTPUT = JSON.stringify({
 
 const output = (text: string) => Stream.succeed(new TextEncoder().encode(text));
 
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function* (
   options: {
     readonly version?: string | null;
@@ -70,10 +80,12 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
     readonly stderr?: string;
     readonly exitCode?: number;
     readonly blocked?: boolean;
+    readonly pid?: number;
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
   const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-fixture-" });
   const profileDirectory = path.join(directory, "profile");
   const usageDirectory = path.join(directory, "usage");
@@ -90,32 +102,70 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
   const launches = yield* Ref.make(0);
   const waitForExit = yield* Deferred.make<void>();
   const allowed = yield* Ref.make(true);
+  const killedGroups: Array<{ readonly pid: number; readonly signal: NodeJS.Signals }> = [];
   const executablePath = path.join(directory, "agy");
+  const mockPid = ChildProcessSpawner.ProcessId(options.pid ?? 1);
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
       if (command._tag !== "StandardCommand" || command.options.cwd === undefined) {
         return yield* Effect.die("Expected a scoped agy fixture process.");
       }
       const cwd = command.options.cwd;
-      yield* Ref.update(launches, (count) => count + 1);
       expect(command.command).toBe(executablePath);
-      expect(command.args).toEqual(["usage", "--json"]);
-      expect(command.options).toMatchObject({ extendEnv: false, shell: false });
+      expect(command.options).toMatchObject({
+        extendEnv: false,
+        shell: false,
+        stdin: "pipe",
+        detached: platform !== "win32",
+      });
       expect(command.options.env).toMatchObject({
         HOME: cwd,
         USERPROFILE: cwd,
         TMPDIR: path.join(cwd, "tmp"),
         AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+        BROWSER: "false",
       });
       expect(command.options.env?.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined();
       expect(command.options.env?.Gemini_home).toBeUndefined();
       const copiedCredential = yield* fs.readFileString(
         path.join(cwd, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
       );
+      if (command.args[0] === "--version") {
+        return ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(1),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(options.version ? 0 : 1)),
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          stdin: Sink.drain,
+          stdout: options.version ? output(`agy ${options.version}\n`) : Stream.empty,
+          stderr: Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+          unref: Effect.succeed(Effect.void),
+        });
+      }
+      if (command.args[0] === "login") {
+        return ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(1),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          stdin: Sink.drain,
+          stdout: output("Logged in\n"),
+          stderr: Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+          unref: Effect.succeed(Effect.void),
+        });
+      }
+      yield* Ref.update(launches, (count) => count + 1);
+      expect(command.args).toEqual(["usage", "--json"]);
       yield* Effect.addFinalizer(() => Deferred.succeed(stopped, undefined).pipe(Effect.asVoid));
       yield* Queue.offer(started, { cwd, copiedCredential });
       return ChildProcessSpawner.makeHandle({
-        pid: ChildProcessSpawner.ProcessId(1),
+        pid: mockPid,
         exitCode: (options.blocked ? Deferred.await(waitForExit) : Effect.void).pipe(
           Effect.as(
             ChildProcessSpawner.ExitCode(
@@ -142,6 +192,7 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
     allowed,
     waitForExit,
     tokenPath,
+    killedGroups,
     create: makeAntigravityUsageLimits({
       profileDirectory,
       usageDirectory,
@@ -152,6 +203,9 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
         GOOGLE_APPLICATION_CREDENTIALS: "unrelated-fixture",
       },
       quotaAllowed: Ref.get(allowed),
+      killProcessGroup: (pid, signal) => {
+        killedGroups.push({ pid, signal });
+      },
       executable: options.missing
         ? Effect.fail(
             new AntigravityInstallationError({ operation: "resolve", detail: "private fixture" }),
@@ -441,8 +495,25 @@ it.layer(NodeServices.layer)("Antigravity official usage limits", (it) => {
         yield* fs.writeFileString(tokenPath, "fixture-account-one");
         const executablePath = path.join(directory, "agy");
         let revoked = false;
-        const spawner = ChildProcessSpawner.make(() =>
-          Effect.succeed(
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (command._tag === "StandardCommand" && command.args[0] === "login") {
+            return Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                stdin: Sink.drain,
+                stdout: output("Logged in\n"),
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+                unref: Effect.succeed(Effect.void),
+              }),
+            );
+          }
+          return Effect.succeed(
             ChildProcessSpawner.makeHandle({
               pid: ChildProcessSpawner.ProcessId(1),
               exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(revoked ? 1 : 0)),
@@ -458,14 +529,15 @@ it.layer(NodeServices.layer)("Antigravity official usage limits", (it) => {
               getOutputFd: () => Stream.empty,
               unref: Effect.succeed(Effect.void),
             }),
-          ),
-        );
+          );
+        });
         const usage = yield* makeAntigravityUsageLimits({
           profileDirectory,
           usageDirectory,
           authMethod: "oauth-personal",
           environment: {},
           quotaAllowed: Effect.succeed(true),
+          killProcessGroup: () => {},
           executable: Effect.succeed({ executablePath, version: "1.5.22" }),
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
@@ -683,5 +755,405 @@ it.layer(NodeServices.layer)("Antigravity official usage limits", (it) => {
         expect(fpOther).toBeTruthy();
         expect(fpOther).not.toBe(fpA);
       }),
+  );
+
+  it.effect(
+    "splits colliding Gemini and Claude/GPT bucket ids and unnamed groups into distinct quota pools",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeFixture({
+          version: "1.6.0",
+          stdout: JSON.stringify({
+            status: "SUCCESS",
+            command: {
+              name: "usage",
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models",
+                    buckets: [
+                      {
+                        id: "5h",
+                        window: "5h",
+                        remaining_fraction: 0.8,
+                        reset_time: "2026-12-08T06:54:52Z",
+                      },
+                    ],
+                  },
+                  {
+                    name: "Claude and GPT models",
+                    buckets: [
+                      {
+                        id: "5h",
+                        window: "5h",
+                        remaining_fraction: 0.25,
+                        reset_time: "2026-12-08T08:00:00Z",
+                      },
+                    ],
+                  },
+                  {
+                    buckets: [
+                      {
+                        id: "claude_weekly",
+                        window: "weekly",
+                        remaining_fraction: 0.6,
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+        });
+        const usage = yield* fixture.create;
+        yield* usage.refresh(false);
+        const windows = (yield* usage.get)?.usageLimits?.windows ?? [];
+        expect(windows).toEqual([
+          {
+            id: "claude-gpt:5h",
+            kind: "session",
+            label: "Claude and GPT models · 5-hour",
+            usedPercent: 75,
+            resetsAt: "2026-12-08T08:00:00.000Z",
+            windowDurationMins: 300,
+          },
+          {
+            id: "gemini:5h",
+            kind: "session",
+            label: "Gemini Models · 5-hour",
+            usedPercent: expect.closeTo(20, 2),
+            resetsAt: "2026-12-08T06:54:52.000Z",
+            windowDurationMins: 300,
+          },
+          {
+            id: "claude_weekly",
+            kind: "weekly",
+            label: "Claude and GPT models · Weekly",
+            usedPercent: 40,
+            windowDurationMins: 10080,
+          },
+        ]);
+      }),
+  );
+
+  it.effect.each([
+    { label: "pid=1", pid: 1 },
+    { label: "pid=0", pid: 0 },
+    { label: "pid=-1", pid: -1 },
+    { label: "pid=process.pid", pid: process.pid },
+  ])("never signals POSIX process group for unsafe $label on cancellation", ({ pid }) =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({ blocked: true, pid });
+      const scope = yield* Scope.fork(yield* Effect.scope);
+      const usage = yield* fixture.create.pipe(Scope.provide(scope));
+      const refresh = yield* usage.refresh(false).pipe(Effect.forkChild);
+      yield* Queue.take(fixture.started);
+      yield* Scope.close(scope, Exit.void);
+      yield* Fiber.join(refresh);
+      expect(fixture.killedGroups).toEqual([]);
+    }),
+  );
+
+  it.effect("signals POSIX process group on cancellation for a valid child pid", () =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const safeFakePid = process.pid === 999_999 ? 999_998 : 999_999;
+      const fixture = yield* makeFixture({ blocked: true, pid: safeFakePid });
+      const scope = yield* Scope.fork(yield* Effect.scope);
+      const usage = yield* fixture.create.pipe(Scope.provide(scope));
+      const refresh = yield* usage.refresh(false).pipe(Effect.forkChild);
+      yield* Queue.take(fixture.started);
+      yield* Scope.close(scope, Exit.void);
+      yield* Fiber.join(refresh);
+      if (platform !== "win32") {
+        expect(fixture.killedGroups).toEqual([
+          { pid: safeFakePid, signal: "SIGTERM" },
+          { pid: safeFakePid, signal: "SIGKILL" },
+        ]);
+      } else {
+        expect(fixture.killedGroups).toEqual([]);
+      }
+    }),
+  );
+});
+
+describe("Antigravity real subprocess hardening seams", () => {
+  const createRealAgyFixture = Effect.fn("AntigravityUsageLimitsTest.createRealAgyFixture")(
+    function* (options: {
+      readonly reportedVersion: string;
+      readonly initialMode?: string;
+      readonly minimumCliVersion?: string;
+      readonly probeTimeout?: "400 millis" | "35 seconds";
+    }) {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-real-subprocess-" });
+      const profileDirectory = path.join(directory, "profile");
+      const usageDirectory = path.join(directory, "usage");
+      const tokenPath = path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+      const logPath = path.join(directory, "invocations.jsonl");
+      const modePath = path.join(directory, "mode.txt");
+      const childPidPath = path.join(directory, "grandchild.pid");
+      const executablePath = path.join(directory, "fake-agy.mjs");
+
+      yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+      yield* fs.writeFileString(tokenPath, "real-subprocess-account");
+      yield* fs.writeFileString(modePath, options.initialMode ?? "ok");
+
+      const script = [
+        `#!${process.execPath}`,
+        `import * as childProcess from "node:child_process";`,
+        `import * as fs from "node:fs";`,
+        `const args = process.argv.slice(2);`,
+        `const fd0 = fs.fstatSync(0);`,
+        `const stdinBytes = fs.readFileSync(0).length;`,
+        `const entry = {`,
+        `  args,`,
+        `  isPipeOrSocket: fd0.isFIFO() || fd0.isSocket(),`,
+        `  isCharacterDevice: fd0.isCharacterDevice(),`,
+        `  isTTY: Boolean(process.stdin.isTTY),`,
+        `  stdinBytes,`,
+        `  browser: process.env.BROWSER ?? null,`,
+        `  cdeAuthAction: process.env.AGY_CLI_CDE_AUTH_ACTION ?? null,`,
+        `};`,
+        `fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(entry) + "\\n");`,
+        `if (!entry.isPipeOrSocket || entry.isCharacterDevice || entry.isTTY || entry.stdinBytes !== 0) {`,
+        `  process.stderr.write("BAD_STDIN:" + JSON.stringify(entry) + "\\n");`,
+        `  process.exit(99);`,
+        `}`,
+        `if (args[0] === "--version") {`,
+        `  process.stdout.write(${JSON.stringify(`agy ${options.reportedVersion}\n`)});`,
+        `  process.exit(0);`,
+        `}`,
+        `const mode = fs.readFileSync(${JSON.stringify(modePath)}, "utf8").trim();`,
+        `if (args[0] === "login") {`,
+        `  if (mode === "sign_in_required") {`,
+        `    process.stderr.write("Not logged in. Please sign in to continue.\\n");`,
+        `    process.exit(1);`,
+        `  }`,
+        `  if (mode === "auth_503") {`,
+        `    process.stderr.write("HTTP 503 Service Unavailable\\n");`,
+        `    process.exit(1);`,
+        `  }`,
+        `  process.stdout.write("Logged in as fixture@example.com\\n");`,
+        `  process.exit(0);`,
+        `}`,
+        `if (args[0] === "usage") {`,
+        `  if (mode === "usage_timeout") {`,
+        `    const grandchild = childProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });`,
+        `    process.on("SIGTERM", () => {`,
+        `      if (grandchild.exitCode !== null || grandchild.signalCode !== null) process.exit(0);`,
+        `      grandchild.once("exit", () => process.exit(0));`,
+        `    });`,
+        `    fs.writeFileSync(${JSON.stringify(childPidPath)}, String(grandchild.pid ?? ""));`,
+        `    setInterval(() => {}, 1000);`,
+        `    await new Promise(() => {});`,
+        `  }`,
+        `  if (mode === "usage_503") {`,
+        `    process.stderr.write("HTTP 503 Service Unavailable\\n");`,
+        `    process.exit(1);`,
+        `  }`,
+        `  if (mode === "usage_429") {`,
+        `    process.stderr.write("HTTP 429 Too Many Requests\\n");`,
+        `    process.exit(1);`,
+        `  }`,
+        `  if (mode === "usage_malformed") {`,
+        `    process.stdout.write("{not-valid-json");`,
+        `    process.exit(0);`,
+        `  }`,
+        `  process.stdout.write(${JSON.stringify(USAGE_OUTPUT)});`,
+        `  process.exit(0);`,
+        `}`,
+        `process.stderr.write("Unexpected args: " + args.join(" ") + "\\n");`,
+        `process.exit(2);`,
+      ].join("\n");
+
+      yield* fs.writeFileString(executablePath, script);
+      yield* fs.chmod(executablePath, 0o755);
+
+      const readInvocations = Effect.gen(function* () {
+        const exists = yield* fs.exists(logPath);
+        if (!exists) return [];
+        const raw = yield* fs.readFileString(logPath);
+        return raw
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(
+            (line) =>
+              JSON.parse(line) as {
+                readonly args: ReadonlyArray<string>;
+                readonly isPipeOrSocket: boolean;
+                readonly isCharacterDevice: boolean;
+                readonly isTTY: boolean;
+                readonly stdinBytes: number;
+                readonly browser: string | null;
+                readonly cdeAuthAction: string | null;
+              },
+          );
+      });
+
+      const usage = yield* makeAntigravityUsageLimits({
+        profileDirectory,
+        usageDirectory,
+        authMethod: "oauth-personal",
+        environment: {},
+        quotaAllowed: Effect.succeed(true),
+        executable: Effect.succeed({ executablePath, version: null }),
+        ...(options.minimumCliVersion === undefined
+          ? {}
+          : { minimumCliVersion: options.minimumCliVersion }),
+        ...(options.probeTimeout === undefined ? {} : { probeTimeout: options.probeTimeout }),
+      });
+
+      return {
+        usage,
+        childPidPath,
+        readInvocations,
+        setMode: (mode: string) => fs.writeFileString(modePath, mode),
+      };
+    },
+  );
+
+  it.live(
+    "enforces closed-pipe stdin, BROWSER=false, and version-routed precheck for 1.5.10 (<1.5.28) vs 1.6.0 (>=1.5.28)",
+    () =>
+      Effect.gen(function* () {
+        // Legacy CLI 1.5.10 (< 1.5.28) must route precheck via AGY_CLI_CDE_AUTH_ACTION=check.
+        const legacy = yield* createRealAgyFixture({
+          reportedVersion: "1.5.10",
+          minimumCliVersion: "1.5.0",
+        });
+        yield* legacy.usage.refresh(false);
+        const legacyResult = yield* legacy.usage.get;
+        expect(legacyResult?.usageLimits?.windows).toHaveLength(3);
+
+        const legacyInvocations = yield* legacy.readInvocations;
+        expect(legacyInvocations.map((entry) => entry.args)).toEqual([
+          ["--version"],
+          ["login"],
+          ["usage", "--json"],
+        ]);
+        for (const entry of legacyInvocations) {
+          expect(entry.isPipeOrSocket).toBe(true);
+          expect(entry.isCharacterDevice).toBe(false);
+          expect(entry.isTTY).toBe(false);
+          expect(entry.stdinBytes).toBe(0);
+          expect(entry.browser).toBe("false");
+        }
+        expect(legacyInvocations[1]?.cdeAuthAction).toBe("check");
+
+        // Second refresh reuses cached version without re-spawning --version.
+        yield* legacy.usage.refreshOnDemand({ force: true });
+        const legacyAfterSecond = yield* legacy.readInvocations;
+        expect(legacyAfterSecond.filter((entry) => entry.args[0] === "--version")).toHaveLength(1);
+
+        // Modern CLI 1.6.0 (>= 1.5.28) must route precheck via `agy login --status`.
+        const modern = yield* createRealAgyFixture({ reportedVersion: "1.6.0" });
+        yield* modern.usage.refresh(false);
+        const modernResult = yield* modern.usage.get;
+        expect(modernResult?.usageLimits?.windows).toHaveLength(3);
+
+        const modernInvocations = yield* modern.readInvocations;
+        expect(modernInvocations.map((entry) => entry.args)).toEqual([
+          ["--version"],
+          ["login", "--status"],
+          ["usage", "--json"],
+        ]);
+        for (const entry of modernInvocations) {
+          expect(entry.isPipeOrSocket).toBe(true);
+          expect(entry.isCharacterDevice).toBe(false);
+          expect(entry.isTTY).toBe(false);
+          expect(entry.stdinBytes).toBe(0);
+          expect(entry.browser).toBe("false");
+        }
+        expect(modernInvocations[1]?.cdeAuthAction).toBeNull();
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "preserves LKG snapshot and original checkedAt on transient timeout/503/429/malformed failures and cleans up process group",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const platform = yield* HostProcess.Platform;
+        const fixture = yield* createRealAgyFixture({
+          reportedVersion: "1.6.0",
+          probeTimeout: "400 millis",
+        });
+        yield* fixture.usage.refresh(false);
+        const initial = yield* fixture.usage.get;
+        expect(initial?.usageLimits?.unavailable).toBeUndefined();
+        expect(initial?.usageLimits?.windows).toHaveLength(3);
+        const lkgCheckedAt = initial?.usageLimits?.checkedAt;
+        const lkgWindows = initial?.usageLimits?.windows;
+        expect(lkgCheckedAt).toBeTruthy();
+
+        for (const mode of [
+          "usage_timeout",
+          "usage_503",
+          "usage_429",
+          "usage_malformed",
+        ] as const) {
+          yield* fixture.setMode(mode);
+          yield* fixture.usage.refreshOnDemand({ force: true });
+          const afterFailure = yield* fixture.usage.get;
+          expect(afterFailure?.usageLimits?.unavailable).toBeUndefined();
+          expect(afterFailure?.usageLimits?.checkedAt).toBe(lkgCheckedAt);
+          expect(afterFailure?.usageLimits?.windows).toEqual(lkgWindows);
+        }
+
+        // Verify the grandchild spawned during usage_timeout was terminated via POSIX process-group cleanup.
+        if (platform !== "win32" && (yield* fs.exists(fixture.childPidPath))) {
+          const grandchildPid = Number((yield* fs.readFileString(fixture.childPidPath)).trim());
+          if (Number.isInteger(grandchildPid) && grandchildPid > 1) {
+            expect(isPidAlive(grandchildPid)).toBe(false);
+          }
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "returns unavailable without fabricating 0% windows when transient failure occurs with no LKG",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* createRealAgyFixture({
+          reportedVersion: "1.6.0",
+          initialMode: "usage_503",
+        });
+        yield* fixture.usage.refresh(false);
+        const result = yield* fixture.usage.get;
+        expect(result?.usageLimits?.windows).toEqual([]);
+        expect(result?.usageLimits?.unavailable).toMatchObject({
+          reason: "probeFailed",
+          diagnosticCode: "antigravity_usage_failed",
+        });
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "blocks usage invocation and surfaces SignIn when login --status reports unauthenticated (even after LKG)",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* createRealAgyFixture({
+          reportedVersion: "1.6.0",
+          initialMode: "ok",
+        });
+        yield* fixture.usage.refresh(false);
+        expect((yield* fixture.usage.get)?.usageLimits?.windows).toHaveLength(3);
+
+        yield* fixture.setMode("sign_in_required");
+        yield* fixture.usage.refreshOnDemand({ force: true });
+        const result = yield* fixture.usage.get;
+        expect(result?.usageLimits?.windows).toEqual([]);
+        expect(result?.usageLimits?.unavailable).toMatchObject({
+          reason: "unsupported",
+          diagnosticCode: "antigravity_sign_in_required",
+        });
+        const invocations = yield* fixture.readInvocations;
+        // Usage was invoked once on initial ok refresh, and never invoked after sign_in_required.
+        expect(invocations.filter((entry) => entry.args[0] === "usage")).toHaveLength(1);
+        expect(invocations.at(-1)?.args).toEqual(["login", "--status"]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
