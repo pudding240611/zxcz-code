@@ -75,7 +75,7 @@ const makeSnapshot = (
   isDraft: false,
   baseBranch: "main",
   headBranch: "feat/test",
-  checksState: "passed",
+  checksState: "passing",
   reviewState: "approved",
   mergeableState: "clean",
   syncedAt,

@@ -53,6 +53,7 @@ const makeCard = (overrides: Partial<LinkRequestCard> = {}): LinkRequestCard => 
   completedAt: null,
   updatedAt: TEST_NOW,
   type: "link_request",
+  reason: "need remote access",
   requestedAccess: "auto",
   linkStatus: "pending",
   ...overrides,
@@ -65,6 +66,7 @@ const makeCommand = (overrides: Partial<LinkRequestCommand> = {}): LinkRequestCo
   runId: "run-1" as RunId,
   nodeId: "node-1" as NodeId,
   turnItemId: "item-link-1" as TurnItemId,
+  reason: "need remote access",
   requestedAccess: "auto",
   linkStatus: "linked",
   ...overrides,
@@ -354,7 +356,6 @@ describe("orchestrator/recordCommands", () => {
           .pipe(
             Effect.provideService(DelegatedStopScope, {
               stopCommittedAt,
-              excludedRunIds: new Set(),
             }),
           );
 

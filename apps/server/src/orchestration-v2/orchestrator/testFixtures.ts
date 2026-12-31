@@ -15,6 +15,7 @@ import type {
   OrchestrationV2RunAttempt,
   OrchestrationV2ThreadProjection,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
   RunAttemptId,
@@ -23,7 +24,11 @@ import type {
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
-import type { ProjectionRecordField, ProjectionRecords } from "../ProjectionStore.ts";
+import {
+  emptyProjection,
+  type ProjectionRecordField,
+  type ProjectionRecords,
+} from "../ProjectionStore.ts";
 
 export const TEST_NOW = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
 
@@ -53,8 +58,6 @@ export const makeTestThread = (
   lineage: {
     rootThreadId: "thread-1" as ThreadId,
     parentThreadId: null,
-    parentRunId: null,
-    parentNodeId: null,
     relationshipToParent: null,
   },
   forkedFrom: null,
@@ -150,7 +153,7 @@ export const makeTestProviderThread = (
   overrides: Partial<OrchestrationV2ProviderThread> = {},
 ): OrchestrationV2ProviderThread => ({
   id: "pt-1" as ProviderThreadId,
-  driver: "codex",
+  driver: "codex" as ProviderDriverKind,
   providerInstanceId: TEST_SELECTION_A.instanceId,
   providerSessionId: null,
   appThreadId: "thread-1" as ThreadId,
@@ -170,21 +173,7 @@ export const makeTestProviderThread = (
 export const makeTestProjection = (
   overrides: Partial<OrchestrationV2ThreadProjection> = {},
 ): OrchestrationV2ThreadProjection => ({
-  thread: makeTestThread(),
-  runs: [],
-  nodes: [],
-  attempts: [],
-  messages: [],
-  turnItems: [],
-  providerThreads: [],
-  providerTurns: [],
-  providerSessions: [],
-  runtimeRequests: [],
-  subagents: [],
-  checkpoints: [],
-  checkpointScopes: [],
-  contextHandoffs: [],
-  contextTransfers: [],
+  ...emptyProjection(overrides.thread ?? makeTestThread()),
   ...overrides,
 });
 
