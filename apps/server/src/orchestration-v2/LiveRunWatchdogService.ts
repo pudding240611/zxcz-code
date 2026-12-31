@@ -184,54 +184,80 @@ export const layerRemoteActiveJobProbeFromSessions = Layer.effect(
     return RemoteActiveJobProbe.of({
       getRemoteJobState: Effect.fn("RemoteActiveJobProbe.getRemoteJobState")(function* (input) {
         const remoteRoutes = sessions.remoteRoutes;
-        if (!(remoteRoutes instanceof RemoteBinding.RemoteRoutes)) {
-          return "inactive" as const;
-        }
-        const hasActiveRoute = remoteRoutes.hasActiveRoute(input.threadId);
-        const hasPendingStop = remoteRoutes.hasPendingStop(input.threadId);
-        if (!hasActiveRoute && !hasPendingStop) {
-          return "inactive" as const;
-        }
-        const ownerRunId = remoteRoutes.getStopTargetOwnerRunId(input.threadId);
-        if (ownerRunId !== undefined && ownerRunId !== null && ownerRunId !== input.runId) {
-          return "inactive" as const;
-        }
-        const liveProxy = remoteRoutes.get(input.threadId);
-        if (
-          liveProxy !== null &&
-          liveProxy !== undefined &&
-          typeof liveProxy.exportPendingState === "function"
-        ) {
-          const pendingStateResult = yield* Effect.try({
-            try: () => liveProxy.exportPendingState!(),
-            catch: () => "error" as const,
-          }).pipe(Effect.orElseSucceed(() => "error" as const));
-          if (pendingStateResult === "error") {
-            return "unknown" as const;
-          }
-          if (
-            pendingStateResult.activeJobIds.length > 0 ||
-            (pendingStateResult.pendingExecutions?.length ?? 0) > 0 ||
-            pendingStateResult.hasInFlightExecute === true ||
-            pendingStateResult.hasInFlightMutation === true
-          ) {
-            return "active" as const;
-          }
-          if (
-            pendingStateResult.uncertainExecute === true ||
-            pendingStateResult.uncertainMutation === true ||
-            (pendingStateResult.contradictedJobIds?.length ?? 0) > 0
-          ) {
-            return "unknown" as const;
+        let hasPendingStop = false;
+        if (remoteRoutes instanceof RemoteBinding.RemoteRoutes) {
+          const hasActiveRoute = remoteRoutes.hasActiveRoute(input.threadId);
+          hasPendingStop = remoteRoutes.hasPendingStop(input.threadId);
+          const ownerRunId = remoteRoutes.getStopTargetOwnerRunId(input.threadId);
+          const routeOwnedByThisRun =
+            ownerRunId === undefined || ownerRunId === null || ownerRunId === input.runId;
+          if ((hasActiveRoute || hasPendingStop) && routeOwnedByThisRun) {
+            const liveProxy = remoteRoutes.get(input.threadId);
+            if (
+              liveProxy !== null &&
+              liveProxy !== undefined &&
+              typeof liveProxy.exportPendingState === "function"
+            ) {
+              const pendingStateResult = yield* Effect.try({
+                try: () => liveProxy.exportPendingState!(),
+                catch: () => "error" as const,
+              }).pipe(Effect.orElseSucceed(() => "error" as const));
+              if (pendingStateResult === "error") {
+                return "unknown" as const;
+              }
+              if (
+                pendingStateResult.activeJobIds.length > 0 ||
+                (pendingStateResult.pendingExecutions?.length ?? 0) > 0 ||
+                pendingStateResult.hasInFlightExecute === true ||
+                pendingStateResult.hasInFlightMutation === true
+              ) {
+                return "active" as const;
+              }
+              if (
+                pendingStateResult.uncertainExecute === true ||
+                pendingStateResult.uncertainMutation === true ||
+                (pendingStateResult.contradictedJobIds?.length ?? 0) > 0
+              ) {
+                return "unknown" as const;
+              }
+            }
+          } else {
+            hasPendingStop = false;
           }
         }
         const localActiveJob = yield* sql<{ readonly active_job: number }>`
           SELECT EXISTS (
             SELECT 1
             FROM orchestration_v2_projection_turn_items ti
+            INNER JOIN orchestration_v2_projection_runs r
+              ON r.run_id = ti.run_id
+            LEFT JOIN orchestration_v2_projection_run_attempts a
+              ON a.attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
             WHERE ti.run_id = ${input.runId}
               AND ti.type IN ('command_execution', 'dynamic_tool')
               AND ti.status IN ('pending', 'running')
+              AND (
+                a.attempt_id IS NULL
+                OR (a.provider_turn_id IS NOT NULL AND ti.provider_turn_id = a.provider_turn_id)
+                OR (
+                  ti.provider_turn_id IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1
+                    FROM orchestration_v2_projection_provider_turns turn
+                    WHERE turn.thread_id = r.thread_id
+                      AND turn.run_attempt_id = a.attempt_id
+                      AND turn.provider_turn_id = ti.provider_turn_id
+                  )
+                )
+                OR (
+                  ti.provider_turn_id IS NULL
+                  AND (
+                    NOT json_valid(a.payload_json)
+                    OR json_extract(a.payload_json, '$.startedAt') IS NULL
+                    OR ti.updated_at >= json_extract(a.payload_json, '$.startedAt')
+                  )
+                )
+              )
           ) AS active_job
         `.pipe(
           Effect.map((rows) => rows[0]?.active_job === 1),
@@ -417,6 +443,17 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
               AND rr.status = 'pending'
               AND (
                 (${candidate.providerTurnId} IS NOT NULL AND rr.provider_turn_id = ${candidate.providerTurnId})
+                OR (
+                  ${candidate.activeAttemptId} IS NOT NULL
+                  AND rr.provider_turn_id IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1
+                    FROM orchestration_v2_projection_provider_turns turn
+                    WHERE turn.thread_id = ${candidate.threadId}
+                      AND turn.run_attempt_id = ${candidate.activeAttemptId}
+                      AND turn.provider_turn_id = rr.provider_turn_id
+                  )
+                )
                 OR (rr.provider_turn_id IS NULL AND n.run_id = ${candidate.runId})
               )
           )
@@ -432,9 +469,30 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
                 OR json_extract(secret_ti.payload_json, '$.secretStatus') = 'pending'
               )
               AND (
-                ${candidate.providerTurnId} IS NULL
-                OR secret_ti.provider_turn_id IS NULL
-                OR secret_ti.provider_turn_id = ${candidate.providerTurnId}
+                secret_ti.provider_turn_id IS NULL
+                OR (${candidate.providerTurnId} IS NOT NULL AND secret_ti.provider_turn_id = ${candidate.providerTurnId})
+                OR (
+                  ${candidate.activeAttemptId} IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1
+                    FROM orchestration_v2_projection_provider_turns turn
+                    WHERE turn.thread_id = ${candidate.threadId}
+                      AND turn.run_attempt_id = ${candidate.activeAttemptId}
+                      AND turn.provider_turn_id = secret_ti.provider_turn_id
+                  )
+                )
+                OR (
+                  ${candidate.providerTurnId} IS NULL
+                  AND (
+                    ${candidate.activeAttemptId} IS NULL
+                    OR NOT EXISTS (
+                      SELECT 1
+                      FROM orchestration_v2_projection_provider_turns turn
+                      WHERE turn.thread_id = ${candidate.threadId}
+                        AND turn.run_attempt_id = ${candidate.activeAttemptId}
+                    )
+                  )
+                )
               )
           )
         ) AS waiting

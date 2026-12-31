@@ -10742,7 +10742,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             json_extract(r.payload_json, '$.activeAttemptId') AS active_attempt_id,
             json_extract(r.payload_json, '$.startedAt') AS started_at,
             a.provider_thread_id AS attempt_provider_thread_id,
-            a.provider_turn_id AS attempt_provider_turn_id,
+            COALESCE(
+              a.provider_turn_id,
+              (
+                SELECT turn.provider_turn_id
+                FROM orchestration_v2_projection_provider_turns turn
+                WHERE turn.thread_id = r.thread_id
+                  AND turn.run_attempt_id = a.attempt_id
+                ORDER BY CASE WHEN turn.status = 'running' THEN 0 ELSE 1 END,
+                         turn.ordinal DESC,
+                         turn.started_at DESC
+                LIMIT 1
+              )
+            ) AS attempt_provider_turn_id,
             CASE WHEN json_valid(a.payload_json)
               THEN json_extract(a.payload_json, '$.startedAt')
               ELSE NULL END AS attempt_started_at,
@@ -10755,12 +10767,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND (
                   (a.provider_turn_id IS NOT NULL AND ti.provider_turn_id = a.provider_turn_id)
                   OR (
+                    a.attempt_id IS NOT NULL
+                    AND ti.provider_turn_id IS NOT NULL
+                    AND EXISTS (
+                      SELECT 1
+                      FROM orchestration_v2_projection_provider_turns turn
+                      WHERE turn.thread_id = r.thread_id
+                        AND turn.run_attempt_id = a.attempt_id
+                        AND turn.provider_turn_id = ti.provider_turn_id
+                    )
+                  )
+                  OR (
                     a.attempt_id IS NULL
                     AND ti.provider_turn_id IS NULL
                   )
                   OR (
                     a.attempt_id IS NOT NULL
-                    AND a.provider_turn_id IS NULL
                     AND ti.provider_turn_id IS NULL
                     AND CASE WHEN json_valid(a.payload_json)
                       THEN json_extract(a.payload_json, '$.startedAt')
@@ -10799,6 +10821,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND rr.status = 'pending'
                 AND (
                   (a.provider_turn_id IS NOT NULL AND rr.provider_turn_id = a.provider_turn_id)
+                  OR (
+                    a.attempt_id IS NOT NULL
+                    AND rr.provider_turn_id IS NOT NULL
+                    AND EXISTS (
+                      SELECT 1
+                      FROM orchestration_v2_projection_provider_turns turn
+                      WHERE turn.thread_id = r.thread_id
+                        AND turn.run_attempt_id = a.attempt_id
+                        AND turn.provider_turn_id = rr.provider_turn_id
+                    )
+                  )
                   OR (rr.provider_turn_id IS NULL AND n.run_id = r.run_id)
                 )
             ) AS has_pending_runtime_request,
@@ -10814,9 +10847,30 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   OR json_extract(secret_ti.payload_json, '$.secretStatus') = 'pending'
                 )
                 AND (
-                  a.provider_turn_id IS NULL
-                  OR secret_ti.provider_turn_id IS NULL
-                  OR secret_ti.provider_turn_id = a.provider_turn_id
+                  secret_ti.provider_turn_id IS NULL
+                  OR (a.provider_turn_id IS NOT NULL AND secret_ti.provider_turn_id = a.provider_turn_id)
+                  OR (
+                    a.attempt_id IS NOT NULL
+                    AND EXISTS (
+                      SELECT 1
+                      FROM orchestration_v2_projection_provider_turns turn
+                      WHERE turn.thread_id = r.thread_id
+                        AND turn.run_attempt_id = a.attempt_id
+                        AND turn.provider_turn_id = secret_ti.provider_turn_id
+                    )
+                  )
+                  OR (
+                    a.provider_turn_id IS NULL
+                    AND (
+                      a.attempt_id IS NULL
+                      OR NOT EXISTS (
+                        SELECT 1
+                        FROM orchestration_v2_projection_provider_turns turn
+                        WHERE turn.thread_id = r.thread_id
+                          AND turn.run_attempt_id = a.attempt_id
+                      )
+                    )
+                  )
                 )
             ) AS has_pending_secret_request
           FROM orchestration_v2_projection_runs r

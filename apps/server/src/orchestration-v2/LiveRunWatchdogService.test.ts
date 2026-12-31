@@ -57,6 +57,7 @@ function seedRunningThread(input: {
   readonly startedAtIso: string;
   readonly withFirstProgress?: boolean;
   readonly pendingRuntimeRequestId?: RuntimeRequestId;
+  readonly omitAttemptProviderTurnId?: boolean;
 }) {
   return Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -111,6 +112,8 @@ function seedRunningThread(input: {
       checkpointId: null,
       contextHandoffId: null,
     });
+    const storedAttemptProviderTurnId =
+      input.omitAttemptProviderTurnId === true ? null : input.providerTurnId;
     const attemptPayload = JSON.stringify({
       id: input.attemptId,
       runId: input.runId,
@@ -118,7 +121,7 @@ function seedRunningThread(input: {
       rootNodeId: nodeId,
       providerInstanceId,
       providerThreadId: input.providerThreadId,
-      providerTurnId: input.providerTurnId,
+      providerTurnId: storedAttemptProviderTurnId,
       reason: "initial",
       status: "running",
       startedAt: input.startedAtIso,
@@ -165,7 +168,7 @@ function seedRunningThread(input: {
         provider_thread_id, provider_turn_id, status, payload_json
       ) VALUES (
         ${input.attemptId}, ${input.threadId}, ${input.runId}, 1, ${nodeId}, 'codex',
-        ${input.providerThreadId}, ${input.providerTurnId}, 'running', ${attemptPayload}
+        ${input.providerThreadId}, ${storedAttemptProviderTurnId}, 'running', ${attemptPayload}
       )
     `;
     yield* sql`
@@ -1147,6 +1150,219 @@ describe("LiveRunWatchdogService", () => {
               threadId: threadShared,
             },
           ]);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "tracks turn-item progress and resolves providerTurnId via provider_turns when run_attempt.provider_turn_id is null",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME_ISO));
+        yield* runMigrations();
+        const sql = yield* SqlClient.SqlClient;
+
+        const threadId = ThreadId.make("thread-wd-null-attempt-turn");
+        const runId = RunId.make("run-wd-null-attempt-turn");
+        const attemptId = RunAttemptId.make("attempt-wd-null-attempt-turn");
+        const providerSessionId = ProviderSessionId.make("ps-wd-null-attempt-turn");
+        const providerThreadId = ProviderThreadId.make("pt-wd-null-attempt-turn");
+        const providerTurnId = ProviderTurnId.make("pturn-wd-null-attempt-turn");
+        const nodeId = NodeId.make(`node:${runId}`);
+
+        yield* seedRunningThread({
+          threadId,
+          runId,
+          attemptId,
+          providerSessionId,
+          providerThreadId,
+          providerTurnId,
+          startedAtIso: BASE_TIME_ISO,
+          omitAttemptProviderTurnId: true,
+        });
+
+        const steerCalls = yield* Ref.make<Array<ProviderTurnId>>([]);
+        const interruptCalls = yield* Ref.make<Array<ProviderTurnId>>([]);
+        const layer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+          Layer.provide(ProjectionStore.layer),
+          Layer.provide(
+            Layer.mock(EventSink.EventSinkV2)({
+              writeWithEffects: (input) =>
+                Effect.succeed(input.events.map((event) => ({ sequence: 1, event })) as never),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+              get: () =>
+                Effect.succeedSome({
+                  steerTurn: (req: { readonly providerTurnId: ProviderTurnId }) =>
+                    Ref.update(steerCalls, (prev) => [...prev, req.providerTurnId]),
+                } as never),
+              isLive: () => Effect.succeed(false),
+              otherWorkingThreads: () => Effect.succeed([]),
+              releaseUnlessBusy: () => Effect.succeed(false),
+              detach: () => Effect.void,
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({
+              interruptAndAwaitTerminal: (req) =>
+                Ref.update(interruptCalls, (prev) => [...prev, req.providerTurnId]),
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+
+          yield* TestClock.adjust("90 seconds");
+          const item1At = "2026-10-05T12:01:30.000Z";
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_turn_items (
+              turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
+              parent_item_id, ordinal, type, status, updated_at, payload_json
+            ) VALUES (
+              'ti-null-attempt-1', ${threadId}, ${runId}, ${nodeId}, ${providerThreadId}, ${providerTurnId},
+              NULL, 1, 'command_execution', 'completed', ${item1At}, '{}'
+            )
+          `;
+          const s1 = yield* watchdog.sweep;
+          assert.strictEqual(s1.softProbesSent, 0);
+          assert.strictEqual(s1.hardStopsSent, 0);
+          assert.strictEqual(s1.stalledTerminalized, 0);
+
+          yield* TestClock.adjust("90 seconds");
+          const item2At = "2026-10-05T12:03:00.000Z";
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_turn_items (
+              turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
+              parent_item_id, ordinal, type, status, updated_at, payload_json
+            ) VALUES (
+              'ti-null-attempt-2', ${threadId}, ${runId}, ${nodeId}, ${providerThreadId}, ${providerTurnId},
+              NULL, 2, 'reasoning', 'completed', ${item2At}, '{}'
+            )
+          `;
+          const s2 = yield* watchdog.sweep;
+          assert.strictEqual(s2.softProbesSent, 0);
+          assert.strictEqual(s2.hardStopsSent, 0);
+          assert.strictEqual(s2.stalledTerminalized, 0);
+
+          yield* TestClock.adjust("120 seconds");
+          const s3 = yield* watchdog.sweep;
+          assert.strictEqual(s3.softProbesSent, 1);
+          assert.deepStrictEqual(yield* Ref.get(steerCalls), [providerTurnId]);
+
+          yield* TestClock.adjust("30 seconds");
+          const s4 = yield* watchdog.sweep;
+          assert.strictEqual(s4.hardStopsSent, 1);
+          assert.deepStrictEqual(yield* Ref.get(interruptCalls), [providerTurnId]);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "pauses watchdog for pending runtime approval when run_attempt.provider_turn_id is null",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME_ISO));
+        yield* runMigrations();
+
+        const threadId = ThreadId.make("thread-wd-null-attempt-approval");
+        const runId = RunId.make("run-wd-null-attempt-approval");
+        const providerTurnId = ProviderTurnId.make("pturn-wd-null-attempt-approval");
+        yield* seedRunningThread({
+          threadId,
+          runId,
+          attemptId: RunAttemptId.make("attempt-wd-null-attempt-approval"),
+          providerSessionId: ProviderSessionId.make("ps-wd-null-attempt-approval"),
+          providerThreadId: ProviderThreadId.make("pt-wd-null-attempt-approval"),
+          providerTurnId,
+          startedAtIso: BASE_TIME_ISO,
+          omitAttemptProviderTurnId: true,
+          pendingRuntimeRequestId: RuntimeRequestId.make("req-null-attempt-1"),
+        });
+
+        const layer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+          Layer.provide(ProjectionStore.layer),
+          Layer.provide(
+            Layer.mock(EventSink.EventSinkV2)({
+              writeWithEffects: () => Effect.succeed([]),
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+          yield* TestClock.adjust("300 seconds");
+          const summary = yield* watchdog.sweep;
+          assert.strictEqual(summary.pausedByAwaitingHuman, 1);
+          assert.strictEqual(summary.softProbesSent, 0);
+          assert.strictEqual(summary.hardStopsSent, 0);
+          assert.strictEqual(summary.stalledTerminalized, 0);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "holds local run with an active running command_execution item via layerRemoteActiveJobProbeFromSessions",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME_ISO));
+        yield* runMigrations();
+        const sql = yield* SqlClient.SqlClient;
+
+        const threadId = ThreadId.make("thread-wd-local-active-cmd");
+        const runId = RunId.make("run-wd-local-active-cmd");
+        const attemptId = RunAttemptId.make("attempt-wd-local-active-cmd");
+        const providerThreadId = ProviderThreadId.make("pt-wd-local-active-cmd");
+        const providerTurnId = ProviderTurnId.make("pturn-wd-local-active-cmd");
+        const nodeId = NodeId.make(`node:${runId}`);
+
+        yield* seedRunningThread({
+          threadId,
+          runId,
+          attemptId,
+          providerSessionId: ProviderSessionId.make("ps-wd-local-active-cmd"),
+          providerThreadId,
+          providerTurnId,
+          startedAtIso: BASE_TIME_ISO,
+          omitAttemptProviderTurnId: true,
+        });
+
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_turn_items (
+            turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
+            parent_item_id, ordinal, type, status, updated_at, payload_json
+          ) VALUES (
+            'ti-local-running-cmd', ${threadId}, ${runId}, ${nodeId}, ${providerThreadId}, ${providerTurnId},
+            NULL, 1, 'command_execution', 'running', ${BASE_TIME_ISO}, '{}'
+          )
+        `;
+
+        const sessionLayer = Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          remoteRoutes: undefined,
+        } as never);
+        const probeLayer = LiveRunWatchdogService.layerRemoteActiveJobProbeFromSessions.pipe(
+          Layer.provide(sessionLayer),
+        );
+        const layer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+          Layer.provide(ProjectionStore.layer),
+          Layer.provide(probeLayer),
+          Layer.provide(
+            Layer.mock(EventSink.EventSinkV2)({
+              writeWithEffects: () => Effect.succeed([]),
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+          yield* TestClock.adjust("120 seconds");
+          const summary = yield* watchdog.sweep;
+          assert.strictEqual(summary.extendedRemoteHolds, 1);
+          assert.strictEqual(summary.softProbesSent, 0);
+          assert.strictEqual(summary.hardStopsSent, 0);
+          assert.strictEqual(summary.stalledTerminalized, 0);
         }).pipe(Effect.provide(layer));
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
