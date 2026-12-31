@@ -38,8 +38,9 @@ const net = require('node:net');
 const { spawn, spawnSync } = require('node:child_process');
 const canonicalRoot = path.join(os.homedir(), '.zxcz', 'device');
 const legacyRoot = path.join(os.homedir(), '.t3', 'device');
+const lexists = (p) => { try { fs.lstatSync(p); return true; } catch { return false; } };
 const migrateLegacyRoot = () => {
-  if (fs.existsSync(canonicalRoot) || !fs.existsSync(legacyRoot)) return;
+  if (lexists(canonicalRoot) || !fs.existsSync(legacyRoot)) return;
   let legacyStat;
   try {
     legacyStat = fs.lstatSync(legacyRoot);
@@ -122,10 +123,12 @@ const toolVersions = (name, requiredVersion, entry, record) => {
   let runningVersion = null;
   if (record?.entryPath && record?.pid) {
     const command = run('ps', ['-p', String(record.pid), '-o', 'command=']).stdout || '';
-    runningVersion = installedVersions.find(version => {
-      const install = path.join(directory, prefix + version);
+    const candidateDirs = new Set([directory, path.join(canonicalRoot, 'tools'), path.join(legacyRoot, 'tools')]);
+    try { candidateDirs.add(fs.realpathSync(directory)); } catch {}
+    runningVersion = installedVersions.find(version => [...candidateDirs].some(dir => {
+      const install = path.join(dir, prefix + version);
       return record.entryPath === path.join(install, 'node_modules', name, entry) && command.includes(install + path.sep);
-    }) ?? null;
+    })) ?? null;
   }
   return { requiredVersion, installedVersions, runningVersion };
 };
@@ -331,7 +334,12 @@ async function install(name, version, entry) {
   }
   const vendor = path.resolve(path.dirname(hubEntry), '../../vendor/serve-sim/dist');
   const optional = file => fs.existsSync(file) ? file : null;
-  await pruneTools(path.join(root, 'tools'), [['expo-device-hub', hubVersion], ...(mode === 'agent-start' ? [['agent-device', agentVersion]] : [])], true).catch(() => {});
+  await pruneTools(
+    path.join(root, 'tools'),
+    [['expo-device-hub', hubVersion], ...(mode === 'agent-start' ? [['agent-device', agentVersion]] : [])],
+    true,
+    [path.join(canonicalRoot, 'tools'), path.join(legacyRoot, 'tools')],
+  ).catch(() => {});
   console.log(JSON.stringify({ nodePath: process.execPath, platforms, tools: versions(), hubPort: hub.port, hubToken: hub.token, ...agentResult,
     helpers: { serveSimAxSettings: optional(path.join(vendor, 'simax/serve-sim-ax-settings')), serveSimCli: optional(path.join(vendor, 'serve-sim.js')) } }));
   } finally { releaseHost(); }

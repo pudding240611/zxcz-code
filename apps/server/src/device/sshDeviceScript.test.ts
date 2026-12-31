@@ -547,3 +547,35 @@ it.effect("executes remote command inside .zxcz or legacy .t3 host cwd via brace
     });
   }),
 );
+
+it.effect("falls back to valid ~/.t3/device when ~/.zxcz/device is a dangling symlink", () =>
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) === "win32") return;
+    yield* Effect.promise(async () => {
+      const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "zxcz-ssh-dangling-"));
+      try {
+        const legacyRoot = NodePath.join(home, ".t3/device");
+        const canonicalRoot = NodePath.join(home, ".zxcz/device");
+        await executable(NodePath.join(home, "bin/npm"), "echo 10.0.0");
+        await NodeFSP.mkdir(NodePath.join(legacyRoot, "hosts/owner"), { recursive: true });
+        await NodeFSP.writeFile(NodePath.join(legacyRoot, "marker"), "legacy-ok");
+        await NodeFSP.mkdir(NodePath.dirname(canonicalRoot), { recursive: true });
+        await NodeFSP.symlink(NodePath.join(home, "missing-target"), canonicalRoot, "dir");
+
+        const stopped = NodeChildProcess.spawnSync(process.execPath, [], {
+          input: remoteDeviceScript("owner", "stop"),
+          env: { HOME: home, PATH: `${NodePath.join(home, "bin")}:/usr/bin:/bin` },
+          encoding: "utf8",
+        });
+        expect(stopped.status).toBe(0);
+        expect(stopped.stderr).toBe("");
+        expect((await NodeFSP.lstat(canonicalRoot)).isSymbolicLink()).toBe(true);
+        expect(await NodeFSP.readFile(NodePath.join(legacyRoot, "marker"), "utf8")).toBe(
+          "legacy-ok",
+        );
+      } finally {
+        await NodeFSP.rm(home, { recursive: true, force: true });
+      }
+    });
+  }),
+);
