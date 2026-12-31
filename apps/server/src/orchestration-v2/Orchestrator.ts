@@ -3089,6 +3089,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       let modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
       const queuedFreshContext = storedQueuedRun.freshContext === true;
       if (
+        Option.isSome(quotaRoutingOption) &&
         queuedMessage !== undefined &&
         !isNativeMaintenanceCommand(queuedMessage) &&
         !isBufferedProviderNotification(queuedMessage) &&
@@ -9418,6 +9419,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : (projection.runs.find((run) => run.id === dispatchMode.targetRunId)?.modelSelection ??
             modelSelection);
       if (
+        Option.isSome(quotaRoutingOption) &&
         dispatchMode.type === "restart_active" &&
         !isNativeMaintenanceCommand(command) &&
         command.idleCompaction === undefined &&
@@ -9918,6 +9920,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     }
     if (
+      Option.isSome(quotaRoutingOption) &&
       !isNativeMaintenanceCommand(command) &&
       command.idleCompaction === undefined &&
       command.quotaFailoverOfRunId === undefined &&
@@ -14939,16 +14942,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const now = yield* DateTime.now;
-      const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
-        projection,
-        activeProviderThread: state.providerThread,
-        modelSelection: state.run.modelSelection,
-        freshContext: state.run.freshContext === true,
-      });
-      const effectiveModelSelection =
-        preTurnSwitch.status === "switched"
-          ? preTurnSwitch.modelSelection
-          : state.run.modelSelection;
+      let effectiveModelSelection = state.run.modelSelection;
+      if (Option.isSome(quotaRoutingOption)) {
+        const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
+          projection,
+          activeProviderThread: state.providerThread,
+          modelSelection: state.run.modelSelection,
+          freshContext: state.run.freshContext === true,
+        });
+        if (preTurnSwitch.status === "switched") {
+          effectiveModelSelection = preTurnSwitch.modelSelection;
+        }
+      }
       const resolvedRuntimePolicy = yield* runtimePolicy
         .resolve({ thread: projection.thread, modelSelection: effectiveModelSelection })
         .pipe(mapDispatchError(command));
@@ -19083,7 +19088,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           nextRun === undefined
             ? projection.thread.modelSelection
             : queuedRunModelSelection(projection, nextRun);
-        if (nextRun !== undefined) {
+        if (Option.isSome(quotaRoutingOption) && nextRun !== undefined) {
           const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
             projection,
             activeProviderThread: undefined,
