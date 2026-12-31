@@ -43,10 +43,9 @@ const ALLOWED_LEGACY_CLI_LINE_SNIPPETS: Readonly<Record<string, ReadonlyArray<st
 
 const ALLOWED_LEGACY_T3_CONNECT_LINES: Readonly<Record<string, ReadonlySet<string>>> =
   Object.fromEntries(
-    Object.entries(legacyT3ConnectBaseline.sourceLines).map(([relPath, lines]) => [
-      relPath,
-      new Set(lines),
-    ]),
+    Object.entries(
+      legacyT3ConnectBaseline.sourceLines as Readonly<Record<string, ReadonlyArray<string>>>,
+    ).map(([relPath, lines]) => [relPath, new Set(lines)]),
   );
 
 // Exact About-page legal attribution key across all 10 web locale catalogs.
