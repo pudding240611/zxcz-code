@@ -42,7 +42,7 @@ puts recovery on hold. In particular, the previous runtime must never open the c
 
 The quarantine ledger survives subsequent selections and pruning. The launcher publishes the recovery
 copy first and uses the latest valid revision to repair a lagging copy before starting a runtime.
-Use `t3 update quarantine` to inspect it and `t3 update --clear-quarantine <version>` to allow a
+Use `zxcz update quarantine` to inspect it and `zxcz update --clear-quarantine <version>` to allow a
 specific version to be tried again under managed update policy. A failed retry can quarantine that
 version again.
 

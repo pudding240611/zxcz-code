@@ -7,9 +7,9 @@ This fork is a personal adaptation of [`pingdotgg/t3code`](https://github.com/pi
 Upstream radar reads new `upstream/main` commits since the last scan, scores them as bugfix / perf / security / feature, and files deduplicated optimization proposals:
 
 ```sh
-t3 radar sources --project <project-id>
-t3 radar scan --project <project-id> --fetch --dry-run
-t3 radar scan --project <project-id> --fetch
+zxcz radar sources --project <project-id>
+zxcz radar scan --project <project-id> --fetch --dry-run
+zxcz radar scan --project <project-id> --fetch
 ```
 
 Review the proposals in the **Dispatch console** and accept or dismiss each one. Ensure the `upstream` remote points at `https://github.com/pingdotgg/t3code.git` and fetch it with `git fetch --no-tags upstream main` before inspecting or picking commits. Because `zxcz-code` starts from a standalone orphan commit without shared git ancestry with `pingdotgg/t3code`, sync changes by `cherry-pick` or manual port rather than `git merge` or `git merge-base`.
