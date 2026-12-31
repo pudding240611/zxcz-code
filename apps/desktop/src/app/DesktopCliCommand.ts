@@ -57,6 +57,10 @@ if ($env:ZXCZ_SET -eq '1') {
   Add-Type -Namespace Zxcz -Name Env -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);'
   $result = [System.UIntPtr]::Zero
   [void][Zxcz.Env]::SendMessageTimeout([System.IntPtr]0xffff, 0x1A, [System.UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
+} elseif ($env:ZXCZ_SCOPE -eq 'machine') {
+  $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment')
+  $value = if ($key) { $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
+  [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$value)))
 } else {
   $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
   $value = if ($key) { $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
@@ -155,6 +159,10 @@ export const make = Effect.gen(function* () {
     Effect.map((encoded) => Buffer.from(encoded.trim(), "base64").toString("utf8")),
     Effect.mapError(() => fail("Could not read your PATH, so it was left unchanged.")),
   );
+  const readMachinePath = powershell({ ZXCZ_SET: "0", ZXCZ_SCOPE: "machine" }).pipe(
+    Effect.map((encoded) => Buffer.from(encoded.trim(), "base64").toString("utf8")),
+    Effect.orElseSucceed(() => ""),
+  );
   const writeUserPath = (value: string) =>
     powershell({ ZXCZ_SET: "1", ZXCZ_PATH: value }).pipe(
       Effect.asVoid,
@@ -179,15 +187,11 @@ export const make = Effect.gen(function* () {
       return hit?.[1] ?? whole;
     });
 
-  const windowsFirstOnPath = Effect.gen(function* () {
-    const userPath = yield* readUserPath.pipe(Effect.orElseSucceed(() => ""));
-    const userEntries = pathEntries(userPath, ";").map(expandWindowsEnv);
-    const procEntries = pathEntries(env.Path ?? env.PATH, ";").map(expandWindowsEnv);
-    const machinePrefix = procEntries.filter(
-      (dir) =>
-        !sameWindowsPath(dir, binDirectory) && !userEntries.some((u) => sameWindowsPath(u, dir)),
-    );
-    const dirs = [...machinePrefix, ...userEntries];
+  const expandedPathEntries = (raw: string) => pathEntries(expandWindowsEnv(raw), ";");
+
+  const windowsFirstOnPathIn = Effect.fn("DesktopCliCommand.windowsFirstOnPathIn")(function* (
+    dirs: ReadonlyArray<string>,
+  ) {
     for (const directory of dirs) {
       for (const name of ["zxcz.com", "zxcz.exe", "zxcz.bat", "zxcz.cmd"]) {
         const candidate = path.join(directory, name);
@@ -199,6 +203,17 @@ export const make = Effect.gen(function* () {
       }
     }
     return Option.none<string>();
+  });
+
+  const windowsFirstOnPath = Effect.gen(function* () {
+    const [rawMachinePath, rawUserPath] = yield* Effect.all([
+      readMachinePath,
+      readUserPath.pipe(Effect.orElseSucceed(() => "")),
+    ]);
+    return yield* windowsFirstOnPathIn([
+      ...expandedPathEntries(rawMachinePath),
+      ...expandedPathEntries(rawUserPath),
+    ]);
   });
 
   const firstOnPath = Effect.gen(function* () {
@@ -338,19 +353,25 @@ export const make = Effect.gen(function* () {
     if (!environment.isPackaged) return yield* fail("The zxcz command needs an installed app.");
     yield* ensureLauncher;
     if (windows) {
-      const shadowedBy = yield* foreignFirstOnPath;
-      if (Option.isSome(shadowedBy)) {
-        return yield* fail(
-          `Another zxcz at ${shadowedBy.value} runs first in a new terminal. Remove it, or run the launcher directly at ${launcher}.`,
-        );
-      }
       // PATH would split the folder at the `;`, leaving two wrong entries behind.
       if (binDirectory.includes(";")) {
         return yield* fail(
           `zxcz Code cannot put ${binDirectory} on PATH because it has a ";". Run ${launcher} directly.`,
         );
       }
-      const entries = pathEntries(yield* readUserPath, ";");
+      const rawUserPath = yield* readUserPath;
+      const machineDirs = expandedPathEntries(yield* readMachinePath);
+      const userDirs = expandedPathEntries(rawUserPath);
+      const targetDirs = userDirs.some((dir) => sameWindowsPath(dir, binDirectory))
+        ? [...machineDirs, ...userDirs]
+        : [...machineDirs, ...userDirs, binDirectory];
+      const firstAfterInstall = yield* windowsFirstOnPathIn(targetDirs);
+      if (Option.isSome(firstAfterInstall) && !sameWindowsPath(firstAfterInstall.value, launcher)) {
+        return yield* fail(
+          `Another zxcz at ${firstAfterInstall.value} runs first in a new terminal. Remove it, or run the launcher directly at ${launcher}.`,
+        );
+      }
+      const entries = pathEntries(rawUserPath, ";");
       if (!entries.some((entry) => sameWindowsPath(entry, binDirectory))) {
         yield* writeUserPath([...entries, binDirectory].join(";"));
         yield* fs

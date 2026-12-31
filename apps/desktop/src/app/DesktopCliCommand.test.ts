@@ -57,8 +57,12 @@ const commandIn = (
   });
 
 /** `inherited` stands in for the app's own environment, which `extendEnv` passes on. */
-const fakePowerShell = (initial: string, inherited: Record<string, string> = {}) => {
-  const registry = { path: initial, failReads: false, writes: 0 };
+const fakePowerShell = (
+  initial: string,
+  inherited: Record<string, string> = {},
+  machineInitial = "",
+) => {
+  const registry = { path: initial, machinePath: machineInitial, failReads: false, writes: 0 };
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.sync(() => {
       const { options } = command as unknown as {
@@ -72,6 +76,8 @@ const fakePowerShell = (initial: string, inherited: Record<string, string> = {})
         registry.writes += 1;
       } else if (registry.failReads) {
         exitCode = 1;
+      } else if (env.ZXCZ_SCOPE === "machine") {
+        stdout = Buffer.from(registry.machinePath, "utf8").toString("base64");
       } else {
         stdout = Buffer.from(registry.path, "utf8").toString("base64");
       }
@@ -619,6 +625,54 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
         const sameDirState = yield* sameDirCmd.state;
         expect(sameDirState.onPath).toBe(false);
         expect(sameDirState.shadowedBy).toBe(sameDirExe);
+      }),
+  );
+
+  it.effect(
+    "ignores stale process env.Path, expands multi-dir %VAR%, and blocks first install when binDir has zxcz.exe",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "desktop-cli-win-reg-" });
+        const dirA = path.join(home, "dirA");
+        const dirB = path.join(home, "dirB");
+        const binDir = path.join(home, ".t3", "bin");
+        yield* fs.makeDirectory(dirA, { recursive: true });
+        yield* fs.makeDirectory(dirB, { recursive: true });
+        yield* fs.makeDirectory(binDir, { recursive: true });
+
+        // 1. Stale process Path still contains dirA/zxcz.exe, but user registry removed it.
+        const staleExe = path.join(dirA, "zxcz.exe");
+        yield* fs.writeFileString(staleExe, "stale");
+        const cleanReg = fakePowerShell(binDir);
+        const cleanCmd = yield* commandIn(
+          { home, platform: "win32", env: { Path: `${dirA};${binDir}` } },
+          cleanReg.spawner,
+        );
+        expect((yield* cleanCmd.state).shadowedBy).toBeUndefined();
+
+        // 2. Single %TOOLS% expanding to "dirA;dirB" finds dirB/zxcz.exe.
+        yield* fs.remove(staleExe);
+        const multiDirExe = path.join(dirB, "zxcz.exe");
+        yield* fs.writeFileString(multiDirExe, "multi-dir");
+        const multiCmd = yield* commandIn(
+          { home, platform: "win32", env: { TOOLS: `${dirA};${dirB}` } },
+          fakePowerShell(`%TOOLS%;${binDir}`).spawner,
+        );
+        expect((yield* multiCmd.state).shadowedBy).toBe(multiDirExe);
+
+        // 3. First install before binDir is on registry PATH rejects when binDir already has zxcz.exe.
+        const sameDirExe = path.join(binDir, "zxcz.exe");
+        yield* fs.writeFileString(sameDirExe, "same-dir-foreign");
+        const firstInstallReg = fakePowerShell("C:\\Tools");
+        const firstInstallCmd = yield* commandIn(
+          { home, platform: "win32", env: {} },
+          firstInstallReg.spawner,
+        );
+        const err = yield* Effect.flip(firstInstallCmd.install);
+        expect(err.message).toContain(sameDirExe);
+        expect(firstInstallReg.registry.writes).toBe(0);
       }),
   );
 });
