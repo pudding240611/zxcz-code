@@ -2280,7 +2280,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     if (!paste || paste.owner !== previousOwner) return;
     if (paste.bracketed) {
       try {
-        session.process.write(PtyAdapter.ptyInput(TERMINAL_BRACKETED_PASTE_END));
+        session.process.write(PtyAdapter.ptyInput(TERMINAL_BRACKETED_PASTE_END, false));
       } catch {
         // Best-effort close of bracketed paste on handoff.
       }
@@ -4295,7 +4295,11 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       if (!isValidTerminalQueryReply(input.data)) {
         return false;
       }
-      if (terminalControlOwners.has(sessionKey) && !isControlOwner(sessionKey, viewerId)) {
+      const ownerId = terminalControlOwners.get(sessionKey);
+      const ownerViewer =
+        ownerId === undefined ? undefined : terminalViewers.get(sessionKey)?.get(ownerId);
+      const ownerCanReply = ownerViewer !== undefined && ownerViewer.behindStreams === 0;
+      if (ownerCanReply && viewerId !== ownerId) {
         return false;
       }
       if (!acceptsQueryReply(sessionKey, viewerId)) {

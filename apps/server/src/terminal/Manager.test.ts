@@ -926,6 +926,10 @@ it.layer(
       yield* Effect.addFinalizer(() => Effect.sync(stopOther));
       const kept = yield* Stream.toPull(manager.attachOutputStream(input, "owner"));
       yield* kept;
+      yield* manager.claimControl(
+        { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID },
+        "owner",
+      );
       const write = (viewerId: string, data: string) =>
         manager.write(
           { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID, data, reply: true },
