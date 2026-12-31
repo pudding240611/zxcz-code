@@ -75,8 +75,31 @@ const fakePowerShell = (
     userPathKind: options?.userPathKind ?? ("ExpandString" as "ExpandString" | "String"),
     failReads: false,
     failEffective: false,
+    onBeforeWrite: undefined as undefined | (() => void),
     writes: 0,
   };
+  const builtinNames = new Set([
+    "systemdrive",
+    "systemroot",
+    "windir",
+    "programfiles",
+    "programfiles(x86)",
+    "programw6432",
+    "commonprogramfiles",
+    "commonprogramfiles(x86)",
+    "commonprogramw6432",
+    "allusersprofile",
+    "programdata",
+    "public",
+    "userprofile",
+    "homedrive",
+    "homepath",
+    "appdata",
+    "localappdata",
+    "username",
+    "userdomain",
+    "computername",
+  ]);
   const expandWith = (text: string, vars: Record<string, string>) =>
     text.replace(/%([^%]+)%/g, (whole, name: string) => {
       const hit = Object.entries(vars).find(([k]) => k.toLowerCase() === name.toLowerCase());
@@ -91,19 +114,35 @@ const fakePowerShell = (
       let exitCode = 0;
       let stdout = "";
       if (env.ZXCZ_SET === "1") {
-        registry.path = env.ZXCZ_PATH ?? "";
-        registry.writes += 1;
+        registry.onBeforeWrite?.();
+        if (
+          env.ZXCZ_EXPECT_CHECK === "1" &&
+          (registry.path !== (env.ZXCZ_EXPECT_RAW ?? "") ||
+            registry.userPathKind !== (env.ZXCZ_EXPECT_KIND ?? ""))
+        ) {
+          exitCode = 42;
+        } else {
+          registry.path = env.ZXCZ_PATH ?? "";
+          registry.writes += 1;
+        }
       } else if (registry.failReads || (env.ZXCZ_SCOPE === "effective" && registry.failEffective)) {
         exitCode = 1;
       } else if (env.ZXCZ_SCOPE === "effective") {
-        const vars = { ...inherited, ...registry.machineVars, ...registry.userVars };
+        const builtinVars = Object.fromEntries(
+          Object.entries(inherited).filter(([k]) => builtinNames.has(k.toLowerCase())),
+        );
+        const vars = { ...builtinVars, ...registry.machineVars, ...registry.userVars };
         const mExpanded = expandWith(registry.machinePath, vars);
         const uRaw =
           env.ZXCZ_HAS_CANDIDATE === "1" ? (env.ZXCZ_CANDIDATE_PATH ?? "") : registry.path;
-        const uExpanded = registry.userPathKind === "String" ? uRaw : expandWith(uRaw, vars);
+        const uKind =
+          env.ZXCZ_HAS_CANDIDATE === "1" && env.ZXCZ_CANDIDATE_KIND
+            ? env.ZXCZ_CANDIDATE_KIND
+            : registry.userPathKind;
+        const uExpanded = uKind === "String" ? uRaw : expandWith(uRaw, vars);
         stdout = Buffer.from(`${mExpanded};${uExpanded}`, "utf8").toString("base64");
-      } else if (env.ZXCZ_SCOPE === "machine") {
-        stdout = Buffer.from(registry.machinePath, "utf8").toString("base64");
+      } else if (env.ZXCZ_SCOPE === "user-kind") {
+        stdout = Buffer.from(registry.userPathKind, "utf8").toString("base64");
       } else {
         stdout = Buffer.from(registry.path, "utf8").toString("base64");
       }
@@ -739,6 +778,24 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
         const pctErr = yield* Effect.flip(pctCmd.install);
         expect(pctErr.message).toContain("expands to another folder");
         expect(pctReg.registry.writes).toBe(0);
+
+        // 6. Deleted user var (TOOLS only in stale process env, absent from registry) is NOT expanded.
+        const deletedVarReg = fakePowerShell(`%TOOLS%;${binDir}`, { TOOLS: dirB });
+        const deletedVarCmd = yield* commandIn(
+          { home, platform: "win32", env: { TOOLS: dirB } },
+          deletedVarReg.spawner,
+        );
+        expect((yield* deletedVarCmd.state).shadowedBy).toBeUndefined();
+
+        // 7. Concurrent registry mutation between precheck and write triggers CAS conflict and retries/aborts cleanly.
+        const casReg = fakePowerShell("C:\\UserTools");
+        casReg.registry.onBeforeWrite = () => {
+          casReg.registry.path = `${dirB};C:\\UserTools`;
+        };
+        const casCmd = yield* commandIn({ home, platform: "win32", env: {} }, casReg.spawner);
+        const casErr = yield* Effect.flip(casCmd.install);
+        expect(casErr.message).toContain(multiDirExe);
+        expect(casReg.registry.writes).toBe(0);
       }),
   );
 });

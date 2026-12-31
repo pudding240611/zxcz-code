@@ -49,10 +49,16 @@ const WINDOWS_USER_PATH_SCRIPT = `
 $ErrorActionPreference = 'Stop'
 if ($env:ZXCZ_SET -eq '1') {
   $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
-  $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
-  if ($key.GetValueNames() -contains 'Path' -and $key.GetValueKind('Path') -eq 'String') {
-    $kind = [Microsoft.Win32.RegistryValueKind]::String
+  $hasPath = $key.GetValueNames() -contains 'Path'
+  $currentRaw = if ($hasPath) { [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
+  $currentKind = if ($hasPath -and $key.GetValueKind('Path') -eq 'String') { 'String' } else { 'ExpandString' }
+  if ($env:ZXCZ_EXPECT_CHECK -eq '1') {
+    if ($currentRaw -ne [string]$env:ZXCZ_EXPECT_RAW -or $currentKind -ne [string]$env:ZXCZ_EXPECT_KIND) {
+      exit 42
+    }
   }
+  $kindName = if ($env:ZXCZ_EXPECT_CHECK -eq '1') { [string]$env:ZXCZ_EXPECT_KIND } else { $currentKind }
+  $kind = if ($kindName -eq 'String') { [Microsoft.Win32.RegistryValueKind]::String } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
   $key.SetValue('Path', $env:ZXCZ_PATH, $kind)
   Add-Type -Namespace Zxcz -Name Env -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);'
   $result = [System.UIntPtr]::Zero
@@ -61,8 +67,10 @@ if ($env:ZXCZ_SET -eq '1') {
   $mKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment')
   $uKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
   $vars = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-  foreach ($entry in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) {
-    $vars[[string]$entry.Key] = [string]$entry.Value
+  $builtins = @('SystemDrive','SystemRoot','windir','ProgramFiles','ProgramFiles(x86)','ProgramW6432','CommonProgramFiles','CommonProgramFiles(x86)','CommonProgramW6432','ALLUSERSPROFILE','ProgramData','PUBLIC','USERPROFILE','HOMEDRIVE','HOMEPATH','APPDATA','LOCALAPPDATA','USERNAME','USERDOMAIN','COMPUTERNAME')
+  foreach ($b in $builtins) {
+    $bv = [System.Environment]::GetEnvironmentVariable($b)
+    if ($null -ne $bv) { $vars[$b] = [string]$bv }
   }
   $expand = {
     param([string]$text)
@@ -98,9 +106,17 @@ if ($env:ZXCZ_SET -eq '1') {
   } else {
     ''
   }
-  $uIsString = ($uKey -ne $null) -and ($uKey.GetValueNames() -contains 'Path') -and ($uKey.GetValueKind('Path') -eq 'String')
+  $uIsString = if ($env:ZXCZ_HAS_CANDIDATE -eq '1' -and $env:ZXCZ_CANDIDATE_KIND) {
+    $env:ZXCZ_CANDIDATE_KIND -eq 'String'
+  } else {
+    ($uKey -ne $null) -and ($uKey.GetValueNames() -contains 'Path') -and ($uKey.GetValueKind('Path') -eq 'String')
+  }
   $uExpanded = if ($uIsString) { $uRaw } else { & $expand $uRaw }
   [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$mExpanded;$uExpanded")))
+} elseif ($env:ZXCZ_SCOPE -eq 'user-kind') {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+  $kind = if ($key -and ($key.GetValueNames() -contains 'Path') -and ($key.GetValueKind('Path') -eq 'String')) { 'String' } else { 'ExpandString' }
+  [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($kind)))
 } else {
   $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
   $value = if ($key) { $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
@@ -199,20 +215,46 @@ export const make = Effect.gen(function* () {
     Effect.map((encoded) => Buffer.from(encoded.trim(), "base64").toString("utf8")),
     Effect.mapError(() => fail("Could not read your PATH, so it was left unchanged.")),
   );
-  const readEffectiveWindowsPath = (candidateUserPath?: string) =>
+  const readUserPathKind = powershell({ ZXCZ_SET: "0", ZXCZ_SCOPE: "user-kind" }).pipe(
+    Effect.map((encoded) =>
+      Buffer.from(encoded.trim(), "base64").toString("utf8") === "String"
+        ? ("String" as const)
+        : ("ExpandString" as const),
+    ),
+    Effect.mapError(() => fail("Could not read your Windows PATH.")),
+  );
+  const readEffectiveWindowsPath = (
+    candidateUserPath?: string,
+    candidateKind?: "String" | "ExpandString",
+  ) =>
     powershell({
       ZXCZ_SET: "0",
       ZXCZ_SCOPE: "effective",
       ZXCZ_HAS_CANDIDATE: candidateUserPath === undefined ? "0" : "1",
       ...(candidateUserPath === undefined ? {} : { ZXCZ_CANDIDATE_PATH: candidateUserPath }),
+      ...(candidateKind === undefined ? {} : { ZXCZ_CANDIDATE_KIND: candidateKind }),
     }).pipe(
       Effect.map((encoded) => Buffer.from(encoded.trim(), "base64").toString("utf8")),
       Effect.mapError(() => fail("Could not read your Windows PATH.")),
     );
-  const writeUserPath = (value: string) =>
-    powershell({ ZXCZ_SET: "1", ZXCZ_SCOPE: "user", ZXCZ_PATH: value }).pipe(
-      Effect.asVoid,
-      Effect.mapError(() => fail("Could not update your PATH.")),
+  const writeUserPathCas = (
+    value: string,
+    expected: { readonly raw: string; readonly kind: "String" | "ExpandString" },
+  ) =>
+    powershell({
+      ZXCZ_SET: "1",
+      ZXCZ_SCOPE: "user",
+      ZXCZ_PATH: value,
+      ZXCZ_EXPECT_CHECK: "1",
+      ZXCZ_EXPECT_RAW: expected.raw,
+      ZXCZ_EXPECT_KIND: expected.kind,
+    }).pipe(
+      Effect.as("written" as const),
+      Effect.catch((err) =>
+        err === "powershell exited with 42"
+          ? Effect.succeed("conflict" as const)
+          : Effect.fail(fail("Could not update your PATH.")),
+      ),
     );
 
   const isExecutableFile = Effect.fn("DesktopCliCommand.isExecutableFile")(
@@ -391,29 +433,42 @@ export const make = Effect.gen(function* () {
           `zxcz Code cannot put ${binDirectory} on PATH because it has a ";". Run ${launcher} directly.`,
         );
       }
-      const rawUserPath = yield* readUserPath;
-      const entries = pathEntries(rawUserPath, ";");
-      const alreadyHasBin = entries.some((entry) => sameWindowsPath(entry, binDirectory));
-      const nextRawUserPath = alreadyHasBin ? rawUserPath : [...entries, binDirectory].join(";");
-      const effectiveAfterWrite = yield* readEffectiveWindowsPath(nextRawUserPath);
-      const firstAfterInstall = yield* windowsFirstOnPathIn(pathEntries(effectiveAfterWrite, ";"));
-      if (Option.isSome(firstAfterInstall) && !sameWindowsPath(firstAfterInstall.value, launcher)) {
-        return yield* fail(
-          `Another zxcz at ${firstAfterInstall.value} runs first in a new terminal. Remove it, or run the launcher directly at ${launcher}.`,
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const rawUserPath = yield* readUserPath;
+        const expectedKind = yield* readUserPathKind;
+        const entries = pathEntries(rawUserPath, ";");
+        const alreadyHasBin = entries.some((entry) => sameWindowsPath(entry, binDirectory));
+        const nextRawUserPath = alreadyHasBin ? rawUserPath : [...entries, binDirectory].join(";");
+        const effectiveAfterWrite = yield* readEffectiveWindowsPath(nextRawUserPath, expectedKind);
+        const firstAfterInstall = yield* windowsFirstOnPathIn(
+          pathEntries(effectiveAfterWrite, ";"),
         );
+        if (
+          Option.isSome(firstAfterInstall) &&
+          !sameWindowsPath(firstAfterInstall.value, launcher)
+        ) {
+          return yield* fail(
+            `Another zxcz at ${firstAfterInstall.value} runs first in a new terminal. Remove it, or run the launcher directly at ${launcher}.`,
+          );
+        }
+        if (Option.isNone(firstAfterInstall)) {
+          return yield* fail(
+            `zxcz Code cannot put ${binDirectory} on PATH because "%" expands to another folder. Run ${launcher} directly.`,
+          );
+        }
+        if (alreadyHasBin) return yield* state;
+        const outcome = yield* writeUserPathCas(nextRawUserPath, {
+          raw: rawUserPath,
+          kind: expectedKind,
+        });
+        if (outcome === "written") {
+          yield* fs
+            .writeFileString(ownedPathMarker, `${binDirectory}\n`)
+            .pipe(Effect.mapError(() => fail("Added zxcz to your PATH but could not record it.")));
+          return yield* state;
+        }
       }
-      if (Option.isNone(firstAfterInstall)) {
-        return yield* fail(
-          `zxcz Code cannot put ${binDirectory} on PATH because "%" expands to another folder. Run ${launcher} directly.`,
-        );
-      }
-      if (!alreadyHasBin) {
-        yield* writeUserPath(nextRawUserPath);
-        yield* fs
-          .writeFileString(ownedPathMarker, `${binDirectory}\n`)
-          .pipe(Effect.mapError(() => fail("Added zxcz to your PATH but could not record it.")));
-      }
-      return yield* state;
+      return yield* fail("Your Windows PATH changed while installing zxcz. Please try again.");
     }
     const candidates = userCandidates(environment.homeDirectory);
     const replaced = Option.getOrUndefined(yield* installedAt);
@@ -501,9 +556,21 @@ export const make = Effect.gen(function* () {
     yield* fs.writeFileString(firstLaunchMarker, "").pipe(Effect.ignore);
     if (windows) {
       if (yield* exists(ownedPathMarker)) {
-        const entries = pathEntries(yield* readUserPath, ";");
-        const kept = entries.filter((entry) => !sameWindowsPath(entry, binDirectory));
-        if (kept.length !== entries.length) yield* writeUserPath(kept.join(";"));
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const rawUserPath = yield* readUserPath;
+          const expectedKind = yield* readUserPathKind;
+          const entries = pathEntries(rawUserPath, ";");
+          const kept = entries.filter((entry) => !sameWindowsPath(entry, binDirectory));
+          if (kept.length === entries.length) break;
+          const outcome = yield* writeUserPathCas(kept.join(";"), {
+            raw: rawUserPath,
+            kind: expectedKind,
+          });
+          if (outcome === "written") break;
+          if (attempt === 2) {
+            return yield* fail("Your Windows PATH changed while removing zxcz. Please try again.");
+          }
+        }
         yield* fs.remove(ownedPathMarker).pipe(Effect.ignore);
       }
       return yield* state;
