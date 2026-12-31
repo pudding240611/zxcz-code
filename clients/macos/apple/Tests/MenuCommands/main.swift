@@ -180,4 +180,24 @@ do {
     check(MenuShortcutResolver.duplicateGroups(in: Array(swapped.values)).isEmpty, "Swapped shortcuts must have zero duplicates")
 }
 
+// 7. Verify AttentionTriageQueue urgency ranking, FIFO tie-break, cycling, and return-stack snap-back.
+do {
+    let candidates: [AttentionTriageQueue.Candidate] = [
+        .init(threadId: "t-idle", hasDanger: false, hasPendingRequest: false, updatedAt: "2026-12-29T01:00:00Z"),
+        .init(threadId: "t-new-approval", hasDanger: false, hasPendingRequest: true, updatedAt: "2026-12-29T03:00:00Z"),
+        .init(threadId: "t-old-approval", hasDanger: false, hasPendingRequest: true, updatedAt: "2026-12-29T02:00:00Z"),
+        .init(threadId: "t-danger", hasDanger: true, hasPendingRequest: false, updatedAt: "2026-12-29T04:00:00Z"),
+    ]
+    let ranked = AttentionTriageQueue.rankedThreadIds(from: candidates)
+    check(ranked == ["t-danger", "t-old-approval", "t-new-approval"], "Danger first, then oldest waiting FIFO: got \(ranked)")
+
+    var returnId: String?
+    let firstJump = AttentionTriageQueue.nextTarget(currentThreadId: "t-idle", rankedIds: ranked, direction: 1, returnThreadId: &returnId)
+    check(firstJump == "t-danger" && returnId == "t-idle", "First jump targets most urgent thread and remembers origin")
+    let secondJump = AttentionTriageQueue.nextTarget(currentThreadId: "t-danger", rankedIds: ranked, direction: 1, returnThreadId: &returnId)
+    check(secondJump == "t-old-approval" && returnId == "t-idle", "Second jump cycles to oldest approval preserving return stack")
+    let snapBack = AttentionTriageQueue.nextTarget(currentThreadId: "t-old-approval", rankedIds: [], direction: 1, returnThreadId: &returnId)
+    check(snapBack == "t-idle" && returnId == nil, "When all attention cleared, next cycle snaps back to original thread")
+}
+
 print("MenuCommands tests passed.")

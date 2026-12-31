@@ -40,22 +40,17 @@ struct DiffInspectorView: View {
                 checkpointErrorMessage: store.diffError,
                 refreshCheckpoint: { store.refreshActiveDiff() },
                 selectedFileID: $selectedFileID,
-                initialScope: .allTurns
+                initialScope: .allTurns,
+                isAgentRunning: store.activeThread?.activeRunId != nil
             )
         }
         .frame(minWidth: 960, minHeight: 620)
     }
 }
 
-struct DiffReviewComment: Identifiable, Hashable {
-    let id = UUID()
-    let filePath: String
-    let hunkHeader: String
-    let body: String
-}
-
-/// Live Git Working Tree + Branch Diff + Per-Turn Checkpoint Diff inspector with Split/Unified view,
-/// Hide Whitespace, collapsible file tree, and branch switcher.
+/// Live Git Working Tree + Branch Diff + Per-Turn Checkpoint Diff inspector with CoreText virtualized
+/// Unified/Split canvas, word-level diff, overview ruler, line-range review comments, hunk triage,
+/// checkpoint timeline, and guided Change Tour.
 struct InlineThreadChanges: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
@@ -71,7 +66,9 @@ struct InlineThreadChanges: View {
     let refreshCheckpoint: () -> Void
     @Binding var selectedFileID: DiffFileID?
     var initialScope: DiffScopeChoice? = nil
+    var isAgentRunning: Bool = false
     var onSendReview: ((String) -> Void)? = nil
+    var onSendReviewImmediately: ((String) -> Void)? = nil
 
     @State private var scope: DiffScopeChoice = .workingTree
     @State private var didApplyInitialScope = false
@@ -82,8 +79,16 @@ struct InlineThreadChanges: View {
     @State private var turnDiffError: String?
     @State private var turnDiffTask: Task<Void, Never>?
     @State private var controller = LiveGitChangesController<LiveDiffPreviewResult, GitRefItem>()
-    @State private var reviewComments: [DiffReviewComment] = []
+    @State private var reviewComments: [DiffLineReviewComment] = []
+    @State private var hunkDecisionsByFile: [DiffFileID: [Int: DiffHunkDecision]] = [:]
+    @State private var expandedGeneratedFileIDs: Set<DiffFileID> = []
+    @State private var isChangeTourActive: Bool = false
+    @State private var changeTourIndex: Int = 0
     @State private var collapsedFolderIds: Set<String> = []
+    @State private var pendingRefreshAfterAgentRun: Bool = false
+    @State private var undoToastMessage: String? = nil
+    @State private var undoToastAction: (() -> Void)? = nil
+    @State private var undoToastTask: Task<Void, Never>? = nil
     @FocusState private var isFlatFileListFocused: Bool
 
     @AppStorage("zxcz.diffViewStyle") private var viewStyleRaw: String = DiffViewStyle.unified.rawValue
@@ -169,6 +174,14 @@ struct InlineThreadChanges: View {
     var body: some View {
         VStack(spacing: 0) {
             header
+            if !checkpointTurns.isEmpty {
+                Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
+                checkpointTimelineStrip
+            }
+            if let diff = activeDiff, isChangeTourActive, diff.files.count >= 2 {
+                Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
+                changeTourBar(files: diff.files)
+            }
             if let bannerMessage = activeNotice.bannerMessage, !activeLoading {
                 Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
                 HStack(spacing: AppSpacing.sm) {
@@ -196,16 +209,47 @@ struct InlineThreadChanges: View {
                         .frame(minWidth: 200, idealWidth: 245, maxWidth: 340)
 
                     if let file = files.selected(selectedFileID) {
+                        let isGeneratedCollapsed = DiffGeneratedPathClassifier.isGeneratedOrLockfile(file.path)
+                            && !expandedGeneratedFileIDs.contains(file.diffID)
                         FileDiffView(
                             file: file,
                             viewStyle: viewStyle,
                             hideWhitespace: hideWhitespace,
+                            isGeneratedCollapsed: isGeneratedCollapsed,
+                            onExpandGenerated: {
+                                expandedGeneratedFileIDs.insert(file.diffID)
+                            },
                             comments: reviewComments.filter { $0.filePath == file.path },
-                            onAddComment: onSendReview == nil ? nil : { hunkHeader, body in
-                                reviewComments.append(DiffReviewComment(filePath: file.path, hunkHeader: hunkHeader, body: body))
+                            hunkDecisions: hunkDecisionsByFile[file.diffID] ?? [:],
+                            canComment: onSendReview != nil || onSendReviewImmediately != nil,
+                            onAddComment: { comment in
+                                reviewComments.append(comment)
+                            },
+                            onSendSingleComment: { comment in
+                                let markdown = DiffReviewFormatter.formatSingle(comment)
+                                if let sendNow = onSendReviewImmediately {
+                                    sendNow(markdown)
+                                } else {
+                                    onSendReview?(markdown)
+                                }
                             },
                             onRemoveComment: { id in
                                 reviewComments.removeAll { $0.id == id }
+                            },
+                            onDecideHunk: { hunkIndex, decision in
+                                var map = hunkDecisionsByFile[file.diffID] ?? [:]
+                                let previous = map[hunkIndex] ?? .undecided
+                                let nextDecision: DiffHunkDecision = (previous == decision) ? .undecided : decision
+                                map[hunkIndex] = nextDecision
+                                hunkDecisionsByFile[file.diffID] = map
+                                if nextDecision == .rejected {
+                                    let fileId = file.diffID
+                                    showUndoToast("Hunk \(hunkIndex + 1) marked rejected") {
+                                        var revertMap = hunkDecisionsByFile[fileId] ?? [:]
+                                        revertMap[hunkIndex] = previous
+                                        hunkDecisionsByFile[fileId] = revertMap
+                                    }
+                                }
                             }
                         )
                         .id(file.diffID)
@@ -215,6 +259,7 @@ struct InlineThreadChanges: View {
                     if !ids.contains(where: { $0 == selectedFileID }) {
                         selectedFileID = ids.first
                     }
+                    remapComments(against: diff)
                 }
             } else if let errorMessage = activeError {
                 ContentUnavailableView {
@@ -250,13 +295,19 @@ struct InlineThreadChanges: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if !reviewComments.isEmpty, let onSendReview {
+            if !reviewComments.isEmpty, onSendReview != nil || onSendReviewImmediately != nil {
+                let outdatedCount = reviewComments.filter(\.isOutdated).count
                 Divider().opacity(0.6)
                 HStack(spacing: 10) {
                     Image(systemName: "text.bubble.fill")
                         .foregroundStyle(theme.accent)
                     Text("\(reviewComments.count) review comment\(reviewComments.count == 1 ? "" : "s") queued")
                         .font(.system(size: 12, weight: .medium))
+                    if outdatedCount > 0 {
+                        Text("· \(outdatedCount) outdated")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.statusWarningText)
+                    }
                     Spacer()
                     Button("Clear") {
                         reviewComments.removeAll()
@@ -265,12 +316,28 @@ struct InlineThreadChanges: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
 
+                    if let onSendReview {
+                        Button {
+                            let markdown = DiffReviewFormatter.formatBatch(reviewComments)
+                            reviewComments.removeAll()
+                            onSendReview(markdown)
+                        } label: {
+                            Label("Stage in Composer", systemImage: "text.badge.plus")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
                     Button {
-                        let markdown = formatReviewMarkdown(reviewComments)
+                        let markdown = DiffReviewFormatter.formatBatch(reviewComments)
                         reviewComments.removeAll()
-                        onSendReview(markdown)
+                        if let sendNow = onSendReviewImmediately {
+                            sendNow(markdown)
+                        } else {
+                            onSendReview?(markdown)
+                        }
                     } label: {
-                        Label("Send Review to Chat", systemImage: "paperplane.fill")
+                        Label("Send Review", systemImage: "paperplane.fill")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -278,6 +345,41 @@ struct InlineThreadChanges: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .background(theme.bgSidebar)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if let toastMsg = undoToastMessage {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                        .foregroundStyle(theme.statusWarning)
+                    Text(toastMsg)
+                        .font(AppTypography.captionMedium)
+                        .foregroundStyle(theme.textPrimary)
+                    if let action = undoToastAction {
+                        Button("Undo") {
+                            action()
+                            dismissUndoToast()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
+                    Button {
+                        dismissUndoToast()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(theme.elevated, in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous).strokeBorder(theme.strongBorder, lineWidth: 0.8))
+                .shadow(color: theme.cardShadow, radius: 10, y: 4)
+                .padding(.trailing, 18)
+                .padding(.bottom, reviewComments.isEmpty ? 14 : 52)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -292,14 +394,32 @@ struct InlineThreadChanges: View {
             }
             controller.setRootWorkspace(workspaceRoot)
             loadCheckpointTurns()
-            refreshSubRepos(refreshDiffOnSummaryChange: false)
-            triggerRefresh()
+            if !(isAgentRunning && scope.isLiveGit) {
+                refreshSubRepos(refreshDiffOnSummaryChange: false)
+                triggerRefresh()
+            } else {
+                pendingRefreshAfterAgentRun = true
+            }
             loadRefsIfNeeded()
         }
         .onDisappear {
             turnDiffTask?.cancel()
             turnDiffTask = nil
+            undoToastTask?.cancel()
+            undoToastTask = nil
             controller.invalidateAll()
+        }
+        .onChange(of: isAgentRunning) { wasRunning, nowRunning in
+            if wasRunning && !nowRunning {
+                pendingRefreshAfterAgentRun = false
+                loadCheckpointTurns()
+                if scope.isLiveGit {
+                    refreshSubRepos(refreshDiffOnSummaryChange: false)
+                }
+                triggerRefresh()
+            } else if nowRunning && scope.isLiveGit {
+                pendingRefreshAfterAgentRun = true
+            }
         }
         .onChange(of: scope) { _, nextScope in
             selectedFileID = nil
@@ -390,9 +510,47 @@ struct InlineThreadChanges: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+            } else if isAgentRunning && scope.isLiveGit {
+                HStack(spacing: 4) {
+                    Circle().fill(theme.statusRunning).frame(width: 5, height: 5)
+                    Text("Live refresh paused while running")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(theme.bgSubtle, in: Capsule())
+                .help("Automatic git diff polling pauses while the agent is editing and refreshes once the turn finishes.")
             }
 
             Spacer(minLength: 6)
+
+            if let diff = activeDiff, diff.files.count >= 4 {
+                Button {
+                    isChangeTourActive.toggle()
+                    if isChangeTourActive {
+                        let ordered = orderedTourFiles(diff.files)
+                        changeTourIndex = 0
+                        if let first = ordered.first {
+                            selectedFileID = first.id
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "map")
+                            .font(.system(size: 10))
+                        Text("Tour")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(isChangeTourActive ? theme.accentText : theme.textSecondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(isChangeTourActive ? theme.accentSoft : theme.bgSubtle, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(isChangeTourActive ? theme.accentBorder : theme.hairlineBorder, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .help("Guided Change Tour: review core source files first, then configs, tests, and lockfiles")
+            }
 
             // Unified <-> Split toggle
             Picker("Diff Layout", selection: $viewStyleRaw) {
@@ -1116,20 +1274,171 @@ struct InlineThreadChanges: View {
         )
     }
 
-    private func formatReviewMarkdown(_ comments: [DiffReviewComment]) -> String {
-        var lines: [String] = ["Please address the following diff review comments:"]
-        var seenFiles: [String] = []
-        for comment in comments where !seenFiles.contains(comment.filePath) {
-            seenFiles.append(comment.filePath)
-        }
-        for filePath in seenFiles {
-            lines.append("")
-            lines.append("### `\(filePath)`")
-            for comment in comments where comment.filePath == filePath {
-                lines.append("- **\(comment.hunkHeader)**: \(comment.body)")
+    private var checkpointTimelineStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 10))
+                    .foregroundStyle(theme.textTertiary)
+                timelinePill(label: "All", isActive: scope == .allTurns) {
+                    scope = .allTurns
+                }
+                timelinePill(label: "Latest", isActive: scope == .latestTurn) {
+                    scope = .latestTurn
+                }
+                Rectangle()
+                    .fill(theme.hairlineBorder)
+                    .frame(width: 1, height: 11)
+                    .padding(.horizontal, 2)
+                ForEach(checkpointTurns.suffix(18), id: \.turnCount) { turn in
+                    let active = scope == .turn(turn.turnCount)
+                    Button {
+                        scope = .turn(turn.turnCount)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(active ? theme.accent : theme.textTertiary.opacity(0.6))
+                                .frame(width: 5, height: 5)
+                            Text("T\(turn.turnCount)")
+                                .font(.system(size: 10, weight: active ? .semibold : .regular, design: .monospaced))
+                                .foregroundStyle(active ? theme.accentText : theme.textSecondary)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(active ? theme.accentSoft : theme.bgSubtle.opacity(0.65), in: Capsule())
+                        .overlay(Capsule().strokeBorder(active ? theme.accentBorder : theme.hairlineBorder, lineWidth: 0.65))
+                    }
+                    .buttonStyle(.plain)
+                    .help(turn.promptPreview.map { "Turn \(turn.turnCount): \($0)" } ?? "Turn \(turn.turnCount)")
+                }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
         }
-        return lines.joined(separator: "\n")
+        .background(theme.bgHeader.opacity(0.75))
+    }
+
+    private func timelinePill(label: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 10, weight: isActive ? .semibold : .medium))
+                .foregroundStyle(isActive ? theme.accentText : theme.textSecondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(isActive ? theme.accentSoft : Color.clear, in: Capsule())
+                .overlay(Capsule().strokeBorder(isActive ? theme.accentBorder : theme.hairlineBorder, lineWidth: 0.65))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func orderedTourFiles(_ files: [FfiDiffFile]) -> [DiffTourFileInput<DiffFileID>] {
+        DiffChangeTourOrderer.orderFiles(files.map {
+            DiffTourFileInput(id: $0.diffID, path: $0.path, additions: $0.additions, deletions: $0.deletions)
+        })
+    }
+
+    private func changeTourBar(files: [FfiDiffFile]) -> some View {
+        let ordered = orderedTourFiles(files)
+        let currentIdx = min(max(0, changeTourIndex), max(0, ordered.count - 1))
+        let current = ordered.isEmpty ? nil : ordered[currentIdx]
+        let tierLabel: String = {
+            guard let path = current?.path else { return "" }
+            switch DiffChangeTourOrderer.tier(for: path) {
+            case 0: return "Core Source"
+            case 1: return "Config / Docs"
+            case 2: return "Tests"
+            default: return "Generated / Lockfile"
+            }
+        }()
+
+        return HStack(spacing: 8) {
+            Label("Change Tour \(currentIdx + 1)/\(ordered.count)", systemImage: "map.fill")
+                .font(AppTypography.captionMedium.monospacedDigit())
+                .foregroundStyle(theme.accentText)
+            if !tierLabel.isEmpty {
+                Text(tierLabel)
+                    .font(AppTypography.micro)
+                    .foregroundStyle(theme.textSecondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(theme.bgSubtle, in: Capsule())
+            }
+            if let current {
+                Text(verbatim: current.path)
+                    .font(AppTypography.monoCaption)
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+            }
+            Spacer()
+            Button {
+                guard !ordered.isEmpty else { return }
+                let prev = max(0, currentIdx - 1)
+                changeTourIndex = prev
+                selectedFileID = ordered[prev].id
+            } label: {
+                Image(systemName: "chevron.left")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .disabled(currentIdx == 0)
+
+            Button {
+                guard !ordered.isEmpty else { return }
+                let next = min(ordered.count - 1, currentIdx + 1)
+                changeTourIndex = next
+                selectedFileID = ordered[next].id
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .disabled(currentIdx + 1 >= ordered.count)
+
+            Button("Exit") {
+                isChangeTourActive = false
+            }
+            .buttonStyle(.borderless)
+            .font(AppTypography.caption)
+            .foregroundStyle(theme.textSecondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(theme.accentSoft.opacity(0.65))
+    }
+
+    private func showUndoToast(_ message: String, undo: @escaping () -> Void) {
+        undoToastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.16)) {
+            undoToastMessage = message
+            undoToastAction = undo
+        }
+        undoToastTask = Task {
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            dismissUndoToast()
+        }
+    }
+
+    private func dismissUndoToast() {
+        undoToastTask?.cancel()
+        undoToastTask = nil
+        withAnimation(.easeIn(duration: 0.14)) {
+            undoToastMessage = nil
+            undoToastAction = nil
+        }
+    }
+
+    private func remapComments(against diff: FfiParsedDiff) {
+        guard !reviewComments.isEmpty else { return }
+        var updated = reviewComments
+        for file in diff.files {
+            let lines = file.hunks.flatMap { $0.lines.map(\.pairInput) }
+            updated = DiffReviewRemapper.remap(comments: updated, filePath: file.path, currentLines: lines)
+        }
+        if updated != reviewComments {
+            reviewComments = updated
+        }
     }
 }
 
@@ -1150,13 +1459,22 @@ private struct FileDiffView: View {
     let incomingFile: FfiDiffFile
     let viewStyle: DiffViewStyle
     let hideWhitespace: Bool
-    let comments: [DiffReviewComment]
-    let onAddComment: ((String, String) -> Void)?
-    let onRemoveComment: ((UUID) -> Void)?
+    let isGeneratedCollapsed: Bool
+    let onExpandGenerated: () -> Void
+    let comments: [DiffLineReviewComment]
+    let hunkDecisions: [Int: DiffHunkDecision]
+    let canComment: Bool
+    let onAddComment: (DiffLineReviewComment) -> Void
+    let onSendSingleComment: (DiffLineReviewComment) -> Void
+    let onRemoveComment: (UUID) -> Void
+    let onDecideHunk: (Int, DiffHunkDecision) -> Void
+
     @State private var review: DiffHunkReview
-    @State private var activeCommentHunkIndex: Int?
-    @State private var commentDraft = ""
-    @AccessibilityFocusState(for: .voiceOver) private var focusedHeading: DiffHunkLocation?
+    @State private var scrollToHunkIndex: Int?
+    @State private var scrollToken: UInt64 = 0
+    @State private var activeCommentRequest: DiffLineCommentRequest?
+    @State private var commentDraft: String = ""
+    @FocusState private var isCommentFieldFocused: Bool
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
@@ -1164,16 +1482,28 @@ private struct FileDiffView: View {
         file: FfiDiffFile,
         viewStyle: DiffViewStyle = .unified,
         hideWhitespace: Bool = false,
-        comments: [DiffReviewComment] = [],
-        onAddComment: ((String, String) -> Void)? = nil,
-        onRemoveComment: ((UUID) -> Void)? = nil
+        isGeneratedCollapsed: Bool = false,
+        onExpandGenerated: @escaping () -> Void = {},
+        comments: [DiffLineReviewComment] = [],
+        hunkDecisions: [Int: DiffHunkDecision] = [:],
+        canComment: Bool = false,
+        onAddComment: @escaping (DiffLineReviewComment) -> Void = { _ in },
+        onSendSingleComment: @escaping (DiffLineReviewComment) -> Void = { _ in },
+        onRemoveComment: @escaping (UUID) -> Void = { _ in },
+        onDecideHunk: @escaping (Int, DiffHunkDecision) -> Void = { _, _ in }
     ) {
         incomingFile = file
         self.viewStyle = viewStyle
         self.hideWhitespace = hideWhitespace
+        self.isGeneratedCollapsed = isGeneratedCollapsed
+        self.onExpandGenerated = onExpandGenerated
         self.comments = comments
+        self.hunkDecisions = hunkDecisions
+        self.canComment = canComment
         self.onAddComment = onAddComment
+        self.onSendSingleComment = onSendSingleComment
         self.onRemoveComment = onRemoveComment
+        self.onDecideHunk = onDecideHunk
         _review = State(initialValue: DiffHunkReview(file: file))
     }
 
@@ -1181,457 +1511,215 @@ private struct FileDiffView: View {
         let file = review.file
         let revision = review.revision
         let navigation = review.navigation
-        ScrollViewReader { reader in
-            VStack(spacing: 0) {
-                HStack {
-                    if let current = navigation.current {
-                        Text("Change \(current.index + 1) of \(file.hunks.count)")
-                            .monospacedDigit()
-                    } else {
-                        Text("No text changes")
-                    }
-                    Text(verbatim: file.path)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
+        let decidedCount = hunkDecisions.values.filter { $0 != .undecided }.count
+
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if let current = navigation.current {
+                    Text("Change \(current.index + 1) of \(file.hunks.count)")
+                        .monospacedDigit()
+                } else {
+                    Text("No text changes")
+                }
+                if decidedCount > 0 && !file.hunks.isEmpty {
+                    Text("· \(decidedCount)/\(file.hunks.count) reviewed")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(decidedCount == file.hunks.count ? theme.statusSuccessText : theme.textSecondary)
+                }
+                Text(verbatim: file.path)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                Spacer()
+                if canComment && !file.isBinary && !isGeneratedCollapsed {
+                    Text("Drag gutter to comment · Drag code + ⌘C to copy")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
                         .lineLimit(1)
-                        .truncationMode(.head)
-                    Spacer()
-                    Button {
-                        show(navigation.previous, revision: revision, using: reader)
-                    } label: {
-                        Label("Previous change", systemImage: "chevron.up")
-                    }
-                    .disabled(navigation.previous == nil)
-                    Button {
-                        show(navigation.next, revision: revision, using: reader)
-                    } label: {
-                        Label("Next change", systemImage: "chevron.down")
-                    }
-                    .disabled(navigation.next == nil)
                 }
-                .font(AppTypography.caption)
-                .controlSize(.small)
-                .padding(.horizontal, AppSpacing.md)
-                .padding(.vertical, 7)
-                .background(theme.bgHeader)
+                Button {
+                    jumpTo(navigation.previous, revision: revision)
+                } label: {
+                    Label("Previous change", systemImage: "chevron.up")
+                }
+                .disabled(navigation.previous == nil)
+                Button {
+                    jumpTo(navigation.next, revision: revision)
+                } label: {
+                    Label("Next change", systemImage: "chevron.down")
+                }
+                .disabled(navigation.next == nil)
+            }
+            .font(AppTypography.caption)
+            .controlSize(.small)
+            .padding(.horizontal, AppSpacing.md)
+            .padding(.vertical, 7)
+            .background(theme.bgHeader)
+            Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
+
+            if let req = activeCommentRequest {
+                inlineCommentComposer(req, file: file)
                 Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
+            }
 
-                ScrollView(viewStyle == .split ? [.vertical] : [.vertical, .horizontal]) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        if file.isBinary {
-                            Text("Binary file changed (\(file.path))")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .padding(16)
-                        } else {
-                            ForEach(Array(file.hunks.enumerated()), id: \.offset) { index, hunk in
-                                let location = DiffHunkLocation(file: file, index: index)
-                                let hunkComments = comments.filter { $0.hunkHeader == hunk.header }
-                                HStack(spacing: AppSpacing.sm) {
-                                    Text(hunk.header)
-                                        .font(AppTypography.monoCaption)
-                                        .foregroundStyle(navigation.current == location ? theme.accentText : theme.textSecondary)
-                                    Spacer(minLength: 8)
-                                    if onAddComment != nil {
-                                        Button {
-                                            if activeCommentHunkIndex == index {
-                                                activeCommentHunkIndex = nil
-                                                commentDraft = ""
-                                            } else {
-                                                activeCommentHunkIndex = index
-                                                commentDraft = ""
-                                            }
-                                        } label: {
-                                            Label("Comment", systemImage: "plus.bubble")
-                                                .font(AppTypography.captionMedium)
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .foregroundStyle(theme.accentText)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, AppSpacing.md)
-                                .padding(.vertical, 5)
-                                .background(navigation.current == location ? theme.accentSoft : theme.surface)
-                                .overlay(alignment: .top) {
-                                    Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
-                                }
-                                .overlay(alignment: .bottom) {
-                                    Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
-                                }
-                                .accessibilityLabel(Text(verbatim: location.heading(total: file.hunks.count, header: hunk.header)))
-                                .accessibilityAddTraits(.isHeader)
-                                .accessibilityFocused($focusedHeading, equals: location)
-                                .id(location)
-                                .onChange(of: review.pendingFocus, initial: true) { _, pending in
-                                    if pending == location, review.takeFocus(for: location, revision: revision) {
-                                        focusedHeading = location
-                                    }
-                                }
-
-                                if !hunkComments.isEmpty {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        ForEach(hunkComments) { item in
-                                            HStack(alignment: .top, spacing: 8) {
-                                                Image(systemName: "text.bubble")
-                                                    .font(.system(size: 11))
-                                                    .foregroundStyle(Color.accentColor)
-                                                    .padding(.top, 2)
-                                                Text(item.body)
-                                                    .font(.system(size: 12))
-                                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                                if let onRemoveComment {
-                                                    Button {
-                                                        onRemoveComment(item.id)
-                                                    } label: {
-                                                        Image(systemName: "xmark")
-                                                            .font(.system(size: 10, weight: .semibold))
-                                                            .foregroundStyle(.secondary)
-                                                    }
-                                                    .buttonStyle(.plain)
-                                                }
-                                            }
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                    .fill(Color.accentColor.opacity(0.08))
-                                            )
-                                        }
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                }
-
-                                if activeCommentHunkIndex == index, let onAddComment {
-                                    HStack(spacing: 8) {
-                                        TextField("Add review comment for this hunk…", text: $commentDraft)
-                                            .textFieldStyle(.roundedBorder)
-                                            .font(.system(size: 12))
-                                            .onSubmit {
-                                                let trimmed = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                                guard !trimmed.isEmpty else { return }
-                                                onAddComment(hunk.header, trimmed)
-                                                commentDraft = ""
-                                                activeCommentHunkIndex = nil
-                                            }
-                                        Button("Add") {
-                                            let trimmed = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                            guard !trimmed.isEmpty else { return }
-                                            onAddComment(hunk.header, trimmed)
-                                            commentDraft = ""
-                                            activeCommentHunkIndex = nil
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
-                                        .disabled(commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                                        Button("Cancel") {
-                                            activeCommentHunkIndex = nil
-                                            commentDraft = ""
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .controlSize(.small)
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(Color.secondary.opacity(0.06))
-                                }
-
-                                if viewStyle == .split {
-                                    SplitDiffHunkLinesView(
-                                        hunk: hunk,
-                                        language: FileTypeStyle.forPath(file.path).language,
-                                        hideWhitespace: hideWhitespace
-                                    )
-                                } else {
-                                    DiffHunkLinesView(
-                                        hunk: hunk,
-                                        language: FileTypeStyle.forPath(file.path).language,
-                                        hideWhitespace: hideWhitespace
-                                    )
-                                }
-                            }
-                        }
+            if file.isBinary {
+                ContentUnavailableView(
+                    "Binary File Changed",
+                    systemImage: "doc.zipper",
+                    description: Text(file.path)
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if isGeneratedCollapsed {
+                VStack(spacing: 10) {
+                    Image(systemName: "doc.badge.gearshape")
+                        .font(.system(size: 24))
+                        .foregroundStyle(theme.textSecondary)
+                    Text("Generated or Lockfile Diff Collapsed")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                    Text("\(file.path) (+\(file.additions) / -\(file.deletions)) is collapsed by default to keep review focused.")
+                        .font(AppTypography.callout)
+                        .foregroundStyle(theme.textSecondary)
+                        .multilineTextAlignment(.center)
+                    Button("Show Full Diff") {
+                        onExpandGenerated()
                     }
-                    .textSelection(.enabled)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 }
-                .id(revision)
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                CoreTextDiffCanvasView(
+                    file: file,
+                    language: FileTypeStyle.forPath(file.path).language,
+                    viewStyle: viewStyle,
+                    hideWhitespace: hideWhitespace,
+                    colorScheme: colorScheme,
+                    comments: comments,
+                    hunkDecisions: hunkDecisions,
+                    currentHunkIndex: navigation.current?.index,
+                    scrollToHunkIndex: scrollToHunkIndex,
+                    scrollToken: scrollToken,
+                    canComment: canComment,
+                    onRequestComment: { request in
+                        activeCommentRequest = request
+                        commentDraft = ""
+                        DispatchQueue.main.async { isCommentFieldFocused = true }
+                    },
+                    onRemoveComment: onRemoveComment,
+                    onDecideHunk: { hunkIdx, decision in
+                        onDecideHunk(hunkIdx, decision)
+                        // Auto-advance to the next undecided hunk after Keep/Reject.
+                        var simulated = hunkDecisions
+                        let prev = simulated[hunkIdx] ?? .undecided
+                        simulated[hunkIdx] = (prev == decision) ? .undecided : decision
+                        if simulated[hunkIdx] != .undecided,
+                           let nextIdx = DiffHunkDecisionNavigator.nextUndecidedIndex(
+                            after: hunkIdx,
+                            totalHunks: file.hunks.count,
+                            decisions: simulated
+                           ),
+                           file.hunks.indices.contains(nextIdx) {
+                            jumpTo(DiffHunkLocation(file: file, index: nextIdx), revision: revision)
+                        }
+                    },
+                    onSelectHunk: { hunkIdx in
+                        guard file.hunks.indices.contains(hunkIdx) else { return }
+                        _ = review.show(DiffHunkLocation(file: file, index: hunkIdx), revision: revision)
+                    }
+                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .onChange(of: incomingFile) { _, updated in
             review.accept(updated)
-            focusedHeading = nil
         }
     }
 
-    private func show(_ target: DiffHunkLocation?, revision: UInt64, using reader: ScrollViewProxy) {
-        guard let target, review.show(target, revision: revision) else { return }
-        reader.scrollTo(target, anchor: .topLeading)
-    }
-}
+    private func inlineCommentComposer(_ req: DiffLineCommentRequest, file: FfiDiffFile) -> some View {
+        let previewComment = DiffLineReviewComment(
+            filePath: file.path,
+            side: req.side,
+            startLine: req.startLine,
+            endLine: req.endLine,
+            hunkHeader: req.hunkHeader,
+            quotedCode: req.quotedCode,
+            body: commentDraft
+        )
+        let trimmed = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
 
-private struct DiffHunkTaskKey: Equatable {
-    let count: Int
-    let digest: Int
-    let language: String?
-    let isDark: Bool
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "text.bubble.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.accent)
+                Text("Comment on \(previewComment.locationLabel)")
+                    .font(AppTypography.captionMedium)
+                    .foregroundStyle(theme.textPrimary)
+                if !req.quotedCode.isEmpty {
+                    Text(req.quotedCode.split(separator: "\n").first.map(String.init) ?? "")
+                        .font(AppTypography.monoCaption)
+                        .foregroundStyle(theme.textTertiary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button {
+                    activeCommentRequest = nil
+                    commentDraft = ""
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
 
-    init(lines: [FfiDiffLine], language: String?, isDark: Bool) {
-        var hasher = Hasher()
-        hasher.combine(lines.count)
-        for line in lines {
-            hasher.combine(line.text)
-        }
-        self.count = lines.count
-        self.digest = hasher.finalize()
-        self.language = language
-        self.isDark = isDark
-    }
-}
-
-private struct DiffHunkLinesView: View {
-    let hunk: FfiDiffHunk
-    let language: String?
-    let hideWhitespace: Bool
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var highlightedLines: [AttributedString]?
-    @State private var expandedLargeHunk = false
-
-    private static let initialLineCap = 450
-
-    private var taskKey: DiffHunkTaskKey {
-        DiffHunkTaskKey(lines: hunk.lines, language: language, isDark: colorScheme == .dark)
-    }
-
-    private var mutedIndices: Set<Int> {
-        guard hideWhitespace else { return [] }
-        return DiffSplitPairer.whitespaceMutedUnifiedIndices(hunk.lines.map(\.pairInput))
-    }
-
-    var body: some View {
-        let total = hunk.lines.count
-        let visibleCount = (expandedLargeHunk || total <= Self.initialLineCap) ? total : Self.initialLineCap
-        let muted = mutedIndices
-        LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(0..<visibleCount, id: \.self) { index in
-                let line = hunk.lines[index]
-                let preHighlighted: AttributedString? = {
-                    if let lines = highlightedLines, index < lines.count {
-                        return lines[index]
+            HStack(spacing: 8) {
+                TextField("Write review feedback… (↩ Add to Batch · ⌘↩ Send Now)", text: $commentDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+                    .focused($isCommentFieldFocused)
+                    .onSubmit {
+                        guard !trimmed.isEmpty else { return }
+                        onAddComment(previewComment)
+                        activeCommentRequest = nil
+                        commentDraft = ""
                     }
-                    return CodeSyntaxHighlighter.cachedHighlight(
-                        line.text,
-                        language: language,
-                        colorScheme: colorScheme
-                    )
-                }()
-                DiffLineRowView(
-                    line: line,
-                    highlightedText: preHighlighted,
-                    isWhitespaceMuted: muted.contains(index)
-                )
-            }
-            if visibleCount < total {
-                Button("Show remaining \(total - visibleCount) lines…") {
-                    expandedLargeHunk = true
+
+                Button("Add to Batch") {
+                    guard !trimmed.isEmpty else { return }
+                    onAddComment(previewComment)
+                    activeCommentRequest = nil
+                    commentDraft = ""
                 }
-                .buttonStyle(.borderless)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Color.accentColor)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-            }
-        }
-        .task(id: taskKey) {
-            let texts = hunk.lines.prefix(expandedLargeHunk ? hunk.lines.count : Self.initialLineCap).map(\.text)
-            let lang = language
-            let scheme = colorScheme
-            let computed = await Task.detached(priority: .userInitiated) {
-                texts.map { CodeSyntaxHighlighter.highlight($0, language: lang, colorScheme: scheme) }
-            }.value
-            guard !Task.isCancelled else { return }
-            highlightedLines = computed
-        }
-    }
-}
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(trimmed.isEmpty)
 
-private struct SplitDiffHunkLinesView: View {
-    let hunk: FfiDiffHunk
-    let language: String?
-    let hideWhitespace: Bool
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var highlightedLines: [AttributedString]?
-    @State private var expandedLargeHunk = false
-
-    private static let initialRowCap = 350
-
-    private var taskKey: DiffHunkTaskKey {
-        DiffHunkTaskKey(lines: hunk.lines, language: language, isDark: colorScheme == .dark)
-    }
-
-    var body: some View {
-        let pairedRows = DiffSplitPairer.pair(hunk.lines.map(\.pairInput), hideWhitespace: hideWhitespace)
-        let visibleCount = (expandedLargeHunk || pairedRows.count <= Self.initialRowCap) ? pairedRows.count : Self.initialRowCap
-        LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(0..<visibleCount, id: \.self) { idx in
-                let row = pairedRows[idx]
-                HStack(spacing: 0) {
-                    splitCellView(row.left, sidePrefix: row.left.kind == .removed ? "-" : " ")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Divider().opacity(0.5)
-                    splitCellView(row.right, sidePrefix: row.right.kind == .added ? "+" : " ")
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    guard !trimmed.isEmpty else { return }
+                    onSendSingleComment(previewComment)
+                    activeCommentRequest = nil
+                    commentDraft = ""
+                } label: {
+                    Label("Send Now", systemImage: "paperplane.fill")
                 }
-            }
-            if visibleCount < pairedRows.count {
-                Button("Show remaining \(pairedRows.count - visibleCount) split rows…") {
-                    expandedLargeHunk = true
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Color.accentColor)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(trimmed.isEmpty)
             }
         }
-        .task(id: taskKey) {
-            let texts = hunk.lines.prefix(expandedLargeHunk ? hunk.lines.count : Self.initialRowCap * 2).map(\.text)
-            let lang = language
-            let scheme = colorScheme
-            let computed = await Task.detached(priority: .userInitiated) {
-                texts.map { CodeSyntaxHighlighter.highlight($0, language: lang, colorScheme: scheme) }
-            }.value
-            guard !Task.isCancelled else { return }
-            highlightedLines = computed
-        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(theme.accentSoft.opacity(0.45))
     }
 
-    private func highlighted(for cell: DiffSplitCell) -> AttributedString? {
-        guard cell.kind != .empty else { return nil }
-        if let src = cell.sourceIndex, let lines = highlightedLines, src < lines.count {
-            return lines[src]
-        }
-        return CodeSyntaxHighlighter.cachedHighlight(cell.text, language: language, colorScheme: colorScheme)
-    }
-
-    @ViewBuilder
-    private func splitCellView(_ cell: DiffSplitCell, sidePrefix: String) -> some View {
-        let theme = AppTheme(scheme: colorScheme)
-        let bg: Color = {
-            switch cell.kind {
-            case .added: return theme.statusSuccess.opacity(colorScheme == .dark ? 0.13 : 0.10)
-            case .removed: return theme.statusDanger.opacity(colorScheme == .dark ? 0.13 : 0.10)
-            case .empty: return theme.surface.opacity(0.6)
-            case .context, .whitespaceMuted: return .clear
-            }
-        }()
-        let prefixColor: Color = {
-            switch cell.kind {
-            case .added: return theme.statusSuccessText
-            case .removed: return theme.statusDangerText
-            case .context, .whitespaceMuted, .empty: return theme.textSecondary
-            }
-        }()
-        let lineNumColor: Color = {
-            switch cell.kind {
-            case .added: return theme.statusSuccessText
-            case .removed: return theme.statusDangerText
-            case .context, .whitespaceMuted, .empty: return theme.textSecondary
-            }
-        }()
-        HStack(alignment: .top, spacing: 6) {
-            Text(cell.lineNumber.map(String.init) ?? "")
-                .frame(width: 36, alignment: .trailing)
-                .foregroundStyle(lineNumColor)
-                .monospacedDigit()
-                .accessibilityHidden(true)
-            Text(sidePrefix)
-                .foregroundStyle(prefixColor)
-                .accessibilityHidden(true)
-            Group {
-                if let attr = highlighted(for: cell) {
-                    Text(attr)
-                } else {
-                    Text(verbatim: cell.text)
-                }
-            }
-            .opacity(cell.kind == .whitespaceMuted ? 0.55 : 1.0)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .font(.system(size: 11.5, design: .monospaced))
-        .padding(.horizontal, 8)
-        .padding(.vertical, 2)
-        .background(bg)
-    }
-}
-
-private struct DiffLineRowView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let line: FfiDiffLine
-    let highlightedText: AttributedString?
-    var isWhitespaceMuted: Bool = false
-
-    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(line.oldLine.map(String.init) ?? "")
-                .frame(width: 40, alignment: .trailing)
-                .foregroundStyle(prefixColor)
-                .monospacedDigit()
-                .accessibilityHidden(true)
-            Text(line.newLine.map(String.init) ?? "")
-                .frame(width: 40, alignment: .trailing)
-                .foregroundStyle(prefixColor)
-                .monospacedDigit()
-                .accessibilityHidden(true)
-            Text(prefix)
-                .foregroundStyle(prefixColor)
-                .accessibilityHidden(true)
-            Group {
-                if let highlightedText {
-                    Text(highlightedText)
-                } else {
-                    Text(verbatim: line.text)
-                }
-            }
-            .opacity(isWhitespaceMuted ? 0.55 : 1.0)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityLabel(Text(verbatim: line.spokenDescription))
-        }
-        .font(.system(size: 12, design: .monospaced))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 2)
-        .background(background)
-    }
-
-    private var prefix: String {
-        if isWhitespaceMuted { return "·" }
-        switch line.kind {
-        case .added: return "+"
-        case .removed: return "-"
-        case .context: return " "
-        }
-    }
-
-    private var prefixColor: Color {
-        if isWhitespaceMuted { return theme.textSecondary }
-        switch line.kind {
-        case .added: return theme.statusSuccessText
-        case .removed: return theme.statusDangerText
-        case .context: return theme.textSecondary
-        }
-    }
-
-    private var background: Color {
-        if isWhitespaceMuted { return .clear }
-        switch line.kind {
-        case .added: return theme.statusSuccess.opacity(colorScheme == .dark ? 0.13 : 0.10)
-        case .removed: return theme.statusDanger.opacity(colorScheme == .dark ? 0.13 : 0.10)
-        case .context: return .clear
-        }
+    private func jumpTo(_ target: DiffHunkLocation?, revision: UInt64) {
+        guard let target, review.show(target, revision: revision) else { return }
+        scrollToHunkIndex = target.index
+        scrollToken &+= 1
     }
 }

@@ -186,4 +186,98 @@ expect(
     "custom non-default instance must remain visible"
 )
 
-print("ProviderSetup slug validation, mutation payloads, auth/install decoding, and visibility checks passed.")
+// 7. Provider auth expiry detection & signature-scoped dismissals (Web/Mobile #468/#476 parity)
+expect(
+    ProviderAuthExpiryDetector.isAuthExpiredMessage("Your refresh_token was revoked; please sign in again."),
+    "revoked refresh_token must trigger auth expiry"
+)
+expect(
+    ProviderAuthExpiryDetector.isAuthExpiredMessage("OAuth token has expired (invalid_grant)"),
+    "OAuth token expired / invalid_grant must trigger auth expiry"
+)
+expect(
+    ProviderAuthExpiryDetector.isAuthExpiredMessage("HTTP 401 Unauthorized from upstream provider"),
+    "HTTP 401 Unauthorized must trigger auth expiry"
+)
+expect(
+    ProviderAuthExpiryDetector.isAuthExpiredMessage("Unauthorized: session expired"),
+    "plain unauthorized without usage/quota context must trigger auth expiry"
+)
+expect(
+    !ProviderAuthExpiryDetector.isAuthExpiredMessage("HTTP 429 Too Many Requests: token expired retry"),
+    "429 rate-limit must not trigger auth expiry"
+)
+expect(
+    !ProviderAuthExpiryDetector.isAuthExpiredMessage("HTTP 502 Bad Gateway while checking auth"),
+    "502 gateway error must not trigger auth expiry"
+)
+expect(
+    !ProviderAuthExpiryDetector.isAuthExpiredMessage("HTTP 403 Forbidden: organization policy blocked"),
+    "403 forbidden must not trigger auth expiry"
+)
+expect(
+    !ProviderAuthExpiryDetector.isAuthExpiredMessage("Unauthorized to read billing usage quota for this plan"),
+    "unauthorized in usage/quota/billing/plan context must not trigger auth expiry"
+)
+expect(
+    ProviderAuthExpiryDetector.expiryDetail(
+        enabled: true,
+        installed: true,
+        authStatus: "authenticated",
+        statusMessage: "authentication_error: access token expired",
+        usageUnavailableMessage: nil
+    ) == "authentication_error: access token expired",
+    "provider statusMessage expiry must be detected even when authStatus has not flipped yet"
+)
+expect(
+    ProviderAuthExpiryDetector.expiryDetail(
+        enabled: true,
+        installed: true,
+        authStatus: "unauthenticated",
+        statusMessage: nil,
+        usageUnavailableMessage: "HTTP 401 Unauthorized"
+    ) == "HTTP 401 Unauthorized",
+    "unauthenticated provider with 401 usageUnavailableMessage must trigger reauth"
+)
+expect(
+    ProviderAuthExpiryDetector.expiryDetail(
+        enabled: true,
+        installed: true,
+        authStatus: "authenticated",
+        statusMessage: nil,
+        usageUnavailableMessage: "HTTP 401 Unauthorized"
+    ) == nil,
+    "authenticated provider with usage-only 401 must NOT trigger reauth"
+)
+expect(
+    ProviderAuthExpiryDetector.expiryDetail(
+        enabled: false,
+        installed: true,
+        authStatus: "unauthenticated",
+        statusMessage: "invalid_grant",
+        usageUnavailableMessage: nil
+    ) == nil,
+    "disabled provider must never trigger reauth banner"
+)
+expect(
+    ProviderAuthExpiryDetector.expiryDetail(
+        enabled: true,
+        installed: true,
+        authStatus: "authenticated",
+        statusMessage: nil,
+        usageUnavailableMessage: nil,
+        paneError: "Session expired; please re-authenticate"
+    ) == "Session expired; please re-authenticate",
+    "active paneError with session expired must trigger reauth"
+)
+
+var dismissals = ProviderAuthExpiryDismissals()
+let sig1 = ProviderAuthExpiryDetector.failureSignature(authStatus: "unauthenticated", detail: "invalid_grant")
+let sig2 = ProviderAuthExpiryDetector.failureSignature(authStatus: "unauthenticated", detail: "HTTP 401 Unauthorized")
+expect(!dismissals.isDismissed(environmentId: "env-1", threadId: "t-1", instanceId: "codex", signature: sig1), "fresh signature must not be dismissed")
+dismissals.dismiss(environmentId: "env-1", threadId: "t-1", instanceId: "codex", signature: sig1)
+expect(dismissals.isDismissed(environmentId: "env-1", threadId: "t-1", instanceId: "codex", signature: sig1), "dismissed signature must stay dismissed")
+expect(!dismissals.isDismissed(environmentId: "env-1", threadId: "t-1", instanceId: "codex", signature: sig2), "new failure signature must reappear")
+expect(!dismissals.isDismissed(environmentId: "env-1", threadId: "t-2", instanceId: "codex", signature: sig1), "dismissal must be scoped per thread")
+
+print("ProviderSetup slug validation, mutation payloads, auth/install decoding, visibility, and auth expiry checks passed.")

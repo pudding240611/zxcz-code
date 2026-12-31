@@ -2,6 +2,8 @@ import Foundation
 
 private struct Row: Identifiable, Equatable {
     let id: String
+    var title: String = ""
+    var projectTitle: String? = nil
 }
 
 private enum Failure: LocalizedError {
@@ -117,5 +119,34 @@ private enum Failure: LocalizedError {
     precondition(newA.rows == [Row(id: "new")] && newA.error == nil)
 }
 
+private func checkArchiveFilter() {
+    let rows = [
+        Row(id: "1", title: "审计 #209: A+ 远程 Git 适配器与任务桥", projectTitle: "zxcz Code"),
+        Row(id: "2", title: "减配 B+C1: Connect 默认值与 provider 策略", projectTitle: "zxcz Code"),
+        Row(id: "3", title: "Fix daemon reconnect backoff", projectTitle: "zxcz-runner"),
+        Row(id: "4", title: "Scratch draft", projectTitle: nil),
+    ]
+
+    precondition(ThreadArchiveFilter.availableProjects(in: rows, projectTitle: \.projectTitle) == ["zxcz Code", "zxcz-runner"])
+
+    // Multi-token search matches across title + project case-insensitively.
+    let multi = ThreadArchiveFilter.filter(rows, query: "  zxcz  git  ", projectFilter: nil, title: \.title, projectTitle: \.projectTitle)
+    precondition(multi.map(\.id) == ["1"])
+
+    // Project filter narrows scope independently of query.
+    let byProject = ThreadArchiveFilter.filter(rows, query: "", projectFilter: "zxcz-runner", title: \.title, projectTitle: \.projectTitle)
+    precondition(byProject.map(\.id) == ["3"])
+
+    // Combining project filter and query intersects both.
+    let combined = ThreadArchiveFilter.filter(rows, query: "209", projectFilter: "zxcz-runner", title: \.title, projectTitle: \.projectTitle)
+    precondition(combined.isEmpty)
+
+    // Empty query + nil project preserves all rows in original order.
+    let all = ThreadArchiveFilter.filter(rows, query: "   ", projectFilter: nil, title: \.title, projectTitle: \.projectTitle)
+    precondition(all.map(\.id) == ["1", "2", "3", "4"])
+}
+
 await checkRecovery()
 await checkDiscardedVisits()
+checkArchiveFilter()
+print("ThreadArchiveBrowser tests (recovery, discarded visits, search/project filter) passed.")

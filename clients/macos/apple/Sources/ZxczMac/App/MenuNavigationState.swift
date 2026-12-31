@@ -118,6 +118,8 @@ enum ZxczMenuShortcutCatalog {
 
         // Go menu
         .init(id: "go.quickSwitcher", menu: "Go", title: "Quick Switcher (Search Threads)…", key: "p", modifiers: [.command], serverCommand: "filePicker.toggle"),
+        .init(id: "go.nextAttention", menu: "Go", title: "Next Thread Needing Attention", key: "tab", modifiers: [.control]),
+        .init(id: "go.previousAttention", menu: "Go", title: "Previous Thread Needing Attention", key: "tab", modifiers: [.control, .shift]),
         .init(id: "go.back", menu: "Go", title: "Back", key: "[", modifiers: [.command], serverCommand: "navigation.back"),
         .init(id: "go.forward", menu: "Go", title: "Forward", key: "]", modifiers: [.command], serverCommand: "navigation.forward"),
         .init(id: "go.previousThread", menu: "Go", title: "Previous Thread", key: "[", modifiers: [.command, .shift], serverCommand: "thread.previous"),
@@ -440,6 +442,49 @@ enum ThreadSidebarNavigation {
         let step = direction > 0 ? 1 : -1
         let nextIndex = (idx + step + orderedThreadIds.count) % orderedThreadIds.count
         return orderedThreadIds[nextIndex]
+    }
+}
+
+/// Urgency-ranked attention triage queue (`⌃Tab` / `⌃⇧Tab`) with return-stack memory.
+enum AttentionTriageQueue {
+    struct Candidate: Equatable, Sendable {
+        let threadId: String
+        let hasDanger: Bool
+        let hasPendingRequest: Bool
+        let updatedAt: String
+    }
+
+    static func rankedThreadIds(from candidates: [Candidate]) -> [String] {
+        candidates
+            .filter { $0.hasDanger || $0.hasPendingRequest }
+            .sorted { a, b in
+                if a.hasDanger != b.hasDanger { return a.hasDanger && !b.hasDanger }
+                // Oldest waiting first (FIFO urgency) so no blocked agent starves.
+                if a.updatedAt != b.updatedAt { return a.updatedAt < b.updatedAt }
+                return a.threadId < b.threadId
+            }
+            .map(\.threadId)
+    }
+
+    static func nextTarget(
+        currentThreadId: String?,
+        rankedIds: [String],
+        direction: Int,
+        returnThreadId: inout String?
+    ) -> String? {
+        if rankedIds.isEmpty {
+            let target = returnThreadId
+            returnThreadId = nil
+            return target != currentThreadId ? target : nil
+        }
+        if let current = currentThreadId, !rankedIds.contains(current) {
+            returnThreadId = current
+        }
+        return ThreadSidebarNavigation.adjacentThreadId(
+            from: currentThreadId,
+            direction: direction,
+            orderedThreadIds: rankedIds
+        )
     }
 }
 

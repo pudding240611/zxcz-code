@@ -1002,6 +1002,22 @@ pub fn queue_resume_command(thread_id: &str) -> Value {
     thread_simple_command("queue.resume", thread_id)
 }
 
+pub fn checkpoint_rollback_command(
+    thread_id: &str,
+    scope_id: &str,
+    checkpoint_id: &str,
+    restore_files: bool,
+) -> Value {
+    serde_json::json!({
+        "type": "checkpoint.rollback",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "scopeId": scope_id,
+        "checkpointId": checkpoint_id,
+        "restoreFiles": restore_files,
+    })
+}
+
 pub fn thread_visit_command(thread_id: &str) -> Value {
     let visited_at = utc_iso_now();
     serde_json::json!({

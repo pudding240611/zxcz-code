@@ -1,4 +1,31 @@
+import AppKit
 import SwiftUI
+
+extension ThemeRGB {
+    var swiftUIColor: Color { Color(hex: hex) }
+    var nsColor: NSColor {
+        NSColor(srgbRed: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1.0)
+    }
+}
+
+extension ThemeSyntaxPalette {
+    var asHighlighterPalette: CodeSyntaxHighlighter.CustomPalette {
+        CodeSyntaxHighlighter.CustomPalette(
+            plain: plain.hex,
+            keyword: keyword.hex,
+            string: string.hex,
+            comment: comment.hex,
+            number: number.hex,
+            type: type.hex,
+            function: function.hex,
+            property: property.hex,
+            flag: flag.hex,
+            diffAdd: diffAdd.hex,
+            diffRemove: diffRemove.hex,
+            diffHunk: diffHunk.hex
+        )
+    }
+}
 
 // MARK: - Design Tokens
 
@@ -45,222 +72,166 @@ enum AppTypography {
 /// Tuned for calm, high-contrast hierarchy inspired by Linear, Zed, Raycast, and Apple HIG.
 struct AppTheme {
     let scheme: ColorScheme
+    let palette: ThemeVariantPalette
+
+    @MainActor
+    init(scheme: ColorScheme) {
+        self.scheme = scheme
+        self.palette = MacPreferences.shared.activePalette(isDark: scheme == .dark)
+    }
+
+    nonisolated init(scheme: ColorScheme, palette: ThemeVariantPalette) {
+        self.scheme = scheme
+        self.palette = palette
+    }
 
     // MARK: Surface Scale
 
     /// Outer frameless window shell behind the sidebar and inset floating canvas.
-    var bgShell: Color {
-        scheme == .dark ? Color(hex: 0x0B0C0F) : Color(hex: 0xEBECEF)
-    }
+    var bgShell: Color { palette.bgShell.swiftUIColor }
 
     /// Sidebar seamlessly blends into the outer shell.
-    var bgSidebar: Color {
-        bgShell
-    }
+    var bgSidebar: Color { bgShell }
 
     /// Main inset rounded workspace canvas.
-    var canvas: Color {
-        scheme == .dark ? Color(hex: 0x131418) : Color(hex: 0xFFFFFF)
-    }
+    var canvas: Color { palette.canvas.swiftUIColor }
 
     /// Alias preserved for existing call sites.
     var bgApp: Color { canvas }
 
-    /// Seamless canvas header matching the inset canvas surface.
-    var bgHeader: Color { canvas }
+    /// Unified workbench header chrome matching the sidebar shell (`#181818` in VS Code Dark Modern).
+    var bgHeader: Color { bgShell }
 
     /// Primary card, composer, and panel surface.
-    var surface: Color {
-        scheme == .dark ? Color(hex: 0x1A1B20) : Color(hex: 0xF7F8FA)
-    }
+    var surface: Color { palette.surface.swiftUIColor }
 
     /// Alias preserved for existing call sites.
     var bgSurface: Color { surface }
 
     /// Elevated floating surfaces (popovers, command palette, active segmented tab, floating cards).
-    var elevated: Color {
-        scheme == .dark ? Color(hex: 0x22242B) : Color(hex: 0xFFFFFF)
-    }
+    var elevated: Color { palette.elevated.swiftUIColor }
 
     /// Subtle interactive hover fill.
     var hover: Color {
-        scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.04)
+        scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.04)
     }
 
     /// Active selection pill fill for sidebar rows and list items.
     var selected: Color {
-        scheme == .dark ? Color.white.opacity(0.115) : Color.black.opacity(0.095)
+        scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.085)
     }
 
     /// Crisp border around selected pills to separate them clearly from hover fills.
     var selectedBorder: Color {
-        scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.10)
+        scheme == .dark ? Color.white.opacity(0.095) : Color.black.opacity(0.095)
     }
 
     /// Stronger selection fill for prominent active controls.
-    var selectedStrong: Color {
-        scheme == .dark ? Color(hex: 0x282A33) : Color(hex: 0xE6E8EE)
-    }
+    var selectedStrong: Color { palette.selectedStrong.swiftUIColor }
 
     /// Subtle pill fill and secondary control fill (preserved alias).
-    var bgSubtle: Color {
-        scheme == .dark ? Color(hex: 0x202229) : Color(hex: 0xECEEF2)
-    }
+    var bgSubtle: Color { palette.bgSubtle.swiftUIColor }
 
-    var bgCodeBlock: Color {
-        scheme == .dark ? Color(hex: 0x0F1014) : Color(hex: 0xF6F7F9)
-    }
+    var bgCodeBlock: Color { palette.bgCodeBlock.swiftUIColor }
 
-    var bgCodeHeader: Color {
-        scheme == .dark ? Color(hex: 0x17181E) : Color(hex: 0xEDEFF3)
-    }
+    var bgCodeHeader: Color { palette.bgCodeHeader.swiftUIColor }
 
-    // MARK: Border Scale
+    // MARK: Border Scale (Crisp VS Code Modern 1px structural geometry)
 
-    /// Crisp 1px hairline border around the inset floating canvas.
+    /// Crisp 1px hairline border around structural splits.
     var canvasBorder: Color {
-        scheme == .dark ? Color.white.opacity(0.085) : Color.black.opacity(0.085)
+        scheme == .dark ? Color.white.opacity(0.095) : Color.black.opacity(0.10)
     }
 
-    /// Ultra-subtle hairline divider for headers, toolbars, and quiet separation.
+    /// Crisp hairline divider for headers, sidebar split, and status bar (`#2B2B2B` on `#181818`).
     var hairlineBorder: Color {
-        scheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.06)
+        scheme == .dark ? Color.white.opacity(0.085) : Color.black.opacity(0.095)
     }
 
-    /// Standard subtle border for cards, pills, and inputs.
+    /// Standard crisp border for cards, code blocks, and inputs.
     var subtleBorder: Color {
-        scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08)
+        scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.105)
     }
 
     /// Stronger border for hovered/focused controls and elevated popovers.
     var strongBorder: Color {
-        scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.14)
+        scheme == .dark ? Color.white.opacity(0.20) : Color.black.opacity(0.18)
     }
 
     /// Preserved aliases for existing call sites.
     var borderSubtle: Color { hairlineBorder }
     var borderDefault: Color {
-        scheme == .dark ? Color.white.opacity(0.115) : Color.black.opacity(0.105)
+        scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.13)
     }
 
     // MARK: Semantic Text Colors
 
-    var textPrimary: Color {
-        scheme == .dark ? Color(hex: 0xF2F3F5) : Color(hex: 0x141518)
-    }
+    /// Headings and emphasized labels.
+    var textEmphasis: Color { palette.textEmphasis.swiftUIColor }
 
-    var textSecondary: Color {
-        scheme == .dark ? Color(hex: 0xA1A6B3) : Color(hex: 0x555B66)
-    }
+    /// Primary UI chrome labels.
+    var textPrimary: Color { palette.textPrimary.swiftUIColor }
 
-    var textTertiary: Color {
-        scheme == .dark ? Color(hex: 0x6F7585) : Color(hex: 0x7E8594)
-    }
+    /// Long-form body prose.
+    var textBody: Color { palette.textBody.swiftUIColor }
 
-    var textQuaternary: Color {
-        scheme == .dark ? Color(hex: 0x4E5361) : Color(hex: 0xA2A8B5)
-    }
+    var textSecondary: Color { palette.textSecondary.swiftUIColor }
+
+    var textTertiary: Color { palette.textTertiary.swiftUIColor }
+
+    var textQuaternary: Color { palette.textQuaternary.swiftUIColor }
 
     // MARK: Accent & Semantic Status Colors
 
     /// Signature warm orange accent for primary actions and attention badges.
-    static let foxAccent = Color(hex: 0xF97316)
+    static let foxAccent = Color(hex: 0xE88352)
 
-    @MainActor
-    var accent: Color {
-        MacPreferences.shared.accentPreset.color(for: scheme)
-    }
+    var accent: Color { palette.accent.swiftUIColor }
 
-    @MainActor
     var accentSoft: Color {
         accent.opacity(scheme == .dark ? 0.14 : 0.11)
     }
 
-    @MainActor
     var accentBorder: Color {
         accent.opacity(scheme == .dark ? 0.34 : 0.28)
     }
 
-    /// High-contrast (>= 4.5:1 WCAG AA) accent foreground for text/labels on `accentSoft` pills across all 5 presets.
-    @MainActor
-    var accentText: Color {
-        switch MacPreferences.shared.accentPreset {
-        case .fox:     scheme == .dark ? Color(hex: 0xFDBA74) : Color(hex: 0x9A3412)
-        case .blue:    scheme == .dark ? Color(hex: 0x93C5FD) : Color(hex: 0x1D4ED8)
-        case .emerald: scheme == .dark ? Color(hex: 0x6EE7B7) : Color(hex: 0x166534)
-        case .violet:  scheme == .dark ? Color(hex: 0xDDD6FE) : Color(hex: 0x5B21B6)
-        case .rose:    scheme == .dark ? Color(hex: 0xFDA4AF) : Color(hex: 0x9F1239)
-        }
-    }
+    /// High-contrast (>= 4.5:1 WCAG AA) accent foreground for text/labels on `accentSoft` pills.
+    var accentText: Color { palette.accentText.swiftUIColor }
 
-    /// High-contrast solid fill for primary CTA pills/buttons paired with `accentOnSolid` (>= 5.0:1 across all 5 presets).
-    @MainActor
+    /// High-contrast solid fill for primary CTA pills/buttons paired with `accentOnSolid`.
     var accentSolidFill: Color {
         if scheme == .dark { return accent }
-        switch MacPreferences.shared.accentPreset {
-        case .fox:     return Color(hex: 0xC2410C)
-        case .blue:    return Color(hex: 0x1D4ED8)
-        case .emerald: return Color(hex: 0x15803D)
-        case .violet:  return Color(hex: 0x6D28D9)
-        case .rose:    return Color(hex: 0xBE123C)
-        }
+        return palette.accent.mixed(with: ThemeRGB(0x000000), amount: 0.14).swiftUIColor
     }
 
-    /// High-contrast (>= 5.0:1) foreground for text/icons rendered on `accentSolidFill` across all 5 presets.
-    @MainActor
-    var accentOnSolid: Color {
-        if scheme == .light { return Color.white }
-        switch MacPreferences.shared.accentPreset {
-        case .fox:     return Color(hex: 0x111318)
-        case .blue:    return Color(hex: 0x0B1220)
-        case .emerald: return Color(hex: 0x052E16)
-        case .violet:  return Color(hex: 0x1E1038)
-        case .rose:    return Color(hex: 0x2A0810)
-        }
-    }
+    /// High-contrast foreground for text/icons rendered on `accentSolidFill`.
+    var accentOnSolid: Color { palette.accentOnSolid.swiftUIColor }
 
-    var folderBlue: Color {
-        scheme == .dark ? Color(hex: 0x5B9BFF) : Color(hex: 0x2563EB)
-    }
+    var folderBlue: Color { palette.folderBlue.swiftUIColor }
 
-    var doneGreen: Color {
-        scheme == .dark ? Color(hex: 0x34D399) : Color(hex: 0x15803D)
-    }
+    var doneGreen: Color { palette.doneGreen.swiftUIColor }
 
     var statusRunning: Color { doneGreen }
 
     var statusSuccess: Color { doneGreen }
 
-    var statusWarning: Color {
-        scheme == .dark ? Color(hex: 0xF59E0B) : Color(hex: 0xD97706)
-    }
+    var statusWarning: Color { palette.statusWarning.swiftUIColor }
 
-    var statusDanger: Color {
-        scheme == .dark ? Color(hex: 0xF87171) : Color(hex: 0xDC2626)
-    }
+    var statusDanger: Color { palette.statusDanger.swiftUIColor }
 
-    var statusInfo: Color {
-        scheme == .dark ? Color(hex: 0x38BDF8) : Color(hex: 0x0284C7)
-    }
+    var statusInfo: Color { palette.statusInfo.swiftUIColor }
 
     // High-contrast (>= 4.5:1 WCAG AA) foreground colors for small status text and tinted pills.
-    var statusRunningText: Color {
-        scheme == .dark ? Color(hex: 0x6EE7B7) : Color(hex: 0x166534)
-    }
+    var statusRunningText: Color { palette.statusRunningText.swiftUIColor }
 
     var statusSuccessText: Color { statusRunningText }
 
-    var statusWarningText: Color {
-        scheme == .dark ? Color(hex: 0xFCD34D) : Color(hex: 0x78350F)
-    }
+    var statusWarningText: Color { palette.statusWarningText.swiftUIColor }
 
-    var statusDangerText: Color {
-        scheme == .dark ? Color(hex: 0xFCA5A5) : Color(hex: 0x991B1B)
-    }
+    var statusDangerText: Color { palette.statusDangerText.swiftUIColor }
 
-    var statusInfoText: Color {
-        scheme == .dark ? Color(hex: 0x7DD3FC) : Color(hex: 0x075985)
-    }
+    var statusInfoText: Color { palette.statusInfoText.swiftUIColor }
 
     /// High-contrast (>= 5.1:1 with white text) solid attention badge fill for counts.
     var attentionBadgeBg: Color {
@@ -273,20 +244,16 @@ struct AppTheme {
 
     // MARK: Inline Code & Bubbles
 
-    var codeInlineFg: Color {
-        scheme == .dark ? Color(hex: 0xE2E5EC) : Color(hex: 0x1F2937)
-    }
+    var codeInlineFg: Color { palette.codeInlineFg.swiftUIColor }
 
     var codeInlineBg: Color {
-        scheme == .dark ? Color.white.opacity(0.065) : Color.black.opacity(0.05)
+        scheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.045)
     }
 
-    var userBubbleBg: Color {
-        scheme == .dark ? Color(hex: 0x1E2027) : Color(hex: 0xF2F4F7)
-    }
+    var userBubbleBg: Color { palette.userBubbleBg.swiftUIColor }
 
     var userBubbleBorder: Color {
-        scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.075)
+        scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.075)
     }
 
     // MARK: Shadows

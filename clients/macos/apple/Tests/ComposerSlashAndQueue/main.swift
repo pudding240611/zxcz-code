@@ -67,4 +67,27 @@ expect(QueuedRunReorderHelper.beforeRunId(runIds: runIds, fromIndex: 1, delta: -
 expect(QueuedRunReorderHelper.beforeRunId(runIds: runIds, fromIndex: 0, delta: 1) == .some("r3"), "moving r1 down places before r3")
 expect(QueuedRunReorderHelper.beforeRunId(runIds: runIds, fromIndex: 1, delta: 1) == .some(nil), "moving r2 down places at end (nil)")
 
-print("ComposerSlashAndQueue slash parsing, audit builder, caret mention replacement, and reorder checks passed.")
+// 5. Steer/Queue follow-up resolver + modifier-hold inversion + slash-command mid-turn guard
+let steerDefault = ComposerFollowUpResolver.resolve(
+    hasActiveRun: true, hasSteerableRun: true, defaultQueueIfActive: false, invertModifierHeld: false, trimmedText: "fix tests"
+)
+expect(steerDefault.mode == .steerActive && !steerDefault.isInvertedPreview, "default steer with steerable run")
+
+let steerInverted = ComposerFollowUpResolver.resolve(
+    hasActiveRun: true, hasSteerableRun: true, defaultQueueIfActive: false, invertModifierHeld: true, trimmedText: "fix tests"
+)
+expect(steerInverted.mode == .queueAfterActive && steerInverted.isInvertedPreview, "holding Option must invert Steer -> Queue")
+
+let queueInverted = ComposerFollowUpResolver.resolve(
+    hasActiveRun: true, hasSteerableRun: true, defaultQueueIfActive: true, invertModifierHeld: true, trimmedText: "fix tests"
+)
+expect(queueInverted.mode == .steerActive && queueInverted.isInvertedPreview, "holding Option must invert Queue -> Steer")
+
+let slashMidTurn = ComposerFollowUpResolver.resolve(
+    hasActiveRun: true, hasSteerableRun: true, defaultQueueIfActive: false, invertModifierHeld: false, trimmedText: "/review"
+)
+expect(slashMidTurn.mode == .queueAfterActive && !slashMidTurn.isInvertedPreview, "slash commands must never steer mid-turn")
+
+expect(ComposerFollowUpResolver.isSteerRejectionError("run_not_active: cannot steer finished turn"), "steer rejection detector")
+
+print("ComposerSlashAndQueue slash parsing, audit builder, caret mention replacement, reorder, and follow-up resolver checks passed.")

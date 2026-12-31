@@ -15,14 +15,10 @@ struct QueuedRunsControlView: View {
     let onResumeQueue: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var showAll = false
+    @State private var hoveredRunId: String?
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
     private var isHeld: Bool { queuedRuns.contains(where: \.queueHeld) }
-    private var visibleRuns: [FfiQueuedRunSummary] {
-        if showAll || queuedRuns.count <= 3 { return queuedRuns }
-        return Array(queuedRuns.prefix(3))
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -46,129 +42,162 @@ struct QueuedRunsControlView: View {
                         .disabled(!canAct)
                 }
                 Spacer()
-                Text("⌥↑ Edit · ⌘⇧↩ Steer")
+                Text("⌥↑ edit · ⌘⇧↩ steer")
                     .font(AppTypography.micro)
-                    .foregroundStyle(theme.textSecondary)
-                if queuedRuns.count > 3 {
-                    Button {
-                        withAnimation(.easeOut(duration: 0.14)) { showAll.toggle() }
-                    } label: {
-                        Text(showAll ? "Show fewer" : "+\(queuedRuns.count - 3) more")
-                            .font(AppTypography.captionMedium)
-                            .foregroundStyle(theme.textSecondary)
-                    }
-                    .buttonStyle(.plain)
-                }
+                    .foregroundStyle(theme.textTertiary)
             }
 
-            VStack(spacing: AppSpacing.xs) {
-                ForEach(Array(visibleRuns.enumerated()), id: \.element.runId) { idx, item in
-                    let isEditing = editingRunId == item.runId
-                    let fullIndex = queuedRuns.firstIndex(where: { $0.runId == item.runId }) ?? idx
-                    HStack(spacing: 6) {
-                        Text("\(fullIndex + 1).")
-                            .font(AppTypography.monoCaption)
-                            .foregroundStyle(theme.textSecondary)
-                            .frame(width: 16, alignment: .trailing)
-
-                        if item.freshContext {
-                            Text("New")
-                                .font(AppTypography.microSemibold)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(theme.accentSoft, in: Capsule())
-                                .foregroundStyle(theme.accentText)
-                        }
-
-                        Text(item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(attachment)" : item.text.replacingOccurrences(of: "\n", with: " "))
-                            .font(AppTypography.callout)
-                            .foregroundStyle(theme.textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-
-                        Spacer(minLength: 4)
-
-                        if canAct {
-                            HStack(spacing: AppSpacing.xxs) {
-                                if !item.freshContext || activeRunId == nil {
-                                    Button {
-                                        onSteerOrStart(item)
-                                    } label: {
-                                        Image(systemName: "arrow.up.circle.fill")
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(theme.accent)
-                                    }
-                                    .buttonStyle(QuietIconButtonStyle(size: 22, cornerRadius: AppRadius.xs))
-                                    .help(activeRunId != nil ? "Steer now (⌘⇧↩)" : "Start now")
-                                }
-
-                                if queuedRuns.count > 1 {
-                                    Button {
-                                        onReorder(item, -1)
-                                    } label: {
-                                        Image(systemName: "chevron.up")
-                                            .font(.system(size: 9.5, weight: .semibold))
-                                            .foregroundStyle(fullIndex > 0 ? theme.textSecondary : theme.textQuaternary)
-                                    }
-                                    .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
-                                    .disabled(fullIndex == 0)
-                                    .help("Move earlier in queue")
-
-                                    Button {
-                                        onReorder(item, 1)
-                                    } label: {
-                                        Image(systemName: "chevron.down")
-                                            .font(.system(size: 9.5, weight: .semibold))
-                                            .foregroundStyle(fullIndex < queuedRuns.count - 1 ? theme.textSecondary : theme.textQuaternary)
-                                    }
-                                    .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
-                                    .disabled(fullIndex >= queuedRuns.count - 1)
-                                    .help("Move later in queue")
-                                }
-
-                                if item.editable {
-                                    Button {
-                                        if isEditing { onCancelEdit() } else { onEdit(item) }
-                                    } label: {
-                                        Image(systemName: isEditing ? "checkmark.circle" : "pencil")
-                                            .font(.system(size: 10.5))
-                                            .foregroundStyle(isEditing ? theme.accent : theme.textSecondary)
-                                    }
-                                    .buttonStyle(QuietIconButtonStyle(isActive: isEditing, size: 22, cornerRadius: AppRadius.xs))
-                                    .help(isEditing ? "Stop editing" : "Edit queued message (⌥↑)")
-                                }
-
-                                Button {
-                                    onCancel(item)
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(theme.textSecondary)
-                                }
-                                .buttonStyle(QuietIconButtonStyle(size: 22, cornerRadius: AppRadius.xs))
-                                .help("Cancel queued message")
-                            }
-                        }
+            Group {
+                if queuedRuns.count > 3 {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        queuedRowsList
                     }
-                    .padding(.horizontal, AppSpacing.sm)
-                    .padding(.vertical, 4)
-                    .background(
-                        isEditing ? theme.accentSoft : theme.bgSubtle.opacity(0.65),
-                        in: RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
-                            .strokeBorder(isEditing ? theme.accentBorder : theme.hairlineBorder, lineWidth: 0.75)
-                    )
+                    .frame(maxHeight: 112)
+                } else {
+                    queuedRowsList
                 }
             }
         }
-        .padding(.horizontal, AppSpacing.md)
-        .padding(.vertical, AppSpacing.sm)
-        .background(theme.surface, in: RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
+        .padding(.horizontal, AppSpacing.sm)
+        .padding(.vertical, 6)
+        .background(theme.bgSubtle.opacity(0.45), in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
-                .strokeBorder(theme.subtleBorder, lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
         )
+    }
+
+    private var queuedRowsList: some View {
+        VStack(spacing: AppSpacing.xs) {
+            ForEach(Array(queuedRuns.enumerated()), id: \.element.runId) { fullIndex, item in
+                queuedRowView(item: item, fullIndex: fullIndex)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func queuedRowView(item: FfiQueuedRunSummary, fullIndex: Int) -> some View {
+        let isEditing = editingRunId == item.runId
+        let showActions = isEditing || hoveredRunId == item.runId
+        HStack(spacing: 6) {
+            Text("\(fullIndex + 1).")
+                .font(AppTypography.monoCaption)
+                .foregroundStyle(theme.textSecondary)
+                .frame(width: 16, alignment: .trailing)
+
+            if item.freshContext {
+                Text("New")
+                    .font(AppTypography.microSemibold)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(theme.accentSoft, in: Capsule())
+                    .foregroundStyle(theme.accentText)
+            }
+
+            Text(Self.previewText(for: item.text))
+                .font(AppTypography.callout)
+                .foregroundStyle(theme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            if canAct {
+                queuedRowActions(item: item, fullIndex: fullIndex, isEditing: isEditing, showActions: showActions)
+            }
+        }
+        .padding(.horizontal, AppSpacing.sm)
+        .padding(.vertical, 4)
+        .background(
+            isEditing ? theme.accentSoft : (showActions ? theme.hover : theme.bgSubtle.opacity(0.65)),
+            in: RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                .strokeBorder(isEditing ? theme.accentBorder : theme.hairlineBorder, lineWidth: 0.75)
+        )
+        .onHover { hovering in
+            hoveredRunId = hovering ? item.runId : (hoveredRunId == item.runId ? nil : hoveredRunId)
+        }
+    }
+
+    @ViewBuilder
+    private func queuedRowActions(
+        item: FfiQueuedRunSummary,
+        fullIndex: Int,
+        isEditing: Bool,
+        showActions: Bool
+    ) -> some View {
+        HStack(spacing: AppSpacing.xxs) {
+            if !item.freshContext || activeRunId == nil {
+                Button {
+                    onSteerOrStart(item)
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.accent)
+                }
+                .buttonStyle(QuietIconButtonStyle(size: 22, cornerRadius: AppRadius.xs))
+                .help(activeRunId != nil ? "Steer now (⌘⇧↩)" : "Start now")
+            }
+
+            if showActions {
+                if queuedRuns.count > 1 {
+                    Button {
+                        onReorder(item, -1)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(fullIndex > 0 ? theme.textSecondary : theme.textQuaternary)
+                    }
+                    .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
+                    .disabled(fullIndex == 0)
+                    .help("Move earlier in queue")
+
+                    Button {
+                        onReorder(item, 1)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(fullIndex < queuedRuns.count - 1 ? theme.textSecondary : theme.textQuaternary)
+                    }
+                    .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
+                    .disabled(fullIndex >= queuedRuns.count - 1)
+                    .help("Move later in queue")
+                }
+
+                if item.editable {
+                    Button {
+                        if isEditing { onCancelEdit() } else { onEdit(item) }
+                    } label: {
+                        Image(systemName: isEditing ? "checkmark.circle" : "pencil")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(isEditing ? theme.accent : theme.textSecondary)
+                    }
+                    .buttonStyle(QuietIconButtonStyle(isActive: isEditing, size: 22, cornerRadius: AppRadius.xs))
+                    .help(isEditing ? "Stop editing" : "Edit queued message (⌥↑)")
+                }
+
+                Button {
+                    onCancel(item)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                .buttonStyle(QuietIconButtonStyle(size: 22, cornerRadius: AppRadius.xs))
+                .help("Cancel queued message")
+            }
+        }
+        .opacity(showActions || fullIndex == 0 ? 1.0 : 0.45)
+    }
+
+    private static func previewText(for raw: String) -> String {
+        let collapsed = raw
+            .replacingOccurrences(of: "`", with: "")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed.isEmpty ? "(attachment)" : collapsed
     }
 }

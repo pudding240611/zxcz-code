@@ -395,3 +395,301 @@ enum DiffFileListNavigation {
         return fileIDs[nextIndex]
     }
 }
+
+// MARK: - P1-1 Generated / Lockfile Classifier
+
+enum DiffGeneratedPathClassifier {
+    private static let exactFilenames: Set<String> = [
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "cargo.lock",
+        "package.resolved",
+        "podfile.lock",
+        "poetry.lock",
+        "composer.lock",
+        "gemfile.lock",
+        "go.sum",
+        "flake.lock",
+        "bun.lock",
+        "bun.lockb",
+        "shrinkwrap.json",
+        "npm-shrinkwrap.json",
+    ]
+
+    private static let generatedSuffixes: [String] = [
+        ".min.js",
+        ".min.mjs",
+        ".min.cjs",
+        ".min.css",
+        ".map",
+        ".pb.go",
+        ".pb.swift",
+        ".pb.cc",
+        ".pb.h",
+        ".g.dart",
+        ".freezed.dart",
+        ".generated.swift",
+        ".generated.ts",
+        ".generated.tsx",
+        ".generated.rs",
+        ".snap",
+    ]
+
+    private static let generatedPathSegments: Set<String> = [
+        "generated",
+        "__generated__",
+        "__snapshots__",
+        "dist",
+    ]
+
+    static func isGeneratedOrLockfile(_ path: String) -> Bool {
+        let normalized = path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        guard !normalized.isEmpty else { return false }
+        let segments = normalized.split(separator: "/").map(String.init)
+        guard let fileName = segments.last else { return false }
+
+        if exactFilenames.contains(fileName) { return true }
+        for suffix in generatedSuffixes where fileName.hasSuffix(suffix) {
+            return true
+        }
+        if fileName.contains(".generated.") || fileName.contains("_generated.") {
+            return true
+        }
+        for segment in segments.dropLast() where generatedPathSegments.contains(segment) {
+            return true
+        }
+        return false
+    }
+}
+
+// MARK: - P1-2 Line/Range Review Comments, Remapping & Prompt-Safe Formatting
+
+enum DiffCommentSide: String, Codable, Hashable, Sendable {
+    case old
+    case new
+    case hunk
+}
+
+struct DiffLineReviewComment: Identifiable, Hashable, Sendable {
+    let id: UUID
+    let filePath: String
+    let side: DiffCommentSide
+    var startLine: UInt32?
+    var endLine: UInt32?
+    let hunkHeader: String
+    let quotedCode: String
+    let body: String
+    var isOutdated: Bool
+    var sentRunId: String?
+
+    init(
+        id: UUID = UUID(),
+        filePath: String,
+        side: DiffCommentSide,
+        startLine: UInt32?,
+        endLine: UInt32?,
+        hunkHeader: String,
+        quotedCode: String,
+        body: String,
+        isOutdated: Bool = false,
+        sentRunId: String? = nil
+    ) {
+        self.id = id
+        self.filePath = filePath
+        self.side = side
+        self.startLine = startLine
+        self.endLine = endLine
+        self.hunkHeader = hunkHeader
+        self.quotedCode = quotedCode
+        self.body = body
+        self.isOutdated = isOutdated
+        self.sentRunId = sentRunId
+    }
+
+    var locationLabel: String {
+        if let start = startLine {
+            let end = endLine ?? start
+            let lo = min(start, end)
+            let hi = max(start, end)
+            let sideTag = side == .old ? " (old)" : ""
+            return lo == hi ? "L\(lo)\(sideTag)" : "L\(lo)–L\(hi)\(sideTag)"
+        }
+        return hunkHeader.isEmpty ? "File" : hunkHeader
+    }
+}
+
+enum DiffReviewRemapper {
+    /// Remaps pending review comments for `filePath` against updated diff lines after an edit.
+    /// Shifts `startLine...endLine` when the anchor code moves, or marks `isOutdated = true` if gone.
+    static func remap(
+        comments: [DiffLineReviewComment],
+        filePath: String,
+        currentLines: [DiffLineInput]
+    ) -> [DiffLineReviewComment] {
+        comments.map { comment in
+            guard comment.filePath == filePath else { return comment }
+            guard comment.side != .hunk, let origStart = comment.startLine else {
+                return comment
+            }
+            let anchorLines = comment.quotedCode
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            guard let anchor = anchorLines.first else { return comment }
+
+            let origEnd = comment.endLine ?? origStart
+            let spanLen = origEnd >= origStart ? (origEnd - origStart) : 0
+
+            // Find all candidate line numbers on the matching side whose trimmed text equals anchor.
+            var candidates: [UInt32] = []
+            for line in currentLines {
+                let candidateNum: UInt32? = (comment.side == .old) ? line.oldLine : line.newLine
+                guard let num = candidateNum else { continue }
+                if line.text.trimmingCharacters(in: .whitespaces) == anchor {
+                    candidates.append(num)
+                }
+            }
+
+            var updated = comment
+            if let best = candidates.min(by: { abs(Int($0) - Int(origStart)) < abs(Int($1) - Int(origStart)) }) {
+                updated.startLine = best
+                updated.endLine = best + spanLen
+                updated.isOutdated = false
+            } else {
+                updated.isOutdated = true
+            }
+            return updated
+        }
+    }
+}
+
+enum DiffReviewFormatter {
+    private static let maxExcerptChars = 1_600
+    private static let maxExcerptLines = 24
+
+    static func sanitizeExcerpt(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .newlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lines = trimmed.split(separator: "\n", omittingEmptySubsequences: false)
+        var clipped = lines.prefix(maxExcerptLines).joined(separator: "\n")
+        if lines.count > maxExcerptLines {
+            clipped += "\n... (\(lines.count - maxExcerptLines) more lines omitted)"
+        }
+        if clipped.count > maxExcerptChars {
+            clipped = String(clipped.prefix(maxExcerptChars)) + "\n..."
+        }
+        // Prevent prompt-injection tag breakouts inside `<code_excerpt>`.
+        return clipped
+            .replacingOccurrences(of: "</code_excerpt>", with: "<\\/code_excerpt>")
+            .replacingOccurrences(of: "<code_excerpt", with: "<\\code_excerpt")
+    }
+
+    static func formatSingle(_ comment: DiffLineReviewComment) -> String {
+        var out: [String] = ["[Code Review] `\(comment.filePath)` (\(comment.locationLabel))"]
+        let excerpt = sanitizeExcerpt(comment.quotedCode)
+        if !excerpt.isEmpty {
+            out.append("<code_excerpt path=\"\(comment.filePath)\" lines=\"\(comment.locationLabel)\">")
+            out.append(excerpt)
+            out.append("</code_excerpt>")
+        }
+        out.append("")
+        out.append(comment.body.trimmingCharacters(in: .whitespacesAndNewlines))
+        return out.joined(separator: "\n")
+    }
+
+    static func formatBatch(_ comments: [DiffLineReviewComment]) -> String {
+        let active = comments.filter { !$0.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !active.isEmpty else { return "" }
+        if active.count == 1 {
+            return formatSingle(active[0])
+        }
+        var lines: [String] = ["[Code Review] Please address the following \(active.count) review comments:"]
+        var seenFiles: [String] = []
+        for comment in active where !seenFiles.contains(comment.filePath) {
+            seenFiles.append(comment.filePath)
+        }
+        for filePath in seenFiles {
+            lines.append("")
+            lines.append("### `\(filePath)`")
+            for comment in active where comment.filePath == filePath {
+                let outdatedTag = comment.isOutdated ? " *(outdated anchor)*" : ""
+                lines.append("- **\(comment.locationLabel)**\(outdatedTag): \(comment.body.trimmingCharacters(in: .whitespacesAndNewlines))")
+                let excerpt = sanitizeExcerpt(comment.quotedCode)
+                if !excerpt.isEmpty {
+                    lines.append("  <code_excerpt path=\"\(filePath)\" lines=\"\(comment.locationLabel)\">")
+                    for exLine in excerpt.split(separator: "\n", omittingEmptySubsequences: false) {
+                        lines.append("  \(exLine)")
+                    }
+                    lines.append("  </code_excerpt>")
+                }
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - P1-2 Per-Hunk Keep / Reject Decisions & Guided Change Tour
+
+enum DiffHunkDecision: String, Equatable, Hashable, Sendable {
+    case undecided
+    case kept
+    case rejected
+}
+
+enum DiffHunkDecisionNavigator {
+    static func nextUndecidedIndex(
+        after currentIndex: Int,
+        totalHunks: Int,
+        decisions: [Int: DiffHunkDecision]
+    ) -> Int? {
+        guard totalHunks > 0 else { return nil }
+        for offset in 1...totalHunks {
+            let candidate = (currentIndex + offset) % totalHunks
+            if (decisions[candidate] ?? .undecided) == .undecided {
+                return candidate
+            }
+        }
+        return nil
+    }
+}
+
+struct DiffTourFileInput<ID: Hashable>: Equatable where ID: Equatable {
+    let id: ID
+    let path: String
+    let additions: UInt32
+    let deletions: UInt32
+}
+
+enum DiffChangeTourOrderer {
+    /// Priority tier for guided review: 0 = core source, 1 = config/docs, 2 = tests, 3 = generated/lockfiles.
+    static func tier(for path: String) -> Int {
+        if DiffGeneratedPathClassifier.isGeneratedOrLockfile(path) {
+            return 3
+        }
+        let lower = path.lowercased()
+        let fileName = lower.split(separator: "/").last.map(String.init) ?? lower
+        if lower.contains("/tests/") || lower.hasPrefix("tests/") || lower.contains("/__tests__/")
+            || fileName.contains(".test.") || fileName.contains(".spec.")
+            || fileName.hasSuffix("tests.swift") || fileName.hasSuffix("_test.rs") || fileName.hasSuffix("_test.go") {
+            return 2
+        }
+        let configExts = [".json", ".yaml", ".yml", ".toml", ".md", ".txt", ".plist", ".xcconfig", ".env", ".ini"]
+        if configExts.contains(where: { fileName.hasSuffix($0) }) || fileName == "dockerfile" || fileName == "makefile" {
+            return 1
+        }
+        return 0
+    }
+
+    static func orderFiles<ID: Hashable>(_ files: [DiffTourFileInput<ID>]) -> [DiffTourFileInput<ID>] {
+        files.sorted { a, b in
+            let ta = tier(for: a.path)
+            let tb = tier(for: b.path)
+            if ta != tb { return ta < tb }
+            let sizeA = a.additions + a.deletions
+            let sizeB = b.additions + b.deletions
+            if sizeA != sizeB { return sizeA > sizeB }
+            return a.path.localizedCaseInsensitiveCompare(b.path) == .orderedAscending
+        }
+    }
+}

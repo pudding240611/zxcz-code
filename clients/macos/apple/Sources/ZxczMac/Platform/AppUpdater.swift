@@ -299,6 +299,10 @@ final class AppUpdater {
         activeTask = nil
         if case .downloading(let info, _, _, _) = phase {
             phase = .available(info)
+        } else if case .verifying(let info) = phase {
+            phase = .available(info)
+        } else if case .installing(let info) = phase {
+            phase = .available(info)
         } else if case .checking = phase {
             phase = .idle
         }
@@ -732,6 +736,7 @@ final class AppUpdater {
         ])
     }
 
+    @MainActor
     private static func launchSwapHelperAndTerminate(
         newApp: URL,
         targetApp: URL,
@@ -741,6 +746,7 @@ final class AppUpdater {
         let scriptUrl = stagingDir.appendingPathComponent("apply-update.sh")
         let script = """
         #!/bin/sh
+        trap '' HUP
         set -eu
         PID="$1"
         NEW_APP="$2"
@@ -786,7 +792,20 @@ final class AppUpdater {
         proc.standardError = FileHandle.nullDevice
         try proc.run()
 
-        NSApp.terminate(nil)
+        // AppKit silently refuses NSApp.terminate(nil) while a modal sheet (AppUpdateSheet) is attached.
+        // Dismiss the update sheet and end any attached sheets first, then terminate with a guaranteed exit fallback.
+        AppUpdater.shared.showUpdateSheet = false
+        for window in NSApp.windows {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            NSApp.terminate(nil)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            exit(0)
+        }
     }
 }
 
@@ -948,11 +967,9 @@ struct AppUpdateSheet: View {
     @ViewBuilder
     private var actionButtons: some View {
         switch updater.phase {
-        case .checking, .downloading:
+        case .checking, .downloading, .verifying, .installing:
             Button("Cancel") { updater.cancelActiveOperation() }
                 .keyboardShortcut(.cancelAction)
-        case .verifying, .installing:
-            EmptyView()
         case .available(let info):
             if let page = info.releasePageUrl {
                 Button("Release Notes") { NSWorkspace.shared.open(page) }

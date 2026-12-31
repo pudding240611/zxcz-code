@@ -1,4 +1,8 @@
-use zxcz_render::{DiffFile, DiffHunk, DiffLine, DiffLineKind, ParsedDiff, RenderedBlock, StyledSpan};
+use zxcz_render::{
+    AlignedDiffCell, AlignedDiffCellKind, AlignedDiffRow, DiffFile, DiffHunk, DiffInlineSpan,
+    DiffLine, DiffLineKind, ParsedDiff, RenderedBlock, StyledSpan, TableAlignment, TableCell,
+    TableRow,
+};
 use zxcz_sync::{
     HostResourceTelemetryView, ProviderCatalogEntry, ProviderModelOptionChoice, ProviderModelView,
     QuotaAccountView, QuotaWindowView,
@@ -11,6 +15,7 @@ pub struct FfiStyledSpan {
     pub italic: bool,
     pub code: bool,
     pub strikethrough: bool,
+    pub math: bool,
     pub link_url: Option<String>,
 }
 
@@ -22,7 +27,53 @@ impl From<StyledSpan> for FfiStyledSpan {
             italic: s.italic,
             code: s.code,
             strikethrough: s.strikethrough,
+            math: s.math,
             link_url: s.link_url,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTableAlignment {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+impl From<TableAlignment> for FfiTableAlignment {
+    fn from(a: TableAlignment) -> Self {
+        match a {
+            TableAlignment::None => Self::None,
+            TableAlignment::Left => Self::Left,
+            TableAlignment::Center => Self::Center,
+            TableAlignment::Right => Self::Right,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiTableCell {
+    pub spans: Vec<FfiStyledSpan>,
+}
+
+impl From<TableCell> for FfiTableCell {
+    fn from(c: TableCell) -> Self {
+        Self {
+            spans: c.spans.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiTableRow {
+    pub cells: Vec<FfiTableCell>,
+}
+
+impl From<TableRow> for FfiTableRow {
+    fn from(r: TableRow) -> Self {
+        Self {
+            cells: r.cells.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -41,11 +92,22 @@ pub enum FfiRenderedBlock {
         code: String,
     },
     Quote {
+        depth: u8,
         spans: Vec<FfiStyledSpan>,
     },
     ListItem {
         ordered_index: Option<u32>,
+        depth: u8,
+        task_checked: Option<bool>,
         spans: Vec<FfiStyledSpan>,
+    },
+    Table {
+        alignments: Vec<FfiTableAlignment>,
+        headers: Vec<FfiTableCell>,
+        rows: Vec<FfiTableRow>,
+    },
+    MathBlock {
+        latex: String,
     },
     ThematicBreak,
 }
@@ -61,16 +123,31 @@ impl From<RenderedBlock> for FfiRenderedBlock {
                 spans: spans.into_iter().map(Into::into).collect(),
             },
             RenderedBlock::CodeBlock { language, code } => Self::CodeBlock { language, code },
-            RenderedBlock::Quote { spans } => Self::Quote {
+            RenderedBlock::Quote { depth, spans } => Self::Quote {
+                depth,
                 spans: spans.into_iter().map(Into::into).collect(),
             },
             RenderedBlock::ListItem {
                 ordered_index,
+                depth,
+                task_checked,
                 spans,
             } => Self::ListItem {
                 ordered_index,
+                depth,
+                task_checked,
                 spans: spans.into_iter().map(Into::into).collect(),
             },
+            RenderedBlock::Table {
+                alignments,
+                headers,
+                rows,
+            } => Self::Table {
+                alignments: alignments.into_iter().map(Into::into).collect(),
+                headers: headers.into_iter().map(Into::into).collect(),
+                rows: rows.into_iter().map(Into::into).collect(),
+            },
+            RenderedBlock::MathBlock { latex } => Self::MathBlock { latex },
             RenderedBlock::ThematicBreak => Self::ThematicBreak,
         }
     }
@@ -121,8 +198,10 @@ pub struct FfiProviderEntry {
     pub installed: bool,
     pub version: Option<String>,
     pub status: String,
+    pub status_message: Option<String>,
     pub auth_status: String,
     pub auth_email: Option<String>,
+    pub usage_unavailable_message: Option<String>,
     pub can_authenticate: bool,
     pub can_logout: bool,
     pub can_install: bool,
@@ -141,8 +220,10 @@ impl From<ProviderCatalogEntry> for FfiProviderEntry {
             installed: p.installed,
             version: p.version,
             status: p.status,
+            status_message: p.status_message,
             auth_status: p.auth_status,
             auth_email: p.auth_email,
+            usage_unavailable_message: p.usage_unavailable_message,
             can_authenticate: p.can_authenticate,
             can_logout: p.can_logout,
             can_install: p.can_install,
@@ -229,6 +310,16 @@ impl From<DiffLineKind> for FfiDiffLineKind {
     }
 }
 
+impl From<FfiDiffLineKind> for DiffLineKind {
+    fn from(k: FfiDiffLineKind) -> Self {
+        match k {
+            FfiDiffLineKind::Context => Self::Context,
+            FfiDiffLineKind::Added => Self::Added,
+            FfiDiffLineKind::Removed => Self::Removed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiDiffLine {
     pub kind: FfiDiffLineKind,
@@ -246,6 +337,100 @@ impl From<DiffLine> for FfiDiffLine {
             text: l.text,
         }
     }
+}
+
+impl From<FfiDiffLine> for DiffLine {
+    fn from(l: FfiDiffLine) -> Self {
+        Self {
+            kind: l.kind.into(),
+            old_line: l.old_line,
+            new_line: l.new_line,
+            text: l.text,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAlignedDiffCellKind {
+    Context,
+    Removed,
+    Added,
+    Empty,
+    WhitespaceMuted,
+}
+
+impl From<AlignedDiffCellKind> for FfiAlignedDiffCellKind {
+    fn from(k: AlignedDiffCellKind) -> Self {
+        match k {
+            AlignedDiffCellKind::Context => Self::Context,
+            AlignedDiffCellKind::Removed => Self::Removed,
+            AlignedDiffCellKind::Added => Self::Added,
+            AlignedDiffCellKind::Empty => Self::Empty,
+            AlignedDiffCellKind::WhitespaceMuted => Self::WhitespaceMuted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiDiffInlineSpan {
+    pub start_utf16: u32,
+    pub len_utf16: u32,
+    pub changed: bool,
+}
+
+impl From<DiffInlineSpan> for FfiDiffInlineSpan {
+    fn from(s: DiffInlineSpan) -> Self {
+        Self {
+            start_utf16: s.start_utf16,
+            len_utf16: s.len_utf16,
+            changed: s.changed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAlignedDiffCell {
+    pub line_number: Option<u32>,
+    pub text: String,
+    pub kind: FfiAlignedDiffCellKind,
+    pub source_index: Option<u32>,
+    pub inline_spans: Vec<FfiDiffInlineSpan>,
+}
+
+impl From<AlignedDiffCell> for FfiAlignedDiffCell {
+    fn from(c: AlignedDiffCell) -> Self {
+        Self {
+            line_number: c.line_number,
+            text: c.text,
+            kind: c.kind.into(),
+            source_index: c.source_index,
+            inline_spans: c.inline_spans.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAlignedDiffRow {
+    pub left: FfiAlignedDiffCell,
+    pub right: FfiAlignedDiffCell,
+}
+
+impl From<AlignedDiffRow> for FfiAlignedDiffRow {
+    fn from(r: AlignedDiffRow) -> Self {
+        Self {
+            left: r.left.into(),
+            right: r.right.into(),
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn align_diff_hunk(lines: Vec<FfiDiffLine>, hide_whitespace: bool) -> Vec<FfiAlignedDiffRow> {
+    let raw: Vec<DiffLine> = lines.into_iter().map(Into::into).collect();
+    zxcz_render::align_diff_hunk(&raw, hide_whitespace)
+        .into_iter()
+        .map(Into::into)
+        .collect()
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

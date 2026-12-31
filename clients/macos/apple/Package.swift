@@ -9,6 +9,9 @@ let package = Package(
     products: [
         .executable(name: "ZxczMac", targets: ["ZxczMac"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/mgriebling/SwiftMath.git", from: "1.7.0"),
+    ],
     targets: [
         .target(
             name: "zxcz_client_coreFFI",
@@ -17,7 +20,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "ZxczMac",
-            dependencies: ["zxcz_client_coreFFI"],
+            dependencies: [
+                "zxcz_client_coreFFI",
+                .product(name: "SwiftMath", package: "SwiftMath"),
+            ],
             path: "Sources/ZxczMac",
             swiftSettings: [
                 .swiftLanguageMode(.v5),

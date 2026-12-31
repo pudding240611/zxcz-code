@@ -32,6 +32,13 @@ struct RemoteWorkbenchView: View {
     @State private var didRestoreSurfaces = false
     @State private var primaryFileID: DiffFileID?
     @State private var secondaryFileID: DiffFileID?
+    @State private var splitTree: WorkbenchSplitTree<WorkbenchSession> = .split(
+        direction: .horizontal,
+        ratio: 0.56,
+        first: .leaf(.primary),
+        second: .leaf(.secondary)
+    )
+    @State private var dragStartPrimaryWidth: CGFloat? = nil
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
@@ -71,11 +78,53 @@ struct RemoteWorkbenchView: View {
                 if store.secondaryThreadId == nil {
                     pane(.primary)
                 } else if geometry.size.width >= 840 {
-                    HSplitView {
+                    let dividerW: CGFloat = 1
+                    let totalW = geometry.size.width
+                    let primaryW = WorkbenchSplitTree<WorkbenchSession>.resolvedPrimaryWidth(
+                        totalWidth: totalW,
+                        ratio: splitTree.rootRatio,
+                        dividerWidth: dividerW,
+                        minPrimary: 360,
+                        minSecondary: 320
+                    )
+                    let secondaryW = max(320, totalW - primaryW - dividerW)
+                    HStack(spacing: 0) {
                         pane(.primary)
-                            .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+                            .frame(width: primaryW, height: geometry.size.height)
+
+                        // Double-click divider resets to 50/50 equal split without recreating child views.
+                        Rectangle()
+                            .fill(theme.hairlineBorder)
+                            .frame(width: dividerW, height: geometry.size.height)
+                            .overlay {
+                                Color.clear
+                                    .frame(width: 9, height: geometry.size.height)
+                                    .contentShape(Rectangle())
+                                    .onHover { hovering in
+                                        if hovering { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                                    }
+                                    .gesture(
+                                        DragGesture(minimumDistance: 1)
+                                            .onChanged { value in
+                                                let base = dragStartPrimaryWidth ?? primaryW
+                                                if dragStartPrimaryWidth == nil { dragStartPrimaryWidth = primaryW }
+                                                let nextRatio = Double((base + value.translation.width) / max(1, totalW - dividerW))
+                                                splitTree = splitTree.updatingRootRatio(nextRatio)
+                                            }
+                                            .onEnded { _ in
+                                                dragStartPrimaryWidth = nil
+                                            }
+                                    )
+                                    .onTapGesture(count: 2) {
+                                        withAnimation(.easeInOut(duration: 0.16)) {
+                                            splitTree = splitTree.equalized()
+                                        }
+                                    }
+                            }
+                            .zIndex(2)
+
                         pane(.secondary)
-                            .frame(minWidth: 340, idealWidth: max(380, geometry.size.width * 0.44), maxWidth: .infinity, maxHeight: .infinity)
+                            .frame(width: secondaryW, height: geometry.size.height)
                     }
                 } else {
                     VStack(spacing: 0) {
@@ -150,6 +199,7 @@ private struct WorkspaceSessionPane: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     let lane: WorkbenchSession
     @Binding var surface: SessionSurface
     @Binding var selectedFileID: DiffFileID?
@@ -172,8 +222,27 @@ private struct WorkspaceSessionPane: View {
     @State private var loadedSlashCommands = false
     @State private var slashCommandsTask: Task<Void, Never>?
     @State private var showTerminalDrawer: Bool = false
+    @State private var hasMountedTerminalDrawer: Bool = false
+    private struct ProviderReauthSheetItem: Identifiable {
+        let provider: FfiProviderEntry
+        var id: String { provider.instanceId }
+    }
+
+    private struct PendingRevertRequest: Identifiable {
+        let id = UUID()
+        let threadId: String
+        let promptText: String
+        let target: FfiRollbackTarget?
+        let secondary: Bool
+    }
+
     @State private var showThreadFamilySheet: Bool = false
     @State private var showModelPopover: Bool = false
+    @State private var showComposerOptionsPopover: Bool = false
+    @State private var reauthProviderSheet: ProviderReauthSheetItem? = nil
+    @State private var pendingRevert: PendingRevertRequest? = nil
+    @State private var authExpiryDismissals = ProviderAuthExpiryDismissals()
+    @State private var invertFollowUpPreview: Bool = false
     @State private var requestedPreviewFile: RemoteFilePreviewRequest? = nil
     @State private var findQuery: String = ""
     @State private var findMatchIndex: Int = 0
@@ -365,6 +434,7 @@ private struct WorkspaceSessionPane: View {
                     guard isPrimary, thread != nil, store.workspaceRoot(for: threadId) != nil else { return }
                     withAnimation(.easeInOut(duration: 0.16)) {
                         showTerminalDrawer.toggle()
+                        if showTerminalDrawer { hasMountedTerminalDrawer = true }
                     }
                 },
                 onToggleModelPicker: {
@@ -435,6 +505,8 @@ private struct WorkspaceSessionPane: View {
     private var header: some View {
         HStack(spacing: AppSpacing.sm) {
             if showSidebarToggle, let onExpandSidebar {
+                // Clear macOS hidden-titlebar traffic lights when the sidebar is collapsed.
+                Spacer().frame(width: 58)
                 Button(action: onExpandSidebar) {
                     Image(systemName: "sidebar.left")
                         .font(.system(size: 12.5, weight: .medium))
@@ -475,40 +547,39 @@ private struct WorkspaceSessionPane: View {
                     .help("Return to parent thread on the left and keep this subagent open on the right")
                 }
 
-                // Static status dot (no continuous animation)
-                ZStack {
-                    if thread?.activeRunId != nil {
-                        Circle()
-                            .fill(theme.statusRunning.opacity(0.22))
-                            .frame(width: 12, height: 12)
-                    }
-                    Circle()
-                        .fill(thread?.activeRunId != nil ? theme.statusRunning : theme.textQuaternary)
-                        .frame(width: 6.5, height: 6.5)
-                }
-
+                // Clean VS Code breadcrumb: `project / thread title`
+                let projectTitle: String? = threadId
+                    .flatMap { store.threadsById[$0]?.projectId }
+                    .flatMap { pid in store.sidebar.projects.first(where: { $0.id == pid })?.title }
                 if let title = thread?.title, !title.isEmpty {
                     let isSummarizing = threadId.flatMap { store.threadsById[$0]?.isRegeneratingTitle } == true
                     HStack(spacing: 6) {
+                        if let projectTitle, !projectTitle.isEmpty, projectTitle.lowercased() != "no project" {
+                            Text("\(projectTitle) /")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(theme.textTertiary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                         Text(verbatim: title)
-                            .font(AppTypography.windowTitle)
-                            .foregroundStyle(theme.textPrimary)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(theme.textEmphasis)
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .accessibilityAddTraits(.isHeader)
                         if isSummarizing {
                             Label("Summarizing…", systemImage: "sparkles")
                                 .font(AppTypography.micro)
-                                .foregroundStyle(theme.accent)
+                                .foregroundStyle(theme.accentText)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(theme.accentSoft, in: Capsule())
+                                .background(theme.accentSoft, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                         }
                     }
                 } else {
-                    Text("Conversation")
-                        .font(AppTypography.windowTitle)
-                        .foregroundStyle(theme.textPrimary)
+                    Text("Session")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(theme.textEmphasis)
                         .lineLimit(1)
                         .accessibilityAddTraits(.isHeader)
                 }
@@ -546,66 +617,55 @@ private struct WorkspaceSessionPane: View {
                             .background(theme.bgSubtle, in: Capsule())
                     }
                 }
-
-                TelemetryHudPillView(
-                    isPrimary: isPrimary,
-                    subagents: thread?.subagents ?? [],
-                    showThreadFamilySheet: $showThreadFamilySheet
-                )
             }
 
             Spacer(minLength: AppSpacing.sm)
 
-            if thread != nil, let checkoutCwd = store.workspaceRoot(for: threadId) {
-                let row = threadId.flatMap { store.threadsById[$0] }
-                GitActionsMenu(
-                    cwd: checkoutCwd,
-                    threadId: threadId,
-                    projectId: row?.projectId,
-                    initialBranch: store.threadBranch(for: threadId) ?? row?.branch,
-                    onMutated: { refreshDiff() }
-                )
-            }
-
-            // Sleek segmented surface switcher (Chat | Changes | Files)
-            HStack(spacing: 2) {
+            // Crisp VS Code Modern underline tabs (Session · Changes · Files)
+            let diffCount = diff?.files.count ?? 0
+            HStack(spacing: 4) {
                 ForEach(SessionSurface.allCases) { item in
                     let active = surface == item
                     Button {
                         withAnimation(.easeInOut(duration: 0.14)) { surface = item }
                     } label: {
-                        Text(item == .conversation ? "Chat" : item.label)
-                            .font(.system(size: 11.5, weight: active ? .semibold : .regular))
-                            .foregroundStyle(active ? theme.textPrimary : theme.textSecondary)
-                            .lineLimit(1)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
-                                    .fill(active ? theme.elevated : Color.clear)
-                                    .shadow(
-                                        color: active ? theme.activeTabShadow : .clear,
-                                        radius: 2,
-                                        y: 1
-                                    )
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
-                                    .strokeBorder(active ? theme.hairlineBorder : Color.clear, lineWidth: 0.75)
-                            )
+                        HStack(spacing: 5) {
+                            Text(item == .conversation ? "Session" : item.label)
+                                .font(.system(size: 12, weight: active ? .medium : .regular))
+                                .foregroundStyle(active ? theme.textEmphasis : theme.textSecondary)
+                                .lineLimit(1)
+                            if item == .changes && diffCount > 0 {
+                                Text("\(diffCount)")
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(active ? theme.accentText : theme.textSecondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(active ? theme.accentSoft : theme.bgSubtle, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 38)
+                        .overlay(alignment: .bottom) {
+                            if active {
+                                Rectangle()
+                                    .fill(theme.accentText)
+                                    .frame(height: 2)
+                            }
+                        }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(2.5)
-            .background(theme.surface, in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
-                    .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
-            )
             .fixedSize(horizontal: true, vertical: false)
             .layoutPriority(2)
             .disabled(thread == nil)
+
+            if thread != nil {
+                Rectangle()
+                    .fill(theme.hairlineBorder)
+                    .frame(width: 0.75, height: 14)
+            }
 
             // Quiet borderless-until-hover toolbar utility actions
             if thread != nil {
@@ -614,6 +674,7 @@ private struct WorkspaceSessionPane: View {
                         Button {
                             withAnimation(.easeInOut(duration: 0.16)) {
                                 showTerminalDrawer.toggle()
+                                if showTerminalDrawer { hasMountedTerminalDrawer = true }
                             }
                         } label: {
                             Image(systemName: "terminal")
@@ -742,7 +803,7 @@ private struct WorkspaceSessionPane: View {
             }
         }
         .padding(.horizontal, AppSpacing.lg)
-        .frame(height: 44)
+        .frame(height: 38)
         .background(theme.bgHeader)
     }
 
@@ -795,25 +856,22 @@ private struct WorkspaceSessionPane: View {
             Button {
                 showModelPopover.toggle()
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "cpu")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(theme.textSecondary)
+                HStack(spacing: 4) {
                     Text(verbatim: pillTitle)
-                        .font(AppTypography.captionMedium)
-                        .foregroundStyle(theme.textPrimary)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down")
+                    Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(theme.textTertiary)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 6)
                 .frame(height: 24)
-                .background(theme.surface, in: Capsule())
-                .overlay(Capsule().strokeBorder(theme.hairlineBorder, lineWidth: 0.75))
+                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
             }
             .buttonStyle(.plain)
             .disabled(!canAct)
+            .help("Switch model (⌘/)")
             .popover(isPresented: $showModelPopover, arrowEdge: .top) {
                 TwoColumnModelPickerPopover(
                     providers: store.providers.filter { $0.enabled && !$0.models.isEmpty },
@@ -827,6 +885,17 @@ private struct WorkspaceSessionPane: View {
                     onSelect: { provider, model in
                         showModelPopover = false
                         guard owns(visit), canAct else { return }
+                        let currentMode = thread.interactionMode == "plan" ? "plan" : "default"
+                        MacPreferences.shared.setRememberedModel(
+                            RememberedModeModel(
+                                providerInstanceId: provider.instanceId,
+                                driver: provider.driver,
+                                model: model.slug,
+                                effortValue: nil,
+                                effortOptionId: model.reasoningOptionId
+                            ),
+                            forMode: currentMode
+                        )
                         store.selectActiveThreadModel(
                             providerInstanceId: provider.instanceId,
                             driver: provider.driver,
@@ -850,130 +919,182 @@ private struct WorkspaceSessionPane: View {
     }
 
     @ViewBuilder
-    private var modeTogglePill: some View {
-        let visit = draft.visit
-        if isPrimary, let thread, let visit {
-            let isPlan = thread.interactionMode == "plan"
-            let selection = thread.modelSelection?.descriptor
-            let providerDescriptors = store.providers.map(\.descriptor)
-            let modelTarget = ThreadModelSelectionResolver.resolveTarget(
-                selection: selection,
-                providers: providerDescriptors
-            )
-            let currentEffort = ThreadModelSelectionResolver.effort(
-                from: selection,
-                preferredOptionId: modelTarget?.effortOptionId,
-                knownChoices: modelTarget?.reasoningOptions ?? [],
-                excludedOptionIds: modelTarget?.excludedReasoningOptionIds ?? []
-            )
-            let effortChoices = ThreadModelSelectionResolver.effortMenuChoices(for: modelTarget)
+    private func composerOptionsPopover(visit: ComposerDraftState.Visit) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
             Button {
-                guard owns(visit), canAct else { return }
-                store.setActiveThreadInteractionMode(isPlan ? "default" : "plan")
+                showComposerOptionsPopover = false
+                pickImages(for: visit)
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: isPlan ? "map" : "bolt.fill")
-                        .font(.system(size: 10))
-                    Text(isPlan ? "Plan" : "Build")
-                        .font(AppTypography.captionMedium)
+                HStack(spacing: 8) {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 11.5))
+                        .frame(width: 16)
+                    Text("Attach Files or Images…")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Text("⌘V")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(theme.textTertiary)
                 }
-                .foregroundStyle(isPlan ? theme.accentText : theme.textSecondary)
+                .foregroundStyle(theme.textPrimary)
                 .padding(.horizontal, 8)
-                .frame(height: 24)
-                .background(isPlan ? theme.accentSoft : theme.surface, in: Capsule())
-                .overlay(Capsule().strokeBorder(isPlan ? theme.accentBorder : theme.hairlineBorder, lineWidth: 0.75))
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(!canAct)
-            .help(isPlan ? "Switch to Build (Default) mode" : "Switch to Plan mode")
 
-            Menu {
-                ForEach(effortChoices) { choice in
-                    let isChecked = choice.id.isEmpty
-                        ? !currentEffort.isExplicit
-                        : (currentEffort.rawValue?.caseInsensitiveCompare(choice.id) == .orderedSame
-                            || currentEffort.level?.rawValue == choice.id)
-                    Button {
-                        guard owns(visit), canAct, !store.isActiveThreadModelSwitchPending,
-                              let target = modelTarget, target.supportsEffortEditing else { return }
-                        store.setActiveThreadModelWithEffort(
-                            providerInstanceId: target.providerInstanceId,
-                            driver: target.driver,
-                            model: target.model,
-                            effortValue: choice.wireValue,
-                            effortOptionId: target.effortOptionId,
-                            preservedOptions: target.preservedOptions
-                        )
-                    } label: {
-                        if isChecked {
-                            Label("Effort: \(choice.label)", systemImage: "checkmark")
-                        } else {
-                            Text("Effort: \(choice.label)")
+            if isPrimary, let thread {
+                let isPlan = thread.interactionMode == "plan"
+                let selection = thread.modelSelection?.descriptor
+                let providerDescriptors = store.providers.map(\.descriptor)
+                let modelTarget = ThreadModelSelectionResolver.resolveTarget(
+                    selection: selection,
+                    providers: providerDescriptors
+                )
+                let currentEffort = ThreadModelSelectionResolver.effort(
+                    from: selection,
+                    preferredOptionId: modelTarget?.effortOptionId,
+                    knownChoices: modelTarget?.reasoningOptions ?? [],
+                    excludedOptionIds: modelTarget?.excludedReasoningOptionIds ?? []
+                )
+                let effortChoices = ThreadModelSelectionResolver.effortMenuChoices(for: modelTarget)
+
+                Divider().opacity(0.5)
+
+                Button {
+                    guard owns(visit), canAct else { return }
+                    let targetMode = isPlan ? "default" : "plan"
+                    switchInteractionModeWithMemory(
+                        to: targetMode,
+                        currentThread: thread,
+                        currentTarget: modelTarget,
+                        currentEffort: currentEffort
+                    )
+                    showComposerOptionsPopover = false
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: isPlan ? "list.bullet.clipboard.fill" : "list.bullet.clipboard")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(isPlan ? theme.accentText : theme.textSecondary)
+                            .frame(width: 16)
+                        Text("Plan Mode")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.textPrimary)
+                        Spacer()
+                        Text(isPlan ? "On" : "Off")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(isPlan ? theme.accentText : theme.textTertiary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(isPlan ? theme.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canAct)
+
+                if modelTarget?.supportsEffortEditing == true, effortChoices.count > 1 {
+                    Divider().opacity(0.5)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Reasoning Effort")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(theme.textTertiary)
+                            .padding(.horizontal, 8)
+                        HStack(spacing: 4) {
+                            ForEach(effortChoices) { choice in
+                                let isChecked = choice.id.isEmpty
+                                    ? !currentEffort.isExplicit
+                                    : (currentEffort.rawValue?.caseInsensitiveCompare(choice.id) == .orderedSame
+                                        || currentEffort.level?.rawValue == choice.id)
+                                Button {
+                                    guard owns(visit), canAct, !store.isActiveThreadModelSwitchPending,
+                                          let target = modelTarget else { return }
+                                    let currentMode = thread.interactionMode == "plan" ? "plan" : "default"
+                                    MacPreferences.shared.setRememberedModel(
+                                        RememberedModeModel(
+                                            providerInstanceId: target.providerInstanceId,
+                                            driver: target.driver,
+                                            model: target.model,
+                                            effortValue: choice.wireValue,
+                                            effortOptionId: target.effortOptionId
+                                        ),
+                                        forMode: currentMode
+                                    )
+                                    store.setActiveThreadModelWithEffort(
+                                        providerInstanceId: target.providerInstanceId,
+                                        driver: target.driver,
+                                        model: target.model,
+                                        effortValue: choice.wireValue,
+                                        effortOptionId: target.effortOptionId,
+                                        preservedOptions: target.preservedOptions
+                                    )
+                                    showComposerOptionsPopover = false
+                                } label: {
+                                    Text(choice.label)
+                                        .font(.system(size: 11, weight: isChecked ? .semibold : .regular))
+                                        .foregroundStyle(isChecked ? theme.accentText : theme.textSecondary)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3.5)
+                                        .background(isChecked ? theme.accentSoft : theme.bgSubtle, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
+                        .padding(.horizontal, 8)
                     }
                 }
-            } label: {
-                HStack(spacing: 3.5) {
-                    Image(systemName: "brain")
-                        .font(.system(size: 10))
-                        .foregroundStyle(currentEffort.isExplicit ? theme.accentText : theme.textSecondary)
-                    Text(verbatim: currentEffort.label)
-                        .font(AppTypography.captionMedium)
-                        .foregroundStyle(currentEffort.isExplicit ? theme.accentText : theme.textSecondary)
-                }
-                .padding(.horizontal, 7.5)
-                .frame(height: 24)
-                .background(currentEffort.isExplicit ? theme.accentSoft : theme.surface, in: Capsule())
-                .overlay(Capsule().strokeBorder(currentEffort.isExplicit ? theme.accentBorder : theme.hairlineBorder, lineWidth: 0.75))
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .disabled(!canAct || store.isActiveThreadModelSwitchPending || modelTarget?.supportsEffortEditing != true)
-            .help("Reasoning Effort")
 
-            let rMode = ThreadRuntimeMode.resolve(thread.runtimeMode)
-            Menu {
-                ForEach(ThreadRuntimeMode.allCases) { mode in
-                    Button {
-                        guard owns(visit), canAct else { return }
-                        store.setActiveThreadRuntimeMode(mode.rawValue)
-                    } label: {
-                        if rMode == mode {
-                            Label(mode.menuLabel, systemImage: "checkmark")
-                        } else {
-                            Label(mode.menuLabel, systemImage: mode.symbolName)
+                Divider().opacity(0.5)
+                let rMode = ThreadRuntimeMode.resolve(thread.runtimeMode)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Runtime Access")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(theme.textTertiary)
+                        .padding(.horizontal, 8)
+                    ForEach(ThreadRuntimeMode.allCases) { mode in
+                        let selected = rMode == mode
+                        Button {
+                            guard owns(visit), canAct else { return }
+                            store.setActiveThreadRuntimeMode(mode.rawValue)
+                            showComposerOptionsPopover = false
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: mode.symbolName)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(selected ? theme.accentText : theme.textSecondary)
+                                    .frame(width: 16)
+                                Text(mode.menuLabel)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(selected ? theme.textEmphasis : theme.textPrimary)
+                                Spacer()
+                                if selected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(theme.accentText)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(selected ? theme.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
-            } label: {
-                HStack(spacing: 3.5) {
-                    Image(systemName: rMode.symbolName)
-                        .font(.system(size: 10))
-                        .foregroundStyle(theme.textSecondary)
-                    Text(rMode.pillLabel)
-                        .font(AppTypography.captionMedium)
-                        .foregroundStyle(theme.textSecondary)
-                }
-                .padding(.horizontal, 7.5)
-                .frame(height: 24)
-                .background(theme.surface, in: Capsule())
-                .overlay(Capsule().strokeBorder(theme.hairlineBorder, lineWidth: 0.75))
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .disabled(!canAct)
-            .help("Runtime Permission Mode")
         }
+        .padding(8)
+        .frame(width: 248)
+        .background(theme.elevated)
     }
 
     private func sessionBody(_ thread: FfiThreadDetailViewModel, visit: ComposerDraftState.Visit) -> some View {
         let generation = store.connectionGeneration
         return VStack(spacing: 0) {
-            if !canAct || (surface == .conversation && thread.hasMoreHistory) {
+            if !canAct {
                 HStack {
-                    if !canAct { Text("Not live. Actions are paused.") }
+                    Text("Not live. Actions are paused.")
                     Spacer()
-                    if surface == .conversation && thread.hasMoreHistory { Text("Recent messages") }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -1001,8 +1122,30 @@ private struct WorkspaceSessionPane: View {
                     onReusePrompt: { text in
                         store.reusePromptInActiveComposer(text, secondary: !isPrimary)
                     },
+                    onRevertPrompt: { text, runId in
+                        if isRunLive {
+                            store.showPaneError("Interrupt the current turn before reverting checkpoints.", secondary: !isPrimary)
+                            return
+                        }
+                        let target = runId.flatMap { store.resolveRollbackTarget(threadId: thread.threadId, runId: $0) }
+                        pendingRevert = PendingRevertRequest(
+                            threadId: thread.threadId,
+                            promptText: text,
+                            target: target,
+                            secondary: !isPrimary
+                        )
+                    },
                     onForkResponse: { content, runId in
                         store.forkThreadFromResponse(content, runId: runId, secondary: !isPrimary)
+                    },
+                    onAskInSideThread: { quote in
+                        let trimmedQuote = quote.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmedQuote.isEmpty else { return }
+                        let framed = trimmedQuote
+                            .components(separatedBy: .newlines)
+                            .map { "> \($0)" }
+                            .joined(separator: "\n") + "\n\nExplain or follow up on the quoted passage above."
+                        store.startSideChat(fromThreadId: thread.threadId, prompt: framed, secondary: !isPrimary)
                     },
                     onOpenChildThread: { childThreadId in
                         store.openChildThread(childThreadId)
@@ -1066,10 +1209,23 @@ private struct WorkspaceSessionPane: View {
                     checkpointErrorMessage: diffError,
                     refreshCheckpoint: { if owns(visit) { refreshDiff() } },
                     selectedFileID: $selectedFileID,
+                    isAgentRunning: thread.activeRunId != nil,
                     onSendReview: { reviewMarkdown in
                         guard owns(visit) else { return }
                         if isPrimary { store.editDraft(reviewMarkdown, on: visit) }
                         else { store.editSecondaryDraft(reviewMarkdown, on: visit) }
+                        surface = .conversation
+                    },
+                    onSendReviewImmediately: { reviewMarkdown in
+                        guard owns(visit), let tid = threadId else { return }
+                        store.dispatchCustomMessage(
+                            threadId: tid,
+                            text: reviewMarkdown,
+                            freshContext: false,
+                            runId: thread.steerableRunId ?? thread.activeRunId,
+                            queueIfActive: thread.activeRunId != nil,
+                            secondary: !isPrimary
+                        )
                         surface = .conversation
                     }
                 )
@@ -1117,6 +1273,39 @@ private struct WorkspaceSessionPane: View {
                     .frame(maxWidth: .infinity)
             }
 
+            let blockedChildren = store.sidebar.threads.filter {
+                !$0.archived && $0.parentThreadId == thread.threadId && $0.pendingRequestId != nil
+            }
+            if !blockedChildren.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "hand.raised.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.statusWarning)
+                    Text(blockedChildren.count == 1
+                         ? "Subagent \"\(blockedChildren[0].title)\" is waiting for approval"
+                         : "\(blockedChildren.count) subagents are waiting for approval")
+                        .font(AppTypography.captionMedium)
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    Button("Jump") {
+                        store.openChildThread(blockedChildren[0].id)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(theme.statusWarning.opacity(colorScheme == .dark ? 0.14 : 0.10), in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                        .strokeBorder(theme.statusWarning.opacity(0.38), lineWidth: 0.75)
+                )
+                .frame(maxWidth: 780)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 6)
+            }
+
             if thread.subagents.contains(where: \.isRunning) {
                 LiveSubagentStripView(
                     subagents: thread.subagents,
@@ -1134,11 +1323,15 @@ private struct WorkspaceSessionPane: View {
 
             composer(visit, runId: thread.activeRunId)
 
-            if showTerminalDrawer, let tid = threadId, let checkout = store.checkoutTarget(for: tid) {
+            // Keep terminal drawer mounted once opened so collapsing hides it without tearing down the live PTY session.
+            if (showTerminalDrawer || hasMountedTerminalDrawer),
+               let tid = threadId,
+               let checkout = store.checkoutTarget(for: tid) {
                 TerminalDrawerView(
                     threadId: tid,
                     cwd: checkout.path,
-                    worktreePath: checkout.isWorktree ? checkout.path : nil
+                    worktreePath: checkout.isWorktree ? checkout.path : nil,
+                    isCollapsed: !showTerminalDrawer
                 ) {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         showTerminalDrawer = false
@@ -1151,6 +1344,85 @@ private struct WorkspaceSessionPane: View {
                 ThreadFamilySheet(threadId: tid, isSecondary: !isPrimary).environment(store)
             }
         }
+        .sheet(item: $reauthProviderSheet) { item in
+            ProviderAuthSheet(provider: item.provider).environment(store)
+        }
+        .confirmationDialog(
+            pendingRevert?.target != nil ? "Revert to before this message?" : "Revert unavailable for this turn",
+            isPresented: Binding(
+                get: { pendingRevert != nil },
+                set: { if !$0 { pendingRevert = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let req = pendingRevert {
+                if let target = req.target {
+                    if target.canRestoreFiles {
+                        Button("Revert & Restore Files", role: .destructive) {
+                            pendingRevert = nil
+                            store.rollbackToCheckpoint(
+                                threadId: req.threadId,
+                                target: target,
+                                restoreFiles: true,
+                                restoredPrompt: req.promptText,
+                                secondary: req.secondary
+                            )
+                        }
+                    }
+                    Button("Revert Conversation Only", role: target.canRestoreFiles ? nil : .destructive) {
+                        pendingRevert = nil
+                        store.rollbackToCheckpoint(
+                            threadId: req.threadId,
+                            target: target,
+                            restoreFiles: false,
+                            restoredPrompt: req.promptText,
+                            secondary: req.secondary
+                        )
+                    }
+                    Button("Copy to Composer Only") {
+                        pendingRevert = nil
+                        store.reusePromptInActiveComposer(req.promptText, secondary: req.secondary)
+                    }
+                } else {
+                    Button("Copy to Composer") {
+                        pendingRevert = nil
+                        store.reusePromptInActiveComposer(req.promptText, secondary: req.secondary)
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingRevert = nil
+                }
+            }
+        } message: {
+            if let req = pendingRevert {
+                if req.target != nil {
+                    Text("Removes this message and all following turns from the thread and restores the prompt into the composer.")
+                } else {
+                    Text("This turn does not have a rewindable checkpoint. You can still copy the prompt into the composer.")
+                }
+            }
+        }
+    }
+
+    private var activeThreadProviderEntry: FfiProviderEntry? {
+        if let instanceId = thread?.modelSelection?.instanceId ?? thread?.providerInstanceId,
+           let matched = store.providers.first(where: { $0.instanceId == instanceId }) {
+            return matched
+        }
+        if let driver = thread?.modelSelection?.provider {
+            return store.providers.first(where: { $0.driver == driver && $0.isDefault })
+                ?? store.providers.first(where: { $0.driver == driver && $0.enabled })
+                ?? store.providers.first(where: { $0.driver == driver })
+        }
+        return nil
+    }
+
+    private func openProvidersSettings() {
+        openSettings()
+        NotificationCenter.default.post(
+            name: Notification.Name("zxcz.openSettingsSection"),
+            object: "providers"
+        )
     }
 
     private func approval(_ request: FfiPendingRequestCard, visit: ComposerDraftState.Visit, generation: UUID) -> some View {
@@ -1197,13 +1469,142 @@ private struct WorkspaceSessionPane: View {
         let pendingImages = store.pendingAttachments(for: visit, secondary: !isPrimary)
         let sending = draft.isSending || store.isRichSending(secondary: !isPrimary)
         let canSend = canAct && !sending && (!currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty)
-        let hint = prefs.sendWithCommandEnter ? "Message…  (/ commands · @ files · ⌘V image · ⌘↩ Send)" : "Message…  (/ commands · @ files · ⌘V image · ↩ Send)"
+        let steerableRunId = thread?.steerableRunId
+        let defaultQueueIfActive = prefs.followUpBehavior == .queue
+        let trimmedText = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let followUpDecision = ComposerFollowUpResolver.resolve(
+            hasActiveRun: runId != nil,
+            hasSteerableRun: steerableRunId != nil,
+            defaultQueueIfActive: defaultQueueIfActive,
+            invertModifierHeld: invertFollowUpPreview,
+            trimmedText: trimmedText
+        )
+        let willSteerOnSend = followUpDecision.willSteer
+        let hint: String = {
+            if runId != nil {
+                return willSteerOnSend
+                    ? "Steer active run…  (hold ⌥ to Queue · / commands)"
+                    : "Queue a follow-up…  (hold ⌥ to Steer · / commands)"
+            }
+            return "Ask anything…  (/ commands · @ files)"
+        }()
         let filteredSlash = filteredSlashCommands
         let activeMentionResults = popup.visit == visit ? popup.mentionResults : []
         let activePopupCount = !filteredSlash.isEmpty ? min(filteredSlash.count, 8) : min(activeMentionResults.count, 6)
         let queuedRuns = thread?.queuedRuns ?? []
+        let outboxItems = store.outboxItems(for: threadId)
+        let quotaWait = store.activeQuotaWait(for: threadId)
         let remoteStop = threadId.flatMap { store.unconfirmedRemoteStopPresentation(for: $0, detail: thread) }
+        let paneError = isPrimary ? store.primaryError : store.secondaryError
+        let authExpiryBanner: (provider: FfiProviderEntry, detail: String, signature: String)? = {
+            guard let tid = threadId, let provider = activeThreadProviderEntry else { return nil }
+            guard let detail = ProviderAuthExpiryDetector.expiryDetail(
+                enabled: provider.enabled,
+                installed: provider.installed,
+                authStatus: provider.authStatus,
+                statusMessage: provider.statusMessage,
+                usageUnavailableMessage: provider.usageUnavailableMessage,
+                paneError: paneError
+            ) else {
+                return nil
+            }
+            let signature = ProviderAuthExpiryDetector.failureSignature(authStatus: provider.authStatus, detail: detail)
+            let envId = store.activeProfile?.environmentId ?? ""
+            guard !authExpiryDismissals.isDismissed(
+                environmentId: envId,
+                threadId: tid,
+                instanceId: provider.instanceId,
+                signature: signature
+            ) else {
+                return nil
+            }
+            return (provider, detail, signature)
+        }()
         return VStack(alignment: .leading, spacing: 6) {
+            if let expiry = authExpiryBanner, let tid = threadId {
+                let canDirectReauth = store.canManageServerProviders && (expiry.provider.canAuthenticate || expiry.provider.canLogout)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.statusDanger)
+                        .padding(.top, 1.5)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(expiry.provider.displayName) authentication expired")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text(expiry.detail.isEmpty ? "Session expired or revoked. Sign in again to continue." : expiry.detail)
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 6)
+                    if canDirectReauth {
+                        Button("Re-authenticate") {
+                            reauthProviderSheet = ProviderReauthSheetItem(provider: expiry.provider)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.statusDanger)
+                        .controlSize(.mini)
+                    } else if store.canManageServerProviders {
+                        Button("Open Providers") {
+                            openProvidersSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    Button {
+                        authExpiryDismissals.dismiss(
+                            environmentId: store.activeProfile?.environmentId ?? "",
+                            threadId: tid,
+                            instanceId: expiry.provider.instanceId,
+                            signature: expiry.signature
+                        )
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
+                    .help("Dismiss")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(theme.statusDanger.opacity(colorScheme == .dark ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.statusDanger.opacity(0.36), lineWidth: 0.7))
+            }
+
+            if let quotaWait, let tid = threadId {
+                HStack(spacing: 8) {
+                    Image(systemName: "hourglass.badge.exclamationmark")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.statusWarning)
+                    Text("\(quotaWait.providerLabel) · Quota limit · Retry at \(quotaWait.retryAt.formatted(date: .omitted, time: .standard))")
+                        .font(AppTypography.captionMedium.monospacedDigit())
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    Button("Cancel") {
+                        store.cancelQuotaWait(for: tid)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    if isPrimary {
+                        Button("Switch Model") {
+                            store.cancelQuotaWait(for: tid)
+                            showModelPopover = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(theme.statusWarning.opacity(colorScheme == .dark ? 0.14 : 0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.statusWarning.opacity(0.36), lineWidth: 0.7))
+            }
+
             if let remoteStop, let tid = threadId {
                 let retrying = store.isRetryingRemoteStop(threadId: tid)
                 HStack(alignment: .top, spacing: 8) {
@@ -1234,6 +1635,10 @@ private struct WorkspaceSessionPane: View {
                 .padding(.vertical, 7)
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.orange.opacity(0.38), lineWidth: 0.7))
+            }
+
+            if !outboxItems.isEmpty, let tid = threadId {
+                outboxShelfView(items: outboxItems, threadId: tid, visit: visit)
             }
 
             if !queuedRuns.isEmpty, let tid = threadId {
@@ -1489,7 +1894,17 @@ private struct WorkspaceSessionPane: View {
                     hasActivePopup: activePopupCount > 0,
                     requestedCursorLocation: requestedCursorLocation,
                     cursorSyncToken: cursorSyncToken,
-                    onSubmit: { send(visit, runId: runId, queueIfActive: false) },
+                    onSubmit: {
+                        send(visit, runId: runId, queueIfActive: defaultQueueIfActive)
+                    },
+                    onInvertSubmit: {
+                        send(visit, runId: runId, queueIfActive: !defaultQueueIfActive)
+                    },
+                    onInvertModifierPreviewChange: { active in
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            invertFollowUpPreview = active
+                        }
+                    },
                     onSteerNextQueued: {
                         guard canAct, let tid = threadId, let first = (thread?.queuedRuns ?? []).first else { return false }
                         let steerableRunId = thread?.steerableRunId
@@ -1541,22 +1956,84 @@ private struct WorkspaceSessionPane: View {
                 .frame(height: composerHeight)
             }
 
+            // Simplified 3-control composer bar: '+' popover, borderless model name, and circular/rounded send action
             HStack(spacing: 6) {
                 Button {
-                    pickImages(for: visit)
+                    showComposerOptionsPopover.toggle()
                 } label: {
-                    Image(systemName: "paperclip")
+                    Image(systemName: "plus")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(theme.textSecondary)
+                        .foregroundStyle(showComposerOptionsPopover ? theme.accentText : theme.textSecondary)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(showComposerOptionsPopover ? theme.accentSoft : Color.clear)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(showComposerOptionsPopover ? theme.accentBorder : theme.hairlineBorder, lineWidth: 0.75)
+                        )
                 }
-                .buttonStyle(QuietIconButtonStyle(size: 26, cornerRadius: AppRadius.sm))
+                .buttonStyle(.plain)
                 .disabled(!canAct || sending)
-                .help("Attach files or images (or drag & drop any file)")
+                .help("Attach files, toggle Plan mode, Reasoning Effort & Runtime Access")
+                .popover(isPresented: $showComposerOptionsPopover, arrowEdge: .top) {
+                    composerOptionsPopover(visit: visit)
+                }
 
                 modelMenuPill
-                modeTogglePill
+
+                // Show Plan / explicit Effort badges ONLY when non-default so normal state stays clean
+                if isPrimary, let thread {
+                    if thread.interactionMode == "plan" {
+                        Button {
+                            guard owns(visit), canAct else { return }
+                            let selection = thread.modelSelection?.descriptor
+                            let providerDescriptors = store.providers.map(\.descriptor)
+                            let target = ThreadModelSelectionResolver.resolveTarget(selection: selection, providers: providerDescriptors)
+                            let effort = ThreadModelSelectionResolver.effort(
+                                from: selection,
+                                preferredOptionId: target?.effortOptionId,
+                                knownChoices: target?.reasoningOptions ?? [],
+                                excludedOptionIds: target?.excludedReasoningOptionIds ?? []
+                            )
+                            switchInteractionModeWithMemory(to: "default", currentThread: thread, currentTarget: target, currentEffort: effort)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("Plan")
+                                    .font(.system(size: 11, weight: .medium))
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                            }
+                            .foregroundStyle(theme.accentText)
+                            .padding(.horizontal, 6)
+                            .frame(height: 20)
+                            .background(theme.accentSoft, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Plan mode active — click to return to normal mode")
+                    }
+
+                    let selection = thread.modelSelection?.descriptor
+                    let providerDescriptors = store.providers.map(\.descriptor)
+                    let target = ThreadModelSelectionResolver.resolveTarget(selection: selection, providers: providerDescriptors)
+                    let effort = ThreadModelSelectionResolver.effort(
+                        from: selection,
+                        preferredOptionId: target?.effortOptionId,
+                        knownChoices: target?.reasoningOptions ?? [],
+                        excludedOptionIds: target?.excludedReasoningOptionIds ?? []
+                    )
+                    if effort.isExplicit {
+                        Text(effort.label)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                            .padding(.horizontal, 5)
+                            .frame(height: 20)
+                            .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                }
+
                 Spacer(minLength: 6)
-                let steerableRunId = thread?.steerableRunId
                 if let runId {
                     Button(role: .destructive) {
                         guard owns(visit), canAct, thread?.activeRunId == runId else { return }
@@ -1564,72 +2041,95 @@ private struct WorkspaceSessionPane: View {
                         else { store.interruptSecondaryRun(on: visit, runId: runId) }
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "stop.fill").font(.system(size: 9))
-                            Text("Stop").font(AppTypography.captionMedium)
+                            Image(systemName: "stop.fill").font(.system(size: 8.5))
+                            Text("Stop").font(.system(size: 11.5, weight: .medium))
                         }
                         .padding(.horizontal, 9)
                         .frame(height: 24)
-                        .background(theme.statusDanger.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
-                        .overlay(Capsule().strokeBorder(theme.statusDanger.opacity(0.28), lineWidth: 0.75))
+                        .background(theme.statusDanger.opacity(colorScheme == .dark ? 0.16 : 0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(theme.statusDanger.opacity(0.30), lineWidth: 0.75))
                         .foregroundStyle(theme.statusDangerText)
                     }
                     .buttonStyle(.plain)
                     .disabled(!canAct)
+                    .help("Stop active run (⌘.)")
 
-                    if steerableRunId != nil {
+                    if canSend {
+                        let effectiveQueue = followUpDecision.willQueue
                         Button {
-                            send(visit, runId: runId, queueIfActive: true)
+                            send(visit, runId: runId, queueIfActive: effectiveQueue)
                         } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: "text.append").font(.system(size: 10))
-                                Text("Queue").font(AppTypography.captionMedium)
+                                Image(systemName: willSteerOnSend ? "arrow.up" : "text.append")
+                                    .font(.system(size: willSteerOnSend ? 10.5 : 10, weight: .bold))
+                                Text(willSteerOnSend ? "Steer" : "Queue")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                if followUpDecision.isInvertedPreview {
+                                    Text("⌥↩")
+                                        .font(AppTypography.micro)
+                                        .opacity(0.85)
+                                }
                             }
-                            .foregroundStyle(canSend ? theme.textPrimary : theme.textTertiary)
+                            .foregroundStyle(theme.accentOnSolid)
+                            .frame(minWidth: 24, minHeight: 24)
                             .padding(.horizontal, 9)
-                            .frame(height: 24)
-                            .background(theme.surface, in: Capsule())
-                            .overlay(Capsule().strokeBorder(theme.subtleBorder, lineWidth: 0.75))
+                            .background(
+                                followUpDecision.isInvertedPreview
+                                    ? theme.statusInfo
+                                    : theme.accentSolidFill,
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
                         }
                         .buttonStyle(.plain)
-                        .disabled(!canSend)
-                        .help("Queue message to run after active turn finishes")
-                    }
-                }
-                Button {
-                    send(visit, runId: runId, queueIfActive: false)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold))
-                        if steerableRunId != nil {
-                            Text("Steer").font(AppTypography.captionMedium)
+                        .help(willSteerOnSend
+                            ? "Steer active run (hold ⌥ or press ⌥↩ to Queue instead)"
+                            : "Queue follow-up after current run (hold ⌥ or press ⌥↩ to Steer instead)")
+                        .contextMenu {
+                            if steerableRunId != nil {
+                                Button("Steer Active Run") {
+                                    send(visit, runId: runId, queueIfActive: false)
+                                }
+                                Button("Queue After Active Run") {
+                                    send(visit, runId: runId, queueIfActive: true)
+                                }
+                            }
                         }
                     }
-                    .foregroundStyle(canSend ? theme.accentOnSolid : theme.textTertiary)
-                    .frame(minWidth: 26, minHeight: 26)
-                    .padding(.horizontal, steerableRunId != nil ? 9 : 0)
-                    .background(canSend ? theme.accentSolidFill : theme.bgSubtle, in: Capsule())
+                } else {
+                    Button {
+                        send(visit, runId: nil, queueIfActive: false)
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(canSend ? theme.accentOnSolid : theme.textTertiary)
+                            .frame(width: 24, height: 24)
+                            .background(
+                                canSend ? theme.accentSolidFill : theme.bgSubtle,
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .help("Send message")
                 }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
-                .help(steerableRunId != nil ? "Steer active run" : (runId != nil ? "Queue message" : "Send message"))
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 11)
-        .padding(.bottom, 9)
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
         .background(
-            RoundedRectangle(cornerRadius: AppRadius.xl, style: .continuous)
-                .fill(colorScheme == .dark ? theme.elevated : theme.canvas)
+            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                .fill(theme.surface)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: AppRadius.xl, style: .continuous)
+            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
                 .strokeBorder(
                     isDropTargeted
                         ? theme.accent
                         : (composerFocused
-                            ? theme.accent.opacity(colorScheme == .dark ? 0.78 : 0.72)
-                            : (composerHovered ? theme.strongBorder : theme.subtleBorder)),
-                    lineWidth: isDropTargeted ? 1.5 : (composerFocused ? 1.35 : 0.9)
+                            ? theme.accent
+                            : (composerHovered ? theme.strongBorder : theme.borderDefault)),
+                    lineWidth: isDropTargeted ? 1.5 : 1.0
                 )
         )
         .onHover { hovering in
@@ -1669,37 +2169,11 @@ private struct WorkspaceSessionPane: View {
             }
             return true
         }
-        .shadow(
-            color: composerFocused
-                ? theme.accent.opacity(colorScheme == .dark ? 0.12 : 0.08)
-                : theme.cardShadow,
-            radius: composerFocused ? 14 : 16,
-            y: composerFocused ? 5 : 7
-        )
-        .overlay(alignment: .bottom) {
-            let row = threadId.flatMap { store.threadsById[$0] }
-            HStack(spacing: 8) {
-                if let branch = row?.branch, !branch.isEmpty {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 10))
-                        Text(branch)
-                            .font(.system(size: 11, design: .monospaced))
-                    }
-                    .foregroundStyle(.tertiary)
-                }
-                Spacer()
-                Text(prefs.sendWithCommandEnter ? "⌘↩ Send · ↩ New line" : "↩ Send · ⇧↩ New line")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 6)
-            .offset(y: 22)
-        }
-        .frame(maxWidth: 780)
+        .frame(maxWidth: 760)
         .padding(.horizontal, 24)
+        .padding(.bottom, 12)
         .padding(.top, 4)
-        .padding(.bottom, 30)
+        .padding(.bottom, 24)
         .frame(maxWidth: .infinity)
     }
 
@@ -2005,8 +2479,20 @@ private struct WorkspaceSessionPane: View {
                 applyModelSlashQuery(query, on: visit)
                 return
             case .setInteractionMode(let mode):
-                if isPrimary { store.setActiveThreadInteractionMode(mode) }
-                else { store.setSecondaryThreadInteractionMode(mode, on: visit) }
+                if isPrimary, let currentThread = thread {
+                    let sel = currentThread.modelSelection?.descriptor
+                    let providers = store.providers.map(\.descriptor)
+                    let target = ThreadModelSelectionResolver.resolveTarget(selection: sel, providers: providers)
+                    let effort = ThreadModelSelectionResolver.effort(
+                        from: sel,
+                        preferredOptionId: target?.effortOptionId,
+                        knownChoices: target?.reasoningOptions ?? [],
+                        excludedOptionIds: target?.excludedReasoningOptionIds ?? []
+                    )
+                    switchInteractionModeWithMemory(to: mode, currentThread: currentThread, currentTarget: target, currentEffort: effort)
+                } else {
+                    store.setSecondaryThreadInteractionMode(mode, on: visit)
+                }
                 setDraftText("", on: visit, moveCaretTo: 0)
                 return
             case .audit(let focus):
@@ -2069,21 +2555,19 @@ private struct WorkspaceSessionPane: View {
             return
         }
 
-        // Use the rich path whenever images are attached or user explicitly chose Queue.
+        // Use the rich path whenever images are attached, an active run is steerable, or user chose Queue.
         let steerableRunId = thread?.steerableRunId
-        if !pendingImages.isEmpty || (queueIfActive && runId != nil) {
-            let mode: String
-            let targetRunId: String?
-            if let steerableRunId, !queueIfActive {
-                mode = "steer_active"
-                targetRunId = steerableRunId
-            } else if runId != nil {
-                mode = "queue_after_active"
-                targetRunId = nil
-            } else {
-                mode = "start_immediately"
-                targetRunId = nil
-            }
+        let trimmedForDispatch = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedDispatch = ComposerFollowUpResolver.resolve(
+            hasActiveRun: runId != nil,
+            hasSteerableRun: steerableRunId != nil,
+            defaultQueueIfActive: queueIfActive,
+            invertModifierHeld: false,
+            trimmedText: trimmedForDispatch
+        )
+        if !pendingImages.isEmpty || runId != nil {
+            let mode = resolvedDispatch.mode.rawValue
+            let targetRunId = resolvedDispatch.willSteer ? steerableRunId : nil
             store.submitRichMessage(
                 on: visit,
                 dispatchMode: mode,
@@ -2094,6 +2578,115 @@ private struct WorkspaceSessionPane: View {
         }
         if isPrimary { store.sendCurrentMessage(on: visit) }
         else { store.sendSecondaryMessage(on: visit) }
+    }
+
+    private func switchInteractionModeWithMemory(
+        to targetMode: String,
+        currentThread: FfiThreadDetailViewModel,
+        currentTarget: ResolvedThreadModelTarget?,
+        currentEffort: ResolvedThreadEffort
+    ) {
+        let prefs = MacPreferences.shared
+        let outgoingMode = currentThread.interactionMode == "plan" ? "plan" : "default"
+        if let currentTarget {
+            prefs.setRememberedModel(
+                RememberedModeModel(
+                    providerInstanceId: currentTarget.providerInstanceId,
+                    driver: currentTarget.driver,
+                    model: currentTarget.model,
+                    effortValue: currentEffort.rawValue,
+                    effortOptionId: currentEffort.optionId ?? currentTarget.effortOptionId
+                ),
+                forMode: outgoingMode
+            )
+        }
+        store.setActiveThreadInteractionMode(targetMode)
+        guard let remembered = prefs.rememberedModel(forMode: targetMode),
+              let provider = store.providers.first(where: { $0.enabled && $0.instanceId == remembered.providerInstanceId }),
+              provider.models.contains(where: { $0.slug == remembered.model }) else {
+            return
+        }
+        let sameModel = currentTarget?.providerInstanceId == remembered.providerInstanceId
+            && currentTarget?.model == remembered.model
+            && currentEffort.rawValue == remembered.effortValue
+        guard !sameModel else { return }
+        store.setActiveThreadModelWithEffort(
+            providerInstanceId: remembered.providerInstanceId,
+            driver: remembered.driver,
+            model: remembered.model,
+            effortValue: remembered.effortValue,
+            effortOptionId: remembered.effortOptionId,
+            preservedOptions: currentTarget?.preservedOptions ?? []
+        )
+    }
+
+    @ViewBuilder
+    private func outboxShelfView(items: [ComposerOutboxEntry], threadId: String, visit: ComposerDraftState.Visit) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: "tray.and.arrow.up.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(theme.statusWarning)
+                Text("\(items.count) unsent in Outbox")
+                    .font(AppTypography.captionMedium)
+                    .foregroundStyle(theme.textPrimary)
+                Spacer()
+                if canAct, items.count > 1 {
+                    Button("Retry All") {
+                        for item in items {
+                            store.retryOutboxItem(item, secondary: !isPrimary)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+            ForEach(items) { item in
+                HStack(spacing: 6) {
+                    Text(item.text.replacingOccurrences(of: "\n", with: " "))
+                        .font(AppTypography.callout)
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if canAct {
+                        Button("Retry") {
+                            store.retryOutboxItem(item, secondary: !isPrimary)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    Button {
+                        setDraftText(item.text, on: visit, moveCaretTo: (item.text as NSString).length)
+                        store.discardOutboxItem(id: item.id, threadId: threadId)
+                    } label: {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 10))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
+                    .help("Restore into composer")
+                    Button {
+                        store.discardOutboxItem(id: item.id, threadId: threadId)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
+                    .help("Discard unsent message")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(theme.bgSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+            }
+        }
+        .padding(.horizontal, AppSpacing.sm)
+        .padding(.vertical, 6)
+        .background(theme.statusWarning.opacity(colorScheme == .dark ? 0.09 : 0.07), in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                .strokeBorder(theme.statusWarning.opacity(0.32), lineWidth: 0.75)
+        )
     }
 
     private var transcriptFindKey: TranscriptFindKey {
@@ -2313,6 +2906,9 @@ private struct TelemetryHudPillView: View {
 
     let isPrimary: Bool
     let subagents: [FfiSubagentSummary]
+    var providerInstanceId: String? = nil
+    var providerDriver: String? = nil
+    var onCompactContext: (() -> Void)? = nil
     @Binding var showThreadFamilySheet: Bool
 
     @State private var showTelemetryPopover = false
@@ -2324,6 +2920,7 @@ private struct TelemetryHudPillView: View {
         let currentRows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows
         let stepsMetrics = TurnStepsMetrics.compute(from: currentRows)
         let tel = isPrimary ? store.liveTelemetry.activeTelemetry : store.liveTelemetry.secondaryTelemetry
+        let isSubAcct = store.isSubscriptionAccount(instanceId: providerInstanceId, driver: providerDriver)
         let hasTelemetryOrExtras = (tel?.hasData == true) || stepsMetrics.latestTurnSteps > 0 || !subagents.isEmpty
 
         if hasTelemetryOrExtras, let tel {
@@ -2348,26 +2945,13 @@ private struct TelemetryHudPillView: View {
                             Text("\(Int(tps.rounded())) tok/s")
                                 .foregroundStyle(theme.doneGreen)
                         }
-                    }
-                    if let ttft = tel.ttftSeconds {
-                        Text(String(format: "%.1fs", ttft))
-                            .foregroundStyle(.secondary)
-                    }
-                    if let cache = tel.cacheHitPercent {
-                        Text(String(format: "%.1f%%", cache))
-                            .foregroundStyle(cache >= 50 ? theme.doneGreen : .secondary)
-                    }
-                    if tel.turnCostUsd != nil {
+                    } else if let cost = tel.turnCostUsd, !(isSubAcct && cost <= 0.000001) {
                         Text(tel.formattedCost)
                             .foregroundStyle(.secondary)
                     }
-                    if stepsMetrics.latestTurnSteps > 0 {
-                        Text(stepsMetrics.latestTurnSteps == 1 ? "1 step" : "\(stepsMetrics.latestTurnSteps) steps")
-                            .foregroundStyle(.secondary)
-                    }
                     if let ctxPct = tel.contextUsedPercent {
-                        Text(String(format: "ctx %.1f%%", ctxPct))
-                            .foregroundStyle(Color(hex: 0x38BDF8))
+                        Text(String(format: "ctx %.0f%%", ctxPct))
+                            .foregroundStyle(theme.statusInfoText)
                     }
                 }
                 .font(.system(size: 10.5, weight: .medium).monospacedDigit())
@@ -2387,6 +2971,13 @@ private struct TelemetryHudPillView: View {
                     steps: stepsMetrics,
                     subagents: subagents,
                     compact: false,
+                    isSubscriptionAccount: isSubAcct,
+                    onCompactContext: onCompactContext.map { action in
+                        {
+                            showTelemetryPopover = false
+                            action()
+                        }
+                    },
                     onOpenChildThread: { childId in
                         showTelemetryPopover = false
                         store.openChildThread(childId)

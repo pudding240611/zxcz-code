@@ -22,7 +22,8 @@ use crate::config::{
 };
 use crate::shell::{AttentionEvent, ShellStore, SidebarViewModel};
 use crate::thread::{
-    CachedThreadSeed, CheckpointTurnSummary, ThreadDelta, ThreadDetailViewModel, ThreadStore,
+    CachedThreadSeed, CheckpointTurnSummary, RollbackTarget, ThreadDelta, ThreadDetailViewModel,
+    ThreadStore,
     ThreadUpdate, ThreadVisit,
 };
 
@@ -300,6 +301,24 @@ impl SupervisorHandle {
             }
         }
         Vec::new()
+    }
+
+    pub async fn rollback_target_for_run(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+    ) -> Option<RollbackTarget> {
+        for slot in &self.threads {
+            let guard = slot.read().await;
+            if let Some(target) = guard
+                .as_ref()
+                .filter(|store| store.visit.as_ref().is_some_and(ThreadVisit::is_current))
+                .and_then(|store| store.rollback_target_for_run(thread_id, run_id))
+            {
+                return Some(target);
+            }
+        }
+        None
     }
 
     pub fn reserve_thread_visit(&self) -> ThreadVisit {

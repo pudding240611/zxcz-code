@@ -27,12 +27,32 @@ enum CodeSyntaxHighlighter {
         let role: TokenRole
     }
 
+    struct CustomPalette: Equatable, Hashable, Sendable {
+        let plain: UInt32
+        let keyword: UInt32
+        let string: UInt32
+        let comment: UInt32
+        let number: UInt32
+        let type: UInt32
+        let function: UInt32
+        let property: UInt32
+        let flag: UInt32
+        let diffAdd: UInt32
+        let diffRemove: UInt32
+        let diffHunk: UInt32
+    }
+
     private struct Palette {
         struct RGB {
             let r: Double
             let g: Double
             let b: Double
             init(_ r: Double, _ g: Double, _ b: Double) { self.r = r; self.g = g; self.b = b }
+            init(hex: UInt32) {
+                self.r = Double((hex >> 16) & 0xFF) / 255.0
+                self.g = Double((hex >> 8) & 0xFF) / 255.0
+                self.b = Double(hex & 0xFF) / 255.0
+            }
             var color: Color { Color(red: r, green: g, blue: b) }
             var nsColor: NSColor { NSColor(srgbRed: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1.0) }
         }
@@ -127,22 +147,38 @@ enum CodeSyntaxHighlighter {
         )
 
         static let dark = Palette(
-            plain: RGB(0.85, 0.87, 0.92),
-            keyword: RGB(0.75, 0.58, 0.97),
-            string: RGB(0.62, 0.81, 0.42),
-            comment: RGB(0.47, 0.51, 0.60),
-            number: RGB(0.96, 0.63, 0.38),
-            type: RGB(0.45, 0.82, 0.92),
-            function: RGB(0.48, 0.66, 0.97),
-            property: RGB(0.52, 0.82, 0.96),
-            flag: RGB(0.92, 0.46, 0.50),
-            diffAdd: RGB(0.54, 0.85, 0.48),
-            diffRemove: RGB(0.94, 0.45, 0.48),
-            diffHunk: RGB(0.75, 0.58, 0.97)
+            plain: RGB(0.80, 0.82, 0.87),
+            keyword: RGB(0.73, 0.60, 0.92),
+            string: RGB(0.58, 0.77, 0.50),
+            comment: RGB(0.45, 0.49, 0.57),
+            number: RGB(0.88, 0.65, 0.44),
+            type: RGB(0.48, 0.77, 0.86),
+            function: RGB(0.51, 0.68, 0.92),
+            property: RGB(0.55, 0.78, 0.90),
+            flag: RGB(0.87, 0.50, 0.54),
+            diffAdd: RGB(0.48, 0.78, 0.55),
+            diffRemove: RGB(0.88, 0.49, 0.52),
+            diffHunk: RGB(0.73, 0.60, 0.92)
         )
 
-        static func forScheme(_ scheme: ColorScheme) -> Palette {
-            scheme == .light ? light : dark
+        static func forScheme(_ scheme: ColorScheme, custom: CustomPalette? = nil) -> Palette {
+            if let custom {
+                return Palette(
+                    plain: RGB(hex: custom.plain),
+                    keyword: RGB(hex: custom.keyword),
+                    string: RGB(hex: custom.string),
+                    comment: RGB(hex: custom.comment),
+                    number: RGB(hex: custom.number),
+                    type: RGB(hex: custom.type),
+                    function: RGB(hex: custom.function),
+                    property: RGB(hex: custom.property),
+                    flag: RGB(hex: custom.flag),
+                    diffAdd: RGB(hex: custom.diffAdd),
+                    diffRemove: RGB(hex: custom.diffRemove),
+                    diffHunk: RGB(hex: custom.diffHunk)
+                )
+            }
+            return scheme == .light ? light : dark
         }
     }
 
@@ -212,6 +248,7 @@ enum CodeSyntaxHighlighter {
         let code: String
         let language: String
         let isDark: Bool
+        let customPalette: CustomPalette?
     }
 
     private final class LRUCache<Key: Hashable, Value> {
@@ -329,6 +366,8 @@ enum CodeSyntaxHighlighter {
 
     private static let cache = HighlightCacheBox()
     private static let maxCodeHighlightBytes = 24_000
+    private static let chunkHighlightSizeBytes = 4_096
+    private static let maxChunkedHighlightBytes = 196_608
     private static let maxDiffHighlightBytes = 32_768
 
     static func cacheCountsForTesting() -> (lines: Int, blocks: Int) {
@@ -338,12 +377,14 @@ enum CodeSyntaxHighlighter {
     static func cachedHighlight(
         _ code: String,
         language: String?,
-        colorScheme: ColorScheme = .dark
+        colorScheme: ColorScheme = .dark,
+        customPalette: CustomPalette? = nil
     ) -> AttributedString? {
         let key = CacheKey(
             code: code,
             language: (language ?? "").lowercased(),
-            isDark: colorScheme == .dark
+            isDark: colorScheme == .dark,
+            customPalette: customPalette
         )
         return cache.get(key)
     }
@@ -352,17 +393,19 @@ enum CodeSyntaxHighlighter {
         _ code: String,
         language: String?,
         colorScheme: ColorScheme = .dark,
-        cacheable: Bool = true
+        cacheable: Bool = true,
+        customPalette: CustomPalette? = nil
     ) -> AttributedString {
         let key = CacheKey(
             code: code,
             language: (language ?? "").lowercased(),
-            isDark: colorScheme == .dark
+            isDark: colorScheme == .dark,
+            customPalette: customPalette
         )
         if cacheable, let cached = cache.get(key) {
             return cached
         }
-        let result = computeAttributedString(code, language: language, colorScheme: colorScheme)
+        let result = computeAttributedString(code, language: language, colorScheme: colorScheme, customPalette: customPalette)
         if cacheable {
             cache.set(result, for: key)
         }
@@ -375,9 +418,10 @@ enum CodeSyntaxHighlighter {
         colorScheme: ColorScheme = .dark,
         fontSize: CGFloat,
         lineHeight: CGFloat? = nil,
-        cacheable: Bool = true
+        cacheable: Bool = true,
+        customPalette: CustomPalette? = nil
     ) -> NSAttributedString {
-        let palette = Palette.forScheme(colorScheme)
+        let palette = Palette.forScheme(colorScheme, custom: customPalette)
         let baseFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         let commentDesc = baseFont.fontDescriptor.withSymbolicTraits(baseFont.fontDescriptor.symbolicTraits.union(.italic))
         let italicFont = NSFont(descriptor: commentDesc, size: fontSize) ?? baseFont
@@ -417,9 +461,10 @@ enum CodeSyntaxHighlighter {
     private static func computeAttributedString(
         _ code: String,
         language: String?,
-        colorScheme: ColorScheme
+        colorScheme: ColorScheme,
+        customPalette: CustomPalette? = nil
     ) -> AttributedString {
-        let palette = Palette.forScheme(colorScheme)
+        let palette = Palette.forScheme(colorScheme, custom: customPalette)
         guard !code.isEmpty else { return AttributedString() }
 
         var copy = code
@@ -551,20 +596,100 @@ enum CodeSyntaxHighlighter {
         }
         let count = bytes.count
         if count > maxCodeHighlightBytes {
-            return [TokenSpan(utf8Start: 0, utf8End: count, utf16Start: 0, utf16End: totalUTF16Length(bytes: bytes), role: .plain)]
+            return scanChunkedSpans(bytes: bytes, fam: fam)
+        }
+        return scanSingleChunkSpans(bytes: bytes, fam: fam, baseUTF8: 0, baseUTF16: 0)
+    }
+
+    /// 4KB line-aligned chunked highlighter for large files (>24KB up to 192KB), preventing
+    /// the plain-text cliff while keeping per-chunk latency bounded.
+    private static func scanChunkedSpans(
+        bytes: UnsafeBufferPointer<UInt8>,
+        fam: Family
+    ) -> [TokenSpan] {
+        let count = bytes.count
+        var spans: [TokenSpan] = []
+        spans.reserveCapacity(min(2_048, max(64, count / 16)))
+
+        var byteCursor = 0
+        var utf16Cursor = 0
+        let limit = min(count, maxChunkedHighlightBytes)
+
+        while byteCursor < limit {
+            var chunkEnd = min(limit, byteCursor + chunkHighlightSizeBytes)
+            // Snap chunk boundary forward to the next newline so lines/tokens never split mid-scalar.
+            while chunkEnd < limit && bytes[chunkEnd - 1] != 0x0A {
+                chunkEnd += 1
+            }
+            let slice = UnsafeBufferPointer(rebasing: bytes[byteCursor..<chunkEnd])
+            let chunkSpans = scanSingleChunkSpans(
+                bytes: slice,
+                fam: fam,
+                baseUTF8: byteCursor,
+                baseUTF16: utf16Cursor
+            )
+            for sp in chunkSpans {
+                appendCoalesced(
+                    &spans,
+                    utf8Start: sp.utf8Start,
+                    utf8End: sp.utf8End,
+                    utf16Start: sp.utf16Start,
+                    utf16End: sp.utf16End,
+                    role: sp.role
+                )
+            }
+            if let last = chunkSpans.last {
+                utf16Cursor = last.utf16End
+            } else {
+                utf16Cursor += totalUTF16Length(bytes: slice)
+            }
+            byteCursor = chunkEnd
         }
 
+        if byteCursor < count {
+            let tailSlice = UnsafeBufferPointer(rebasing: bytes[byteCursor..<count])
+            let tailUTF16 = totalUTF16Length(bytes: tailSlice)
+            appendCoalesced(
+                &spans,
+                utf8Start: byteCursor,
+                utf8End: count,
+                utf16Start: utf16Cursor,
+                utf16End: utf16Cursor + tailUTF16,
+                role: .plain
+            )
+        }
+        return spans
+    }
+
+    private static func scanSingleChunkSpans(
+        bytes: UnsafeBufferPointer<UInt8>,
+        fam: Family,
+        baseUTF8: Int,
+        baseUTF16: Int
+    ) -> [TokenSpan] {
+        let count = bytes.count
         var spans: [TokenSpan] = []
         spans.reserveCapacity(min(256, max(16, count / 8)))
         var i = 0
         var u = 0
         var lineStart = true
 
+        func emit(_ startI: Int, _ endI: Int, _ startU: Int, _ endU: Int, _ role: TokenRole) {
+            appendCoalesced(
+                &spans,
+                utf8Start: baseUTF8 + startI,
+                utf8End: baseUTF8 + endI,
+                utf16Start: baseUTF16 + startU,
+                utf16End: baseUTF16 + endU,
+                role: role
+            )
+        }
+
         while i < count {
             let b = bytes[i]
 
             if b == 0x0A { // '\n'
-                appendCoalesced(&spans, utf8Start: i, utf8End: i + 1, utf16Start: u, utf16End: u + 1, role: .plain)
+                emit(i, i + 1, u, u + 1, .plain)
                 i += 1
                 u += 1
                 lineStart = true
@@ -580,7 +705,7 @@ enum CodeSyntaxHighlighter {
                 while i < count && bytes[i] != 0x0A {
                     advanceOne(bytes: bytes, byteIndex: &i, utf16Offset: &u)
                 }
-                appendCoalesced(&spans, utf8Start: startI, utf8End: i, utf16Start: startU, utf16End: u, role: .comment)
+                emit(startI, i, startU, u, .comment)
                 lineStart = false
                 continue
             }
@@ -597,7 +722,7 @@ enum CodeSyntaxHighlighter {
                 } else if i < count {
                     advanceOne(bytes: bytes, byteIndex: &i, utf16Offset: &u)
                 }
-                appendCoalesced(&spans, utf8Start: startI, utf8End: i, utf16Start: startU, utf16End: u, role: .comment)
+                emit(startI, i, startU, u, .comment)
                 lineStart = false
                 continue
             }
@@ -624,7 +749,7 @@ enum CodeSyntaxHighlighter {
                 var j = i
                 while j < count && (bytes[j] == 0x20 || bytes[j] == 0x09) { j += 1 }
                 let isJsonKey = (fam == .json || fam == .cLike) && quote == 0x22 && j < count && bytes[j] == 0x3A
-                appendCoalesced(&spans, utf8Start: startI, utf8End: i, utf16Start: startU, utf16End: u, role: isJsonKey ? .property : .string)
+                emit(startI, i, startU, u, isJsonKey ? .property : .string)
                 lineStart = false
                 continue
             }
@@ -643,7 +768,7 @@ enum CodeSyntaxHighlighter {
                         advanceOne(bytes: bytes, byteIndex: &i, utf16Offset: &u)
                     }
                 }
-                appendCoalesced(&spans, utf8Start: startI, utf8End: i, utf16Start: startU, utf16End: u, role: b == 0x24 ? .flag : .function)
+                emit(startI, i, startU, u, b == 0x24 ? .flag : .function)
                 lineStart = false
                 continue
             }
@@ -656,7 +781,7 @@ enum CodeSyntaxHighlighter {
                     while i < count && !isAsciiWhitespace(bytes[i]) && bytes[i] != 0x3D {
                         advanceOne(bytes: bytes, byteIndex: &i, utf16Offset: &u)
                     }
-                    appendCoalesced(&spans, utf8Start: startI, utf8End: i, utf16Start: startU, utf16End: u, role: .flag)
+                    emit(startI, i, startU, u, .flag)
                     lineStart = false
                     continue
                 }
@@ -670,7 +795,7 @@ enum CodeSyntaxHighlighter {
                     while i < count && (isAsciiHexDigit(bytes[i]) || bytes[i] == 0x2E || bytes[i] == 0x5F || bytes[i] == 0x78 || bytes[i] == 0x58) {
                         i += 1; u += 1
                     }
-                    appendCoalesced(&spans, utf8Start: startI, utf8End: i, utf16Start: startU, utf16End: u, role: .number)
+                    emit(startI, i, startU, u, .number)
                     lineStart = false
                     continue
                 }
@@ -707,7 +832,7 @@ enum CodeSyntaxHighlighter {
                 } else {
                     role = .plain
                 }
-                appendCoalesced(&spans, utf8Start: startI, utf8End: i, utf16Start: startU, utf16End: u, role: role)
+                emit(startI, i, startU, u, role)
                 lineStart = false
                 continue
             }
@@ -731,7 +856,7 @@ enum CodeSyntaxHighlighter {
                 advanceOne(bytes: bytes, byteIndex: &i, utf16Offset: &u)
             }
             if hasNonHorizontalSpace { lineStart = false }
-            appendCoalesced(&spans, utf8Start: startI, utf8End: i, utf16Start: startU, utf16End: u, role: .plain)
+            emit(startI, i, startU, u, .plain)
         }
 
         return spans

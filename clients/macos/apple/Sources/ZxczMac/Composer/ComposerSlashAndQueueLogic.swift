@@ -131,3 +131,55 @@ enum QueuedRunReorderHelper {
         }
     }
 }
+
+enum ComposerFollowUpMode: String, Equatable, Sendable {
+    case startImmediately = "start_immediately"
+    case steerActive = "steer_active"
+    case queueAfterActive = "queue_after_active"
+}
+
+struct ComposerFollowUpDecision: Equatable, Sendable {
+    let mode: ComposerFollowUpMode
+    let isInvertedPreview: Bool
+
+    var willSteer: Bool { mode == .steerActive }
+    var willQueue: Bool { mode == .queueAfterActive }
+}
+
+/// Pure Steer/Queue resolution honoring user default, 150ms modifier-hold inversion,
+/// and slash-command mid-turn steering safety.
+enum ComposerFollowUpResolver {
+    static func resolve(
+        hasActiveRun: Bool,
+        hasSteerableRun: Bool,
+        defaultQueueIfActive: Bool,
+        invertModifierHeld: Bool,
+        trimmedText: String
+    ) -> ComposerFollowUpDecision {
+        guard hasActiveRun else {
+            return ComposerFollowUpDecision(mode: .startImmediately, isInvertedPreview: false)
+        }
+        // Never steer mid-turn with a slash command; always queue it safely after the active run.
+        if trimmedText.hasPrefix("/") {
+            return ComposerFollowUpDecision(mode: .queueAfterActive, isInvertedPreview: false)
+        }
+        guard hasSteerableRun else {
+            return ComposerFollowUpDecision(mode: .queueAfterActive, isInvertedPreview: false)
+        }
+        let effectiveQueue = invertModifierHeld ? !defaultQueueIfActive : defaultQueueIfActive
+        return ComposerFollowUpDecision(
+            mode: effectiveQueue ? .queueAfterActive : .steerActive,
+            isInvertedPreview: invertModifierHeld
+        )
+    }
+
+    static func isSteerRejectionError(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("steer")
+            || lower.contains("not steerable")
+            || lower.contains("no active run")
+            || lower.contains("run_not_active")
+            || lower.contains("already finished")
+            || lower.contains("not running")
+    }
+}

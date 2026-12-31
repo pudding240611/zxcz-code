@@ -3,6 +3,8 @@ import SwiftUI
 
 struct PaletteSearchField: NSViewRepresentable {
     @Binding var text: String
+    var placeholder: String = "Jump to thread or run command..."
+    var fontSize: CGFloat? = nil
     var move: (Bool) -> Void
     var submit: () -> Void
     var onCommandSubmit: (() -> Void)? = nil
@@ -15,10 +17,14 @@ struct PaletteSearchField: NSViewRepresentable {
         field.isBezeled = false
         field.isBordered = false
         field.drawsBackground = false
-        field.font = .preferredFont(forTextStyle: .title3, options: [:])
-        field.placeholderString = "Jump to thread or run command..."
+        if let fontSize {
+            field.font = .systemFont(ofSize: fontSize)
+        } else {
+            field.font = .preferredFont(forTextStyle: .title3, options: [:])
+        }
+        field.placeholderString = placeholder
         field.setAccessibilityLabel("Search commands and threads")
-        field.setAccessibilityHelp("Use the Up and Down arrows to choose a result, then press Return.")
+        field.setAccessibilityHelp("Use the Up and Down arrows or Control-P / Control-N to choose a result, then press Return.")
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.onCommandSubmit = onCommandSubmit
         field.delegate = context.coordinator
@@ -28,6 +34,9 @@ struct PaletteSearchField: NSViewRepresentable {
     func updateNSView(_ field: PaletteNSTextField, context: Context) {
         context.coordinator.parent = self
         field.onCommandSubmit = onCommandSubmit
+        if field.placeholderString != placeholder {
+            field.placeholderString = placeholder
+        }
         let editor = field.currentEditor() as? NSTextView
         if editor?.hasMarkedText() != true, (editor?.string ?? field.stringValue) != text {
             field.stringValue = text
@@ -76,6 +85,17 @@ struct PaletteSearchField: NSViewRepresentable {
                        let onCommandSubmit = parent.onCommandSubmit {
                         if key.isARepeat != true { onCommandSubmit() }
                         return true
+                    }
+                    // Support Emacs-style ⌃N / ⌃P navigation in palettes.
+                    if mods == .control {
+                        if selector == #selector(NSStandardKeyBindingResponding.moveDown(_:)) {
+                            parent.move(true)
+                            return true
+                        }
+                        if selector == #selector(NSStandardKeyBindingResponding.moveUp(_:)) {
+                            parent.move(false)
+                            return true
+                        }
                     }
                     return false
                 }

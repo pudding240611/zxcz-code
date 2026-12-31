@@ -4,9 +4,14 @@ import SwiftUI
 
 private struct TranscriptMarkdownRendererBox: Sendable {
     let render: @Sendable (String, String) -> [FfiRenderedBlock]
+    let renderStreaming: (@Sendable (String, String, Bool) -> [FfiRenderedBlock])?
 
-    nonisolated init(_ render: @escaping @Sendable (String, String) -> [FfiRenderedBlock]) {
+    nonisolated init(
+        _ render: @escaping @Sendable (String, String) -> [FfiRenderedBlock],
+        streaming: (@Sendable (String, String, Bool) -> [FfiRenderedBlock])? = nil
+    ) {
         self.render = render
+        self.renderStreaming = streaming
     }
 }
 
@@ -17,9 +22,14 @@ private enum TranscriptCoreMarkdownBridge {
     ) -> TranscriptMarkdownRendererBox {
         if let custom { return custom }
         if let core {
-            return TranscriptMarkdownRendererBox { [core] id, text in
-                core.renderMarkdown(itemId: id, markdown: text)
-            }
+            return TranscriptMarkdownRendererBox(
+                { [core] id, text in
+                    core.renderMarkdown(itemId: id, markdown: text)
+                },
+                streaming: { [core] id, text, isStreaming in
+                    core.renderMarkdownStreaming(itemId: id, markdown: text, isStreaming: isStreaming)
+                }
+            )
         }
         return TranscriptMarkdownRendererBox { _, _ in [] }
     }
@@ -38,7 +48,9 @@ struct TranscriptTableView: View, Equatable {
     private let isThreadRunLive: Bool
     private let groupWorkItems: Bool
     private let onReusePrompt: ((String) -> Void)?
+    private let onRevertPrompt: ((String, String?) -> Void)?
     private let onForkResponse: ((String, String?) -> Void)?
+    private let onAskInSideThread: ((String) -> Void)?
     private let onOpenChildThread: ((String) -> Void)?
     private let onClickLink: ((String) -> Bool)?
     private let onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)?
@@ -64,7 +76,9 @@ struct TranscriptTableView: View, Equatable {
         isThreadRunLive: Bool = false,
         groupWorkItems: Bool = false,
         onReusePrompt: ((String) -> Void)? = nil,
+        onRevertPrompt: ((String, String?) -> Void)? = nil,
         onForkResponse: ((String, String?) -> Void)? = nil,
+        onAskInSideThread: ((String) -> Void)? = nil,
         onOpenChildThread: ((String) -> Void)? = nil,
         onClickLink: ((String) -> Bool)? = nil,
         onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)? = nil,
@@ -85,7 +99,9 @@ struct TranscriptTableView: View, Equatable {
         self.isThreadRunLive = isThreadRunLive
         self.groupWorkItems = groupWorkItems
         self.onReusePrompt = onReusePrompt
+        self.onRevertPrompt = onRevertPrompt
         self.onForkResponse = onForkResponse
+        self.onAskInSideThread = onAskInSideThread
         self.onOpenChildThread = onOpenChildThread
         self.onClickLink = onClickLink
         self.onFetchStepDetail = onFetchStepDetail
@@ -120,7 +136,9 @@ struct TranscriptTableView: View, Equatable {
         self.isThreadRunLive = isThreadRunLive
         self.groupWorkItems = groupWorkItems
         self.onReusePrompt = nil
+        self.onRevertPrompt = nil
         self.onForkResponse = nil
+        self.onAskInSideThread = nil
         self.onOpenChildThread = nil
         self.onClickLink = nil
         self.onFetchStepDetail = nil
@@ -164,7 +182,9 @@ struct TranscriptTableView: View, Equatable {
                 isThreadRunLive: isThreadRunLive,
                 groupWorkItems: groupWorkItems,
                 onReusePrompt: onReusePrompt,
+                onRevertPrompt: onRevertPrompt,
                 onForkResponse: onForkResponse,
+                onAskInSideThread: onAskInSideThread,
                 onOpenChildThread: onOpenChildThread,
                 onClickLink: onClickLink,
                 onFetchStepDetail: onFetchStepDetail,
@@ -273,7 +293,9 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
     let isThreadRunLive: Bool
     let groupWorkItems: Bool
     let onReusePrompt: ((String) -> Void)?
+    let onRevertPrompt: ((String, String?) -> Void)?
     let onForkResponse: ((String, String?) -> Void)?
+    let onAskInSideThread: ((String) -> Void)?
     let onOpenChildThread: ((String) -> Void)?
     let onClickLink: ((String) -> Bool)?
     let onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)?
@@ -298,7 +320,9 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         isThreadRunLive: Bool,
         groupWorkItems: Bool,
         onReusePrompt: ((String) -> Void)?,
+        onRevertPrompt: ((String, String?) -> Void)?,
         onForkResponse: ((String, String?) -> Void)?,
+        onAskInSideThread: ((String) -> Void)?,
         onOpenChildThread: ((String) -> Void)?,
         onClickLink: ((String) -> Bool)?,
         onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)?,
@@ -322,7 +346,9 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         self.isThreadRunLive = isThreadRunLive
         self.groupWorkItems = groupWorkItems
         self.onReusePrompt = onReusePrompt
+        self.onRevertPrompt = onRevertPrompt
         self.onForkResponse = onForkResponse
+        self.onAskInSideThread = onAskInSideThread
         self.onOpenChildThread = onOpenChildThread
         self.onClickLink = onClickLink
         self.onFetchStepDetail = onFetchStepDetail
@@ -345,9 +371,11 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
             renderCache: .shared,
             onPinnedChange: onPinnedChange
         )
+        coord.renderMarkdownStreaming = renderMarkdown.renderStreaming
         coord.groupWorkItems = groupWorkItems
         coord.isThreadRunLive = isThreadRunLive
         coord.onReusePrompt = onReusePrompt
+        coord.onRevertPrompt = onRevertPrompt
         coord.onForkResponse = onForkResponse
         coord.onOpenChildThread = onOpenChildThread
         coord.onFetchStepDetail = onFetchStepDetail
@@ -364,14 +392,16 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
 
     func makeNSView(context: Context) -> TranscriptScrollView {
         let scrollView = TranscriptScrollView()
+        let canvasBg = style.palette.canvas.nsColor
         scrollView.hasVerticalScroller = true; scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true; scrollView.drawsBackground = false; scrollView.borderType = .noBorder
+        scrollView.autohidesScrollers = true; scrollView.drawsBackground = true; scrollView.backgroundColor = canvasBg; scrollView.borderType = .noBorder
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.contentInsets = NSEdgeInsets(top: TranscriptLayoutMetrics.topContentInset, left: 0, bottom: TranscriptLayoutMetrics.bottomContentInset, right: 0)
 
         let tableView = TranscriptContentTableView()
         tableView.onClickLink = onClickLink
-        tableView.headerView = nil; tableView.backgroundColor = .clear; tableView.selectionHighlightStyle = .none
+        tableView.onAskInSideThread = onAskInSideThread
+        tableView.headerView = nil; tableView.backgroundColor = canvasBg; tableView.selectionHighlightStyle = .none
         tableView.refusesFirstResponder = true; tableView.focusRingType = .none; tableView.allowsEmptySelection = true
         tableView.intercellSpacing = NSSize(width: 0, height: TranscriptLayoutMetrics.intercellSpacing)
         tableView.usesAutomaticRowHeights = false; tableView.rowSizeStyle = .custom
@@ -393,12 +423,15 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         let coord = context.coordinator
         if let table = scrollView.documentView as? TranscriptContentTableView {
             table.onClickLink = onClickLink
+            table.onAskInSideThread = onAskInSideThread
         }
         coord.renderMarkdown = renderMarkdown.render
+        coord.renderMarkdownStreaming = renderMarkdown.renderStreaming
         coord.onPinnedChange = onPinnedChange
         coord.groupWorkItems = groupWorkItems
         coord.isThreadRunLive = isThreadRunLive
         coord.onReusePrompt = onReusePrompt
+        coord.onRevertPrompt = onRevertPrompt
         coord.onForkResponse = onForkResponse
         coord.onOpenChildThread = onOpenChildThread
         coord.onFetchStepDetail = onFetchStepDetail
@@ -426,9 +459,150 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
 final class TranscriptContentTableView: NSTableView {
     override var acceptsFirstResponder: Bool { false }
     var onClickLink: ((String) -> Bool)?
+    var onAskInSideThread: ((String) -> Void)?
+}
+
+/// Zero-AttributeGraph AppKit turn-tracker scrubber rail docked along the leading edge of long transcripts.
+final class TranscriptTurnScrubberView: NSView {
+    struct TurnMarker: Equatable {
+        let rowIndex: Int
+        let isUser: Bool
+        let snippet: String
+    }
+
+    override var isFlipped: Bool { true }
+    var onSelectRow: ((Int) -> Void)?
+    private(set) var markers: [TurnMarker] = []
+    private var activeRowIndex: Int = -1
+    private var hoveredMarkerIndex: Int?
+    private var isDarkTheme: Bool = true
+    private var accentColor: NSColor = .controlAccentColor
+    private var trackingAreaRef: NSTrackingArea?
+
+    func configure(markers: [TurnMarker], activeRowIndex: Int, isDark: Bool, accent: NSColor) {
+        let changed = self.markers != markers || self.activeRowIndex != activeRowIndex || self.isDarkTheme != isDark
+        self.markers = markers
+        self.activeRowIndex = activeRowIndex
+        self.isDarkTheme = isDark
+        self.accentColor = accent
+        isHidden = markers.count < 3
+        if changed {
+            needsDisplay = true
+        }
+    }
+
+    func updateActiveRow(_ rowIndex: Int) {
+        guard rowIndex != activeRowIndex else { return }
+        activeRowIndex = rowIndex
+        if !isHidden { needsDisplay = true }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingAreaRef { removeTrackingArea(trackingAreaRef) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    private func markerIndex(at point: NSPoint) -> Int? {
+        guard !markers.isEmpty else { return nil }
+        let padY: CGFloat = 14
+        let usableH = max(1, bounds.height - padY * 2)
+        let clampedY = min(max(point.y - padY, 0), usableH)
+        let ratio = clampedY / usableH
+        let idx = Int((ratio * CGFloat(max(1, markers.count - 1))).rounded())
+        return max(0, min(markers.count - 1, idx))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let idx = markerIndex(at: pt)
+        if idx != hoveredMarkerIndex {
+            hoveredMarkerIndex = idx
+            if let idx, idx < markers.count {
+                let m = markers[idx]
+                let role = m.isUser ? "You" : "Agent"
+                toolTip = "\(role) · \(m.snippet)"
+            } else {
+                toolTip = nil
+            }
+            needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoveredMarkerIndex != nil {
+            hoveredMarkerIndex = nil
+            toolTip = nil
+            needsDisplay = true
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if let idx = markerIndex(at: pt), idx < markers.count {
+            onSelectRow?(markers[idx].rowIndex)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if let idx = markerIndex(at: pt), idx < markers.count {
+            onSelectRow?(markers[idx].rowIndex)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard markers.count >= 3 else { return }
+        let padY: CGFloat = 14
+        let usableH = max(12, bounds.height - padY * 2)
+        let count = markers.count
+        let maxTicks = min(count, 44)
+        let step = count > maxTicks ? Double(count - 1) / Double(maxTicks - 1) : 1.0
+
+        var activeMarkerIdx = -1
+        for (idx, m) in markers.enumerated() {
+            if m.rowIndex <= activeRowIndex {
+                activeMarkerIdx = idx
+            } else {
+                break
+            }
+        }
+
+        for slot in 0..<maxTicks {
+            let idx = count > maxTicks ? min(count - 1, Int((Double(slot) * step).rounded())) : slot
+            let m = markers[idx]
+            let ratio = maxTicks > 1 ? CGFloat(slot) / CGFloat(maxTicks - 1) : 0.5
+            let y = floor(padY + ratio * usableH)
+            let isActive = idx == activeMarkerIdx
+            let isHovered = hoveredMarkerIndex == idx
+
+            let tickW: CGFloat = isActive || isHovered ? 10 : (m.isUser ? 7.5 : 4.5)
+            let tickH: CGFloat = isActive || isHovered ? 2.5 : (m.isUser ? 2.0 : 1.5)
+            let x: CGFloat = 2
+            let rect = NSRect(x: x, y: y - tickH / 2, width: tickW, height: tickH)
+            let color: NSColor
+            if isActive || isHovered {
+                color = accentColor
+            } else if m.isUser {
+                color = isDarkTheme ? NSColor(white: 1, alpha: 0.34) : NSColor(white: 0, alpha: 0.32)
+            } else {
+                color = isDarkTheme ? NSColor(white: 1, alpha: 0.16) : NSColor(white: 0, alpha: 0.16)
+            }
+            color.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: tickH / 2, yRadius: tickH / 2).fill()
+        }
+    }
 }
 
 final class TranscriptScrollView: NSScrollView {
+    let turnScrubber = TranscriptTurnScrubberView(frame: .zero)
     var onInitialWidthResolved: ((CGFloat) -> Void)?
     var onLiveWidthChange: ((CGFloat) -> Void)?
     var onWidthChange: ((CGFloat) -> Void)?
@@ -470,6 +644,16 @@ final class TranscriptScrollView: NSScrollView {
             super.layout()
         }
         let width = contentSize.width
+        if turnScrubber.superview !== self {
+            addSubview(turnScrubber)
+        }
+        let showRail = bounds.width >= 440 && bounds.height >= 160 && turnScrubber.markers.count >= 3
+        turnScrubber.isHidden = !showRail
+        if showRail {
+            let railH = min(max(80, bounds.height - 96), 340)
+            let railY = floor((bounds.height - railH) / 2)
+            turnScrubber.frame = NSRect(x: 4, y: railY, width: 16, height: railH)
+        }
         if let col = (documentView as? NSTableView)?.tableColumns.first, width > 1 {
             let target = max(200, width)
             if abs(col.width - target) > 0.5 { col.width = target }
@@ -565,7 +749,8 @@ private enum TranscriptAsyncPrepRunner {
         cachedBlocks: [FfiRenderedBlock]?,
         highlightLanguage: String?,
         body: String,
-        renderFn: @escaping @Sendable (String, String) -> [FfiRenderedBlock]
+        renderFn: @escaping @Sendable (String, String) -> [FfiRenderedBlock],
+        renderStreamingFn: (@Sendable (String, String, Bool) -> [FfiRenderedBlock])?
     ) {
         let work: @Sendable () -> Void = { [weak coordinator] in
             prepState.lock.lock()
@@ -600,7 +785,11 @@ private enum TranscriptAsyncPrepRunner {
                     blocks = cachedBlocks
                 } else {
                     markdownLock.lock()
-                    blocks = renderFn(itemId, body)
+                    blocks = if let renderStreamingFn {
+                        renderStreamingFn(itemId, body, isStreaming)
+                    } else {
+                        renderFn(itemId, body)
+                    }
                     markdownLock.unlock()
                     parsedBlocks = blocks
                 }
@@ -612,7 +801,7 @@ private enum TranscriptAsyncPrepRunner {
                         guard isStillCurrent() else { abortAsStale(); return }
                         let normalized = TranscriptRowRenderer.normalizeCodeLineEndings(rawCode)
                         let codeHash = TranscriptRowDiff.hashString(normalized)
-                        let ck = TranscriptCodeBlockKey(language: lang, codeHash: codeHash, fontTenths: codeTenths, isDark: style.isDark)
+                        let ck = TranscriptCodeBlockKey(language: lang, codeHash: codeHash, fontTenths: codeTenths, isDark: style.isDark, paletteDigest: style.palette.digest)
                         if preformattedCode[ck] == nil && preformattedCodeStore.peek(for: ck) == nil {
                             preformattedCode[ck] = TranscriptRowRenderer.buildHighlightedCode(
                                 normalized,
@@ -638,7 +827,8 @@ private enum TranscriptAsyncPrepRunner {
                     language: highlightLanguage,
                     codeHash: codeHash,
                     fontTenths: Int((drawerFontSize * 10).rounded()),
-                    isDark: style.isDark
+                    isDark: style.isDark,
+                    paletteDigest: style.palette.digest
                 )
                 if preformattedCodeStore.peek(for: ck) == nil {
                     preformattedCode[ck] = TranscriptRowRenderer.buildHighlightedCode(
@@ -682,10 +872,12 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     weak var tableView: NSTableView?
     weak var scrollView: NSScrollView?
     var renderMarkdown: @Sendable (String, String) -> [FfiRenderedBlock]
+    var renderMarkdownStreaming: (@Sendable (String, String, Bool) -> [FfiRenderedBlock])?
     var onPinnedChange: ((Bool) -> Void)?
     var groupWorkItems: Bool = false
     var isThreadRunLive: Bool = false
     var onReusePrompt: ((String) -> Void)?
+    var onRevertPrompt: ((String, String?) -> Void)?
     var onForkResponse: ((String, String?) -> Void)?
     var onOpenChildThread: ((String) -> Void)?
     var onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)?
@@ -794,12 +986,23 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     deinit { NotificationCenter.default.removeObserver(self) }
 
+    private func syncBackdropAppearance(for targetStyle: TranscriptRenderStyle, redraw: Bool = false) {
+        let bg = targetStyle.palette.canvas.nsColor
+        scrollView?.appearance = NSAppearance(named: targetStyle.isDark ? .darkAqua : .aqua)
+        scrollView?.drawsBackground = true
+        scrollView?.backgroundColor = bg
+        tableView?.backgroundColor = bg
+        if redraw {
+            tableView?.needsDisplay = true
+        }
+    }
+
     func attach(tableView: NSTableView, scrollView: NSScrollView) {
         NotificationCenter.default.removeObserver(self)
         self.tableView = tableView; self.scrollView = scrollView
         tableView.refusesFirstResponder = true; tableView.focusRingType = .none; tableView.allowsEmptySelection = true
         tableView.delegate = self; tableView.dataSource = self
-        scrollView.appearance = NSAppearance(named: style.isDark ? .darkAqua : .aqua)
+        syncBackdropAppearance(for: style)
         scrollView.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(
             self,
@@ -816,6 +1019,9 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         if let tsv = scrollView as? TranscriptScrollView {
             tsv.seedInitialWidthIfAvailable()
             tsv.onInitialWidthResolved = { [weak self] in self?.handleInitialWidthResolved($0) }
+            tsv.turnScrubber.onSelectRow = { [weak self] rowIdx in
+                self?.jumpToRowFromScrubber(rowIdx)
+            }
             tsv.onUserScrollInterrupt = { [weak self] in self?.cancelAnimatedScroll() }
             tsv.onLiveWidthChange = { [weak self] in self?.handleLiveWidthChange($0) }
             tsv.onWidthChange = { [weak self] in self?.handleWidthChange($0) }
@@ -875,7 +1081,10 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             codeFontSize: style.codeFontSize,
             expandThinkingByDefault: style.expandThinkingByDefault,
             showCodeLineNumbers: style.showCodeLineNumbers,
-            legacyScrollers: legacy
+            legacyScrollers: legacy,
+            palette: style.palette,
+            themeId: style.themeId,
+            themeRevision: style.themeRevision
         )
         applyDiff(nextEntries: entries, changes: .noChange, style: nextStyle)
     }
@@ -890,10 +1099,65 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     func isExpanded(for entry: TranscriptRowEntry) -> Bool {
         if let override = expandedOverrides[entry.itemId] { return override }
-        if let wg = entry.workGroup, let highlightedRowId, wg.rowExactIds.contains(highlightedRowId) {
+        if entry.row.itemType == "user_message",
+           let highlightedRowId,
+           highlightedRowId == ExactItemID(entry.itemId) {
             return true
         }
+        if let wg = entry.workGroup {
+            if wg.hasPendingApprovalStep {
+                return true
+            }
+            if let highlightedRowId, wg.rowExactIds.contains(highlightedRowId) {
+                return true
+            }
+        }
         return isExpanded(for: entry.row)
+    }
+
+    private func refreshTurnScrubber() {
+        guard let tsv = scrollView as? TranscriptScrollView else { return }
+        var markers: [TranscriptTurnScrubberView.TurnMarker] = []
+        for (idx, entry) in entries.enumerated() {
+            let t = entry.row.itemType
+            guard t == "user_message" || t == "assistant_message" || t == "proposed_plan" else { continue }
+            let preview = TranscriptRowRenderer.previewLine(for: entry.row, maxCharacters: 48) ?? (t == "user_message" ? "User message" : "Assistant response")
+            markers.append(TranscriptTurnScrubberView.TurnMarker(rowIndex: idx, isUser: t == "user_message", snippet: preview))
+        }
+        let activeRow = currentTopVisibleRowIndex()
+        tsv.turnScrubber.configure(
+            markers: markers,
+            activeRowIndex: activeRow,
+            isDark: style.isDark,
+            accent: style.accentNSColor
+        )
+        tsv.needsLayout = true
+    }
+
+    private func currentTopVisibleRowIndex() -> Int {
+        guard let tableView, let scrollView, !entries.isEmpty else { return -1 }
+        let clipRect = tableView.convert(scrollView.contentView.bounds, from: scrollView.contentView)
+            .intersection(tableView.bounds)
+        guard !clipRect.isEmpty else { return -1 }
+        let vis = tableView.rows(in: clipRect)
+        guard vis.location >= 0, vis.length > 0 else { return -1 }
+        return min(entries.count - 1, vis.location + max(0, vis.length / 2))
+    }
+
+    private func jumpToRowFromScrubber(_ rowIndex: Int) {
+        guard rowIndex >= 0, rowIndex < entries.count, let tableView, let scrollView else { return }
+        cancelAnimatedScroll()
+        tailFollow.unpinForRestoredAnchor()
+        reportPinnedIfNeeded(false)
+        tableView.tile()
+        let rect = tableView.rect(ofRow: rowIndex)
+        let targetY = min(bottomOriginY(), max(-scrollView.contentInsets.top, rect.minY - 12))
+        withProgrammaticScroll {
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            previousBoundsMinY = scrollView.contentView.bounds.minY
+        }
+        (scrollView as? TranscriptScrollView)?.turnScrubber.updateActiveRow(rowIndex)
     }
 
     func updateHighlightedRowId(_ nextId: ExactItemID?) {
@@ -969,8 +1233,8 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     func apply(rowStore: ThreadRowStore<FfiTranscriptRow>, style nextStyle: TranscriptRenderStyle) {
         if tableView != nil && !hasResolvedWidth {
-            let lookChanged = style.isDark != nextStyle.isDark || style.accentPreset != nextStyle.accentPreset
-            if lookChanged { scrollView?.appearance = NSAppearance(named: nextStyle.isDark ? .darkAqua : .aqua) }
+            let lookChanged = style.lookSignature != nextStyle.lookSignature
+            if lookChanged { syncBackdropAppearance(for: nextStyle, redraw: true) }
             pendingInitialApply = (source: .store(rowStore), style: nextStyle)
             return
         }
@@ -1075,8 +1339,8 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     func apply(models next: [ObservableTranscriptRow<FfiTranscriptRow>], style nextStyle: TranscriptRenderStyle) {
         if tableView != nil && !hasResolvedWidth {
-            let lookChanged = style.isDark != nextStyle.isDark || style.accentPreset != nextStyle.accentPreset
-            if lookChanged { scrollView?.appearance = NSAppearance(named: nextStyle.isDark ? .darkAqua : .aqua) }
+            let lookChanged = style.lookSignature != nextStyle.lookSignature
+            if lookChanged { syncBackdropAppearance(for: nextStyle, redraw: true) }
             pendingInitialApply = (source: .models(next), style: nextStyle)
             return
         }
@@ -1095,8 +1359,8 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     func apply(rows next: [FfiTranscriptRow], style nextStyle: TranscriptRenderStyle) {
         if tableView != nil && !hasResolvedWidth {
-            let lookChanged = style.isDark != nextStyle.isDark || style.accentPreset != nextStyle.accentPreset
-            if lookChanged { scrollView?.appearance = NSAppearance(named: nextStyle.isDark ? .darkAqua : .aqua) }
+            let lookChanged = style.lookSignature != nextStyle.lookSignature
+            if lookChanged { syncBackdropAppearance(for: nextStyle, redraw: true) }
             pendingInitialApply = (source: .rows(next), style: nextStyle)
             return
         }
@@ -1155,12 +1419,12 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
         let prevStyle = style
         let fontChanged = prevStyle.fontScale != nextStyle.fontScale
-        let lookChanged = prevStyle.isDark != nextStyle.isDark || prevStyle.accentPreset != nextStyle.accentPreset
+        let lookChanged = prevStyle.lookSignature != nextStyle.lookSignature
         let thinkingChanged = prevStyle.expandThinkingByDefault != nextStyle.expandThinkingByDefault
         let styleChanged = fontChanged || lookChanged || thinkingChanged
 
         style = nextStyle
-        if lookChanged { scrollView?.appearance = NSAppearance(named: nextStyle.isDark ? .darkAqua : .aqua) }
+        if lookChanged { syncBackdropAppearance(for: nextStyle, redraw: true) }
 
         let prevEntries = entries
         guard let tableView else { entries = nextEntries; return }
@@ -1247,6 +1511,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                     recheckPinnedAfterClamp(docShrankOrViewportGrew: tableView.frame.height < prevDocH - 0.5)
                 }
                 scheduleAsyncPreparationForRows(availableAndPreparedRowIndexes(in: tableView))
+                refreshTurnScrubber()
 
             case .incremental(let removed, let inserted, let updated):
                 var removedIds: [String] = []
@@ -1351,6 +1616,9 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 }
                 if !inserted.isEmpty {
                     scheduleAsyncPreparationForRows(inserted.intersection(availableAndPreparedRowIndexes(in: tableView)))
+                }
+                if !inserted.isEmpty || !removed.isEmpty {
+                    refreshTurnScrubber()
                 }
             }
         }
@@ -1642,6 +1910,9 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         if !isProgrammaticScroll && !entries.isEmpty {
             scheduleScrollAnchorPersistence()
         }
+        if let tsv = scrollView as? TranscriptScrollView, !tsv.turnScrubber.isHidden {
+            tsv.turnScrubber.updateActiveRow(currentTopVisibleRowIndex())
+        }
     }
 
     private func applyInitialPersistedScrollAnchorIfNeeded() -> Bool {
@@ -1789,7 +2060,14 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         switch kind {
         case .user:
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptUserCellView) ?? TranscriptUserCellView(identifier: id)
-            cell.configure(row: item, style: style, onReusePrompt: onReusePrompt)
+            cell.configure(
+                row: item,
+                style: style,
+                expanded: expanded,
+                onReusePrompt: onReusePrompt,
+                onRevertPrompt: onRevertPrompt,
+                onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }
+            )
             cell.applySearchHighlight(isHighlighted, style: style)
             return cell
         case .assistant:
@@ -2103,7 +2381,8 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             cachedBlocks: cachedBlocks,
             highlightLanguage: highlightLanguage,
             body: body,
-            renderFn: renderMarkdown
+            renderFn: renderMarkdown,
+            renderStreamingFn: renderMarkdownStreaming
         )
     }
 
@@ -2172,6 +2451,8 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 let cellFrame = rowView.convert(tableView.frameOfCell(atColumn: 0, row: row), from: tableView)
                 if cellFrame.width > 1, cellFrame.height > 1, mounted.frame != cellFrame {
                     mounted.frame = cellFrame
+                    mounted.needsLayout = true
+                    mounted.needsDisplay = true
                 }
             }
         }
@@ -2225,7 +2506,14 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         switch TranscriptRowKind.classify(item) {
         case .user:
             guard let cell = view as? TranscriptUserCellView else { return false }
-            cell.configure(row: item, style: style, onReusePrompt: onReusePrompt)
+            cell.configure(
+                row: item,
+                style: style,
+                expanded: expanded,
+                onReusePrompt: onReusePrompt,
+                onRevertPrompt: onRevertPrompt,
+                onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }
+            )
             cell.applySearchHighlight(isHighlighted, style: style)
             return true
         case .assistant:

@@ -102,6 +102,13 @@ pub struct CheckpointTurnSummary {
     pub prompt_preview: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackTarget {
+    pub scope_id: String,
+    pub checkpoint_id: String,
+    pub can_restore_files: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedRunSummary {
     pub run_id: String,
@@ -894,6 +901,122 @@ impl ThreadStore {
             );
         }
         by_turn.into_values().collect()
+    }
+
+    /// Resolves the rewind target checkpoint immediately preceding `target_run_id`,
+    /// mirroring `deriveRevertTurnCountByUserMessageId` + `findRevertCheckpoint` in `apps/web/src/session-logic.ts`.
+    pub(crate) fn rollback_target_for_run(
+        &self,
+        thread_id: &str,
+        target_run_id: &str,
+    ) -> Option<RollbackTarget> {
+        if self.thread_id != thread_id || target_run_id.is_empty() {
+            return None;
+        }
+        let projection = self.projection.as_ref()?;
+
+        let repo_scope_ids: HashSet<&str> = projection
+            .checkpoint_scopes
+            .iter()
+            .filter(|scope| scope.get("repositoryPath").and_then(Value::as_str).is_some())
+            .filter_map(|scope| str_field(scope, "id"))
+            .collect();
+
+        // Walk visible local timeline items in order to identify the local run immediately
+        // preceding `target_run_id` (inherited history from parent threads is never a target).
+        let mut seen_runs: HashSet<&str> = HashSet::new();
+        let mut prev_run_id: Option<&str> = None;
+        let mut found_target = false;
+        for row in &projection.visible_turn_items {
+            if row.visibility != "local" {
+                continue;
+            }
+            let Some(rid) = str_field(&row.item, "runId") else {
+                continue;
+            };
+            if rid == target_run_id {
+                found_target = true;
+                break;
+            }
+            if seen_runs.insert(rid) {
+                prev_run_id = Some(rid);
+            }
+        }
+        if !found_target {
+            return None;
+        }
+
+        let is_thread_rewindable = |cp: &&Value| -> bool {
+            let Some(scope_id) = str_field(cp, "scopeId") else {
+                return false;
+            };
+            if repo_scope_ids.contains(scope_id) {
+                return false;
+            }
+            str_field(cp, "status") != Some("stale")
+        };
+
+        let chosen: &Value = match prev_run_id {
+            None => {
+                // Rolling back the first local turn rewinds to the thread-start checkpoint (ordinal 0).
+                if self.has_more_history {
+                    return None;
+                }
+                projection.checkpoints.iter().rev().find(|cp| {
+                    is_thread_rewindable(cp)
+                        && cp.get("ordinalWithinScope").and_then(Value::as_u64) == Some(0)
+                        && cp.get("appRunOrdinal").is_none_or(Value::is_null)
+                })?
+            }
+            Some(prev_rid) => {
+                // Match the rewindable checkpoint associated with `prev_rid`, or its appRunOrdinal.
+                let direct = projection
+                    .checkpoints
+                    .iter()
+                    .rev()
+                    .find(|cp| is_thread_rewindable(cp) && str_field(cp, "runId") == Some(prev_rid));
+                if let Some(cp) = direct {
+                    cp
+                } else {
+                    let prev_ordinal = projection
+                        .runs
+                        .iter()
+                        .find(|r| str_field(r, "id") == Some(prev_rid))
+                        .and_then(|r| r.get("ordinal").and_then(Value::as_u64))?;
+                    projection.checkpoints.iter().rev().find(|cp| {
+                        is_thread_rewindable(cp)
+                            && cp.get("appRunOrdinal").and_then(Value::as_u64) == Some(prev_ordinal)
+                    })?
+                }
+            }
+        };
+
+        let scope_id = str_field(chosen, "scopeId")?.to_string();
+        let checkpoint_id = str_field(chosen, "id")?.to_string();
+        let status = str_field(chosen, "status").unwrap_or("");
+        let can_restore_files = if status == "ready" {
+            true
+        } else if status == "missing" {
+            let target_ord = chosen.get("appRunOrdinal").and_then(Value::as_u64).unwrap_or(0);
+            projection.checkpoints.iter().any(|cp| {
+                str_field(cp, "scopeId").is_some_and(|sid| repo_scope_ids.contains(sid))
+                    && str_field(cp, "status") == Some("ready")
+                    && (if target_ord == 0 {
+                        cp.get("ordinalWithinScope").and_then(Value::as_u64) == Some(0)
+                            && cp.get("appRunOrdinal").is_none_or(Value::is_null)
+                    } else {
+                        cp.get("appRunOrdinal").and_then(Value::as_u64) == Some(target_ord)
+                    })
+            })
+        } else {
+            false
+        };
+
+        Some(RollbackTarget {
+            scope_id,
+            checkpoint_id,
+            can_restore_files,
+        })
     }
 
     pub fn last_sequence(&self) -> Option<u64> {
@@ -5021,6 +5144,52 @@ mod tests {
         assert_eq!(turns[1].turn_count, 3);
         assert_eq!(turns[1].prompt_preview.as_deref(), Some("Add split diff view"));
         assert!(store.checkpoint_turns_for("other").is_empty());
+    }
+
+    #[test]
+    fn rollback_target_for_run_resolves_prior_and_thread_start_checkpoints() {
+        let mut store = ThreadStore::new("t-rb");
+        let snap = json!({
+            "thread": { "id": "t-rb", "projectId": "p1", "title": "Rollback" },
+            "runs": [
+                { "id": "r1", "ordinal": 1, "status": "completed", "userMessageId": "u1" },
+                { "id": "r2", "ordinal": 2, "status": "cancelled", "userMessageId": "u2" }
+            ],
+            "checkpointScopes": [
+                { "id": "scope-thread" },
+                { "id": "scope-repo", "repositoryPath": "subrepo" }
+            ],
+            "checkpoints": [
+                { "id": "cp-start", "scopeId": "scope-thread", "status": "ready", "ordinalWithinScope": 0, "appRunOrdinal": null },
+                { "id": "cp-repo-0", "scopeId": "scope-repo", "status": "ready", "ordinalWithinScope": 0, "appRunOrdinal": null },
+                { "id": "cp-r1-stale", "scopeId": "scope-thread", "status": "stale", "runId": "r1", "appRunOrdinal": 1 },
+                { "id": "cp-r1", "scopeId": "scope-thread", "status": "missing", "runId": "r1", "appRunOrdinal": 1 }
+            ],
+            "visibleTurnItems": [
+                { "position": 0, "sourceThreadId": "t-rb", "sourceItemId": "item-u1", "visibility": "local", "item": { "id": "item-u1", "type": "user_message", "runId": "r1", "text": "First" } },
+                { "position": 1, "sourceThreadId": "t-rb", "sourceItemId": "item-u2", "visibility": "local", "item": { "id": "item-u2", "type": "user_message", "runId": "r2", "text": "Second" } }
+            ],
+            "updatedAt": "2026-12-31T00:00:00Z"
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 1,
+                projection: serde_json::value::RawValue::from_string(snap.to_string()).unwrap(),
+                history_cursor: None,
+                has_more_history: false,
+                latest_local_turn_ordinal: None,
+            })
+            .unwrap();
+
+        let rb_first = store.rollback_target_for_run("t-rb", "r1").expect("r1 -> cp-start");
+        assert_eq!(rb_first.scope_id, "scope-thread");
+        assert_eq!(rb_first.checkpoint_id, "cp-start");
+        assert!(rb_first.can_restore_files);
+
+        let rb_second = store.rollback_target_for_run("t-rb", "r2").expect("r2 -> cp-r1");
+        assert_eq!(rb_second.scope_id, "scope-thread");
+        assert_eq!(rb_second.checkpoint_id, "cp-r1");
+        assert!(!rb_second.can_restore_files);
     }
 }
 

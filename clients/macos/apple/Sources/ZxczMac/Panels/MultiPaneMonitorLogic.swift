@@ -460,3 +460,215 @@ enum MultiPaneCrossThreadComposer {
         return "Watch thread \(label) with `thread_watch` (or inspect its latest output with `thread_read` if already finished), then coordinate and continue based on its result."
     }
 }
+
+// MARK: - P1-3 Spatial Grid Navigation, File Conflict Detection & SplitTree
+
+enum MultiPaneGridDirection: Equatable, Sendable {
+    case up, down, left, right
+}
+
+enum MultiPaneSpatialNavigator {
+    static func nextSlot(
+        from current: Int?,
+        direction: MultiPaneGridDirection,
+        columns: Int,
+        slotCount: Int
+    ) -> Int? {
+        guard slotCount > 0, columns > 0 else { return nil }
+        guard let current, current >= 0, current < slotCount else {
+            return 0
+        }
+        let row = current / columns
+        let col = current % columns
+        let totalRows = (slotCount + columns - 1) / columns
+        let nextRow: Int
+        let nextCol: Int
+        switch direction {
+        case .left:
+            nextRow = row
+            nextCol = max(0, col - 1)
+        case .right:
+            nextRow = row
+            nextCol = min(columns - 1, col + 1)
+        case .up:
+            nextRow = max(0, row - 1)
+            nextCol = col
+        case .down:
+            nextRow = min(totalRows - 1, row + 1)
+            nextCol = col
+        }
+        let candidate = nextRow * columns + nextCol
+        return min(candidate, slotCount - 1)
+    }
+}
+
+struct ThreadFileEditActivity: Equatable, Sendable {
+    let threadId: String
+    let workspaceRoot: String
+    let filePath: String
+    let timestamp: TimeInterval
+}
+
+struct ConcurrentFileConflict: Equatable, Hashable, Sendable {
+    let workspaceRoot: String
+    let filePath: String
+    let threadIds: [String]
+}
+
+enum ConcurrentFileConflictDetector {
+    /// Detects files edited by >= 2 distinct threads sharing the same checkout root within `windowSeconds`.
+    static func detect(
+        activities: [ThreadFileEditActivity],
+        windowSeconds: TimeInterval = 300,
+        now: TimeInterval? = nil
+    ) -> [ConcurrentFileConflict] {
+        guard !activities.isEmpty else { return [] }
+        let cutoff: TimeInterval? = now.map { $0 - windowSeconds }
+
+        struct Key: Hashable {
+            let root: String
+            let path: String
+        }
+
+        var threadsByKey: [Key: Set<String>] = [:]
+        var latestByKeyAndThread: [Key: [String: TimeInterval]] = [:]
+
+        for item in activities {
+            let root = normalizeRoot(item.workspaceRoot)
+            let path = normalizePath(item.filePath)
+            guard !root.isEmpty, !path.isEmpty else { continue }
+            if let cutoff, item.timestamp < cutoff { continue }
+            let key = Key(root: root, path: path)
+            threadsByKey[key, default: []].insert(item.threadId)
+            let prev = latestByKeyAndThread[key]?[item.threadId] ?? -.infinity
+            if item.timestamp > prev {
+                latestByKeyAndThread[key, default: [:]][item.threadId] = item.timestamp
+            }
+        }
+
+        var conflicts: [ConcurrentFileConflict] = []
+        for (key, threadSet) in threadsByKey where threadSet.count >= 2 {
+            // Ensure at least two distinct threads touched the file within `windowSeconds` of each other.
+            let times = latestByKeyAndThread[key] ?? [:]
+            let sortedThreads = threadSet.sorted()
+            var hasOverlap = false
+            for i in 0..<sortedThreads.count {
+                for j in (i + 1)..<sortedThreads.count {
+                    let tA = times[sortedThreads[i]] ?? 0
+                    let tB = times[sortedThreads[j]] ?? 0
+                    if abs(tA - tB) <= windowSeconds {
+                        hasOverlap = true
+                        break
+                    }
+                }
+                if hasOverlap { break }
+            }
+            if hasOverlap {
+                conflicts.append(
+                    ConcurrentFileConflict(
+                        workspaceRoot: key.root,
+                        filePath: key.path,
+                        threadIds: sortedThreads
+                    )
+                )
+            }
+        }
+
+        return conflicts.sorted { a, b in
+            if a.workspaceRoot != b.workspaceRoot { return a.workspaceRoot < b.workspaceRoot }
+            return a.filePath < b.filePath
+        }
+    }
+
+    /// Best-effort extraction of a relative file path from a transcript file_change/file_edit title.
+    static func extractFilePath(from title: String?) -> String? {
+        guard let title else { return nil }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let prefixes = ["Edited ", "Changed ", "Updated ", "Created ", "Modified ", "Wrote ", "edit ", "write "]
+        var candidate = trimmed
+        for p in prefixes {
+            if candidate.hasPrefix(p) {
+                candidate = String(candidate.dropFirst(p.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        // Take first whitespace-delimited token that looks like a file path (contains "." or "/").
+        let token = candidate.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+        let cleaned = token.trimmingCharacters(in: CharacterSet(charactersIn: "`'\"(),:"))
+        guard !cleaned.isEmpty, (cleaned.contains("/") || cleaned.contains(".")) else { return nil }
+        return cleaned
+    }
+
+    private static func normalizeRoot(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.count > 1 && s.hasSuffix("/") { s.removeLast() }
+        return s
+    }
+
+    private static func normalizePath(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasPrefix("./") { s = String(s.dropFirst(2)) }
+        while s.hasPrefix("/") { s.removeFirst() }
+        return s
+    }
+}
+
+/// Immutable binary split layout model (Ghostty `SplitTree`-inspired) with clamping & equal-split reset.
+indirect enum WorkbenchSplitTree<Leaf: Equatable & Sendable>: Equatable, Sendable {
+    case leaf(Leaf)
+    case split(direction: Axis, ratio: Double, first: WorkbenchSplitTree<Leaf>, second: WorkbenchSplitTree<Leaf>)
+
+    enum Axis: Equatable, Sendable {
+        case horizontal
+        case vertical
+    }
+
+    static var minRatio: Double { 0.25 }
+    static var maxRatio: Double { 0.75 }
+    static var equalRatio: Double { 0.5 }
+
+    static func clampRatio(_ value: Double) -> Double {
+        min(max(value, minRatio), maxRatio)
+    }
+
+    func updatingRootRatio(_ nextRatio: Double) -> WorkbenchSplitTree<Leaf> {
+        switch self {
+        case .leaf:
+            return self
+        case .split(let dir, _, let first, let second):
+            return .split(direction: dir, ratio: Self.clampRatio(nextRatio), first: first, second: second)
+        }
+    }
+
+    func equalized() -> WorkbenchSplitTree<Leaf> {
+        switch self {
+        case .leaf:
+            return self
+        case .split(let dir, _, let first, let second):
+            return .split(direction: dir, ratio: Self.equalRatio, first: first.equalized(), second: second.equalized())
+        }
+    }
+
+    var rootRatio: Double {
+        switch self {
+        case .leaf: return 1.0
+        case .split(_, let ratio, _, _): return Self.clampRatio(ratio)
+        }
+    }
+
+    static func resolvedPrimaryWidth(
+        totalWidth: CGFloat,
+        ratio: Double,
+        dividerWidth: CGFloat = 1,
+        minPrimary: CGFloat = 360,
+        minSecondary: CGFloat = 320
+    ) -> CGFloat {
+        let usable = max(0, totalWidth - dividerWidth)
+        guard usable > minPrimary + minSecondary else {
+            return floor(usable * 0.5)
+        }
+        let desired = usable * CGFloat(clampRatio(ratio))
+        return min(max(desired, minPrimary), usable - minSecondary)
+    }
+}

@@ -1,24 +1,338 @@
 import AppKit
 import SwiftUI
+#if canImport(SwiftMath)
+import SwiftMath
+#endif
+
+extension NSAttributedString.Key {
+    static let zxczInlineCodePill = NSAttributedString.Key("zxcz.inlineCodePill")
+    static let zxczQuoteDepth = NSAttributedString.Key("zxcz.quoteDepth")
+    static let zxczThematicBreak = NSAttributedString.Key("zxcz.thematicBreak")
+    static let zxczMathLatex = NSAttributedString.Key("zxcz.mathLatex")
+    static let zxczFileLinkIcon = NSAttributedString.Key("zxcz.fileLinkIcon")
+}
+
+/// Native LaTeX math rasterizer backed by SwiftMath (`MTMathUILabel`) when linked via SwiftPM,
+/// with an NSCache byte-cost budget and safe fallback for standalone CLI test harnesses.
+@MainActor
+final class TranscriptMathRenderer {
+    static let shared = TranscriptMathRenderer()
+
+    private final class CachedMathImage: NSObject {
+        let image: NSImage
+        let descent: CGFloat
+        init(image: NSImage, descent: CGFloat) {
+            self.image = image
+            self.descent = descent
+        }
+    }
+
+    private let cache: NSCache<NSString, CachedMathImage> = {
+        let c = NSCache<NSString, CachedMathImage>()
+        c.totalCostLimit = 24 * 1024 * 1024
+        return c
+    }()
+
+    private lazy var hasSwiftMathResourceBundle: Bool = {
+        let bundleName = "SwiftMath_SwiftMath.bundle"
+        let candidates: [URL?] = [
+            Bundle.main.resourceURL,
+            Bundle.main.bundleURL,
+            Bundle(for: TranscriptMathRenderer.self).resourceURL,
+        ]
+        for base in candidates {
+            if let url = base?.appendingPathComponent(bundleName), Bundle(url: url) != nil {
+                return true
+            }
+        }
+        return false
+    }()
+
+    func renderImage(latex: String, fontSize: CGFloat, isDark: Bool, displayMode: Bool, textColorHex: UInt32? = nil) -> (image: NSImage, descent: CGFloat)? {
+        #if canImport(SwiftMath)
+        guard hasSwiftMathResourceBundle else { return nil }
+        let colorHex = textColorHex ?? (isDark ? 0xCBD0DA : 0x2B303A)
+        let key = "\(displayMode ? "D" : "I"):\(isDark ? 1 : 0):\(colorHex):\(Int((fontSize * 10).rounded())):\(latex)" as NSString
+        if let hit = cache.object(forKey: key) {
+            return (hit.image, hit.descent)
+        }
+        let label = MTMathUILabel(frame: NSRect(x: 0, y: 0, width: 1200, height: 400))
+        label.latex = latex
+        label.fontSize = fontSize
+        label.labelMode = displayMode ? .display : .text
+        label.textAlignment = .left
+        label.textColor = ThemeRGB(colorHex).nsColor
+        guard label.error == nil else { return nil }
+        let intrinsic = label.intrinsicContentSize
+        guard intrinsic.width.isFinite, intrinsic.height.isFinite, intrinsic.width > 1, intrinsic.height > 1 else {
+            return nil
+        }
+        let padRight: CGFloat = 4
+        let padV: CGFloat = 2
+        let size = NSSize(width: min(ceil(intrinsic.width) + padRight, 1100), height: min(ceil(intrinsic.height) + padV * 2, 360))
+        label.frame = NSRect(origin: .zero, size: size)
+        label.layoutSubtreeIfNeeded()
+        guard let rep = label.bitmapImageRepForCachingDisplay(in: label.bounds) else { return nil }
+        label.cacheDisplay(in: label.bounds, to: rep)
+        let image = NSImage(size: size)
+        image.addRepresentation(rep)
+        let descent = max(0, (size.height - fontSize) * 0.32)
+        let byteCost = Int(size.width * size.height * 8)
+        cache.setObject(CachedMathImage(image: image, descent: descent), forKey: key, cost: max(1, byteCost))
+        return (image, descent)
+        #else
+        return nil
+        #endif
+    }
+
+    func displayHeight(latex: String, fontSize: CGFloat, isDark: Bool, textColorHex: UInt32? = nil) -> CGFloat {
+        if let rendered = renderImage(latex: latex, fontSize: fontSize + 2, isDark: isDark, displayMode: true, textColorHex: textColorHex) {
+            return max(44, ceil(rendered.image.size.height) + 24)
+        }
+        return max(44, ceil(fontSize * 1.6) + 24)
+    }
+
+    private var fileIconCache: [String: NSImage] = [:]
+
+    private func cachedFileIconImage(for path: String, fontSize: CGFloat) -> NSImage? {
+        let style = FileTypeStyle.forPath(path)
+        let key = "\(style.symbol):\(style.badge):\(Int((fontSize * 10).rounded()))"
+        if let hit = fileIconCache[key] { return hit }
+        let pointSize = max(10.0, min(12.5, fontSize * 0.82))
+        let baseConfig = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+        let tintedConfig = baseConfig.applying(NSImage.SymbolConfiguration(hierarchicalColor: style.nsColor))
+        guard let img = NSImage(systemSymbolName: style.symbol, accessibilityDescription: style.badge)?
+            .withSymbolConfiguration(tintedConfig) else {
+            return nil
+        }
+        fileIconCache[key] = img
+        return img
+    }
+
+    /// Replaces `.zxczMathLatex` text runs with rasterized SwiftMath `NSTextAttachment`s on MainActor
+    /// and prepends tinted file-type SF Symbol attachments to `.zxczFileLinkIcon` links,
+    /// while keeping copy-paste 100% verbatim.
+    func resolveInlineMath(in attr: NSAttributedString, fontSize: CGFloat, isDark: Bool, textColorHex: UInt32? = nil) -> NSAttributedString {
+        var hasMath = false
+        var hasFileIcon = false
+        let fullRange = NSRange(location: 0, length: attr.length)
+        attr.enumerateAttribute(.zxczMathLatex, in: fullRange, options: []) { value, _, stop in
+            if value != nil {
+                hasMath = true
+                stop.pointee = true
+            }
+        }
+        attr.enumerateAttribute(.zxczFileLinkIcon, in: fullRange, options: []) { value, _, stop in
+            if value != nil {
+                hasFileIcon = true
+                stop.pointee = true
+            }
+        }
+        guard hasMath || hasFileIcon else { return attr }
+        let mutable = NSMutableAttributedString(attributedString: attr)
+
+        #if canImport(SwiftMath)
+        if hasMath {
+            var replacements: [(NSRange, String, [NSAttributedString.Key: Any])] = []
+            mutable.enumerateAttribute(.zxczMathLatex, in: NSRange(location: 0, length: mutable.length), options: []) { value, range, _ in
+                guard let latex = value as? String, !latex.isEmpty else { return }
+                let attrs = mutable.attributes(at: range.location, effectiveRange: nil)
+                replacements.append((range, latex, attrs))
+            }
+            for (range, latex, existingAttrs) in replacements.reversed() {
+                guard let rendered = renderImage(latex: latex, fontSize: fontSize, isDark: isDark, displayMode: false, textColorHex: textColorHex) else {
+                    continue
+                }
+                let attachment = NSTextAttachment()
+                attachment.image = rendered.image
+                attachment.bounds = CGRect(x: 0, y: -rendered.descent, width: rendered.image.size.width, height: rendered.image.size.height)
+                let rep = NSMutableAttributedString(attachment: attachment)
+                var merged = existingAttrs
+                merged[.zxczMathLatex] = latex
+                merged.removeValue(forKey: .zxczInlineCodePill)
+                rep.addAttributes(merged, range: NSRange(location: 0, length: rep.length))
+                mutable.replaceCharacters(in: range, with: rep)
+            }
+        }
+        #endif
+
+        if hasFileIcon {
+            var insertions: [(Int, String, [NSAttributedString.Key: Any])] = []
+            mutable.enumerateAttribute(.zxczFileLinkIcon, in: NSRange(location: 0, length: mutable.length), options: []) { value, range, _ in
+                guard let path = value as? String, !path.isEmpty, range.length > 0 else { return }
+                let attrs = mutable.attributes(at: range.location, effectiveRange: nil)
+                insertions.append((range.location, path, attrs))
+            }
+            for (loc, path, existingAttrs) in insertions.reversed() {
+                guard let iconImg = cachedFileIconImage(for: path, fontSize: fontSize) else { continue }
+                let attachment = NSTextAttachment()
+                attachment.image = iconImg
+                let iconW = max(10, ceil(iconImg.size.width))
+                let iconH = max(10, ceil(iconImg.size.height))
+                attachment.bounds = CGRect(x: 0, y: -2.0, width: iconW, height: iconH)
+                let iconAttr = NSMutableAttributedString(attachment: attachment)
+                var merged = existingAttrs
+                merged.removeValue(forKey: .zxczInlineCodePill)
+                merged.removeValue(forKey: .zxczMathLatex)
+                merged[.kern] = CGFloat(2.5)
+                iconAttr.addAttributes(merged, range: NSRange(location: 0, length: iconAttr.length))
+                mutable.insert(iconAttr, at: loc)
+            }
+        }
+
+        return mutable
+    }
+}
+
+final class TranscriptInlineCodePillStyle: NSObject, Sendable {
+    let isDark: Bool
+
+    init(isDark: Bool) {
+        self.isDark = isDark
+    }
+
+    override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? TranscriptInlineCodePillStyle else { return false }
+        return isDark == other.isDark
+    }
+
+    override var hash: Int { isDark ? 1 : 0 }
+}
+
+/// Custom TextKit 1 layout manager that renders rounded inline-code pills (with adjacent-pill separation),
+/// multi-level blockquote rails, and full-width thematic breaks while keeping copied text verbatim.
+final class TranscriptInlineCodeLayoutManager: NSLayoutManager {
+    override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+        guard let storage = textStorage,
+              let container = textContainers.first else { return }
+        let charRange = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+        guard charRange.length > 0 else { return }
+
+        // 1. Multi-level blockquote left rails
+        storage.enumerateAttribute(.zxczQuoteDepth, in: charRange, options: []) { value, range, _ in
+            guard let packed = value as? Int, packed != 0 else { return }
+            let isDark = packed > 0
+            let depth = min(4, abs(packed))
+            let glyphRange = self.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            guard glyphRange.length > 0 else { return }
+            let railColor: NSColor = isDark
+                ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.17)
+                : NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.15)
+            var minY = CGFloat.greatestFiniteMagnitude
+            var maxY: CGFloat = 0
+            self.enumerateLineFragments(forGlyphRange: glyphRange) { _, usedRect, _, _, _ in
+                minY = min(minY, usedRect.minY)
+                maxY = max(maxY, usedRect.maxY)
+            }
+            guard maxY > minY else { return }
+            railColor.setFill()
+            for level in 0..<depth {
+                let x = origin.x + CGFloat(level) * 12.0 + 1.0
+                let railRect = NSRect(x: x, y: origin.y + minY + 1.5, width: 2.5, height: max(4, maxY - minY - 3.0))
+                NSBezierPath(roundedRect: railRect, xRadius: 1.25, yRadius: 1.25).fill()
+            }
+        }
+
+        // 2. Full-width thematic break hairline
+        storage.enumerateAttribute(.zxczThematicBreak, in: charRange, options: []) { value, range, _ in
+            guard let isDark = value as? Bool else { return }
+            let glyphRange = self.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            guard glyphRange.length > 0 else { return }
+            let lineRect = self.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
+            let y = floor(origin.y + lineRect.midY) + 0.5
+            let dividerColor: NSColor = isDark
+                ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.08)
+                : NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.08)
+            dividerColor.setFill()
+            NSRect(x: origin.x, y: y, width: container.containerSize.width, height: 0.75).fill()
+        }
+
+        // 3. Borderless modern inline-code pills clamped per wrapped line fragment so wrapped spans never stretch to the right margin
+        storage.enumerateAttribute(.zxczInlineCodePill, in: charRange, options: []) { value, range, _ in
+            guard let pill = value as? TranscriptInlineCodePillStyle else { return }
+            let glyphRange = self.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            guard glyphRange.length > 0 else { return }
+
+            let fill: NSColor = pill.isDark
+                ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.064)
+                : NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.052)
+
+            let spanFont = (storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont)
+                ?? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+            let lineSpacing = (storage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle)?.lineSpacing ?? 0
+            let naturalGlyphH = ceil(spanFont.ascender - spanFont.descender + spanFont.leading)
+            let trailingKern = range.length > 0
+                ? ((storage.attribute(.kern, at: NSMaxRange(range) - 1, effectiveRange: nil) as? CGFloat) ?? 0)
+                : 0
+            let nsText = storage.string as NSString
+
+            self.enumerateLineFragments(forGlyphRange: glyphRange) { _, _, _, lineGlyphRange, _ in
+                let subStart = max(glyphRange.location, lineGlyphRange.location)
+                var subEnd = min(NSMaxRange(glyphRange), NSMaxRange(lineGlyphRange))
+                guard subEnd > subStart else { return }
+                let isLastLineFragment = (subEnd == NSMaxRange(glyphRange))
+
+                // Trim trailing whitespace on wrapped intermediate lines so the pill hugs visible glyphs instead of extending to container edge.
+                if !isLastLineFragment {
+                    while subEnd > subStart {
+                        let chIdx = self.characterIndexForGlyph(at: subEnd - 1)
+                        guard chIdx < nsText.length else { break }
+                        let ch = nsText.character(at: chIdx)
+                        if ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D {
+                            subEnd -= 1
+                        } else {
+                            break
+                        }
+                    }
+                    guard subEnd > subStart else { return }
+                }
+
+                let subRange = NSRange(location: subStart, length: subEnd - subStart)
+                let rect = self.boundingRect(forGlyphRange: subRange, in: container)
+                var pillRect = rect.offsetBy(dx: origin.x, dy: origin.y)
+                if isLastLineFragment && trailingKern > 0.1 {
+                    pillRect.size.width = max(2, pillRect.size.width - trailingKern)
+                }
+                if lineSpacing > 0.5 && pillRect.height > naturalGlyphH + lineSpacing + 1.5 {
+                    pillRect.size.height -= lineSpacing
+                }
+                let padL: CGFloat = 3.2
+                let padR: CGFloat = 3.2
+                pillRect.origin.x -= padL
+                pillRect.size.width += padL + padR
+                pillRect.origin.y += 0.5
+                pillRect.size.height = max(4, pillRect.size.height - 1.0)
+                pillRect.origin.x = max(origin.x - 1, pillRect.origin.x)
+                guard pillRect.width > 2, pillRect.height > 4 else { return }
+                let path = NSBezierPath(roundedRect: pillRect, xRadius: 4.0, yRadius: 4.0)
+                fill.setFill()
+                path.fill()
+            }
+        }
+    }
+}
 
 enum TranscriptLayoutMetrics {
-    static let maxColumnWidth: CGFloat = 780, horizontalMargin: CGFloat = 28
-    static let topContentInset: CGFloat = 18, bottomContentInset: CGFloat = 16, intercellSpacing: CGFloat = 12
-    static let userBubbleMaxWidth: CGFloat = 580, userBubbleMinLeadingGap: CGFloat = 72
-    static let userBubblePaddingH: CGFloat = 14, userBubblePaddingV: CGFloat = 9, userBubbleTopPadding: CGFloat = 6
+    static let maxColumnWidth: CGFloat = 760, horizontalMargin: CGFloat = 24
+    static let topContentInset: CGFloat = 16, bottomContentInset: CGFloat = 14, intercellSpacing: CGFloat = 9
+    static let userBubbleMaxWidth: CGFloat = 760, userBubbleMinLeadingGap: CGFloat = 0
+    static let userBubblePaddingH: CGFloat = 14, userBubblePaddingV: CGFloat = 10, userBubbleTopPadding: CGFloat = 4
+    static let userCollapsedMaxTextHeight: CGFloat = 132, userCollapseThresholdHeight: CGFloat = 172
+    static let userToggleFooterHeight: CGFloat = 26, userFadeOverlayHeight: CGFloat = 36
     static let planCardPadding: CGFloat = 14, assistantPaddingV: CGFloat = 2
-    static let assistantHeaderHeight: CGFloat = 18, assistantHeaderGap: CGFloat = 8, assistantSegmentSpacing: CGFloat = 9
-    static let assistantActionBarHeight: CGFloat = 24, assistantActionBarGap: CGFloat = 6
+    static let assistantHeaderHeight: CGFloat = 18, assistantHeaderGap: CGFloat = 6, assistantSegmentSpacing: CGFloat = 10
+    static let assistantActionBarHeight: CGFloat = 14, assistantActionBarGap: CGFloat = 2
     static let quoteRailWidth: CGFloat = 2.5, quoteRailGap: CGFloat = 10, quotePaddingV: CGFloat = 2, thematicBreakHeight: CGFloat = 9
-    static let codeHeaderHeight: CGFloat = 30, codeSeparatorHeight: CGFloat = 1
+    static let codeHeaderHeight: CGFloat = 26, codeSeparatorHeight: CGFloat = 0.75
     static let codePaddingH: CGFloat = 12, codePaddingV: CGFloat = 10, codeGutterPaddingH: CGFloat = 10, codeDrawerMaxHeight: CGFloat = 280
     static let thinkingHeaderHeight: CGFloat = 22, thinkingExpandedGap: CGFloat = 6, thinkingExpandedBottomPad: CGFloat = 4
     static let thinkingRailLeading: CGFloat = 4, thinkingRailWidth: CGFloat = 2, thinkingRailGap: CGFloat = 10
-    static let toolHeaderHeight: CGFloat = 28, toolDrawerLeading: CGFloat = 18, toolDrawerGap: CGFloat = 6
+    static let toolHeaderHeight: CGFloat = 26, toolDrawerLeading: CGFloat = 18, toolDrawerGap: CGFloat = 6
     static let subagentCollapsedHeight: CGFloat = 46, subagentDrawerLeading: CGFloat = 34, subagentDrawerGap: CGFloat = 6
     static let subagentDrawerPaddingH: CGFloat = 12, subagentDrawerPaddingV: CGFloat = 10, subagentDrawerMaxHeight: CGFloat = 260, subagentOpenButtonHeight: CGFloat = 26
     static let noticeCollapsedHeight: CGFloat = 26, noticeCardPaddingH: CGFloat = 10, noticeCardPaddingV: CGFloat = 7
-    static let workGroupHeaderHeight: CGFloat = 28, workGroupLivePreviewHeight: CGFloat = 22, workGroupDrawerGap: CGFloat = 4
+    static let workGroupHeaderHeight: CGFloat = 24, workGroupLivePreviewHeight: CGFloat = 20, workGroupDrawerGap: CGFloat = 4
     static let workGroupStepRowHeight: CGFloat = 26, workGroupExpandedMaxHeight: CGFloat = 320, workGroupExpandedWithDetailMaxHeight: CGFloat = 440, workGroupExpandedPaddingV: CGFloat = 4
     static let workGroupStepBodyLeading: CGFloat = 24, workGroupStepBodyPaddingH: CGFloat = 10, workGroupStepBodyPaddingV: CGFloat = 7, workGroupStepBodyGap: CGFloat = 4, workGroupStepBodyBottomPad: CGFloat = 6
     static let checkpointHeight: CGFloat = 20
@@ -72,6 +386,9 @@ struct TranscriptFontScale: Hashable, Sendable {
 struct TranscriptRenderStyle: Equatable, Hashable, Sendable {
     let isDark: Bool
     let accentPreset: MacAccentPreset
+    let palette: ThemeVariantPalette
+    let themeId: String
+    let themeRevision: UInt64
     let proseFontSize: Double
     let codeFontSize: Double
     let expandThinkingByDefault: Bool
@@ -85,10 +402,16 @@ struct TranscriptRenderStyle: Equatable, Hashable, Sendable {
         codeFontSize: Double,
         expandThinkingByDefault: Bool,
         showCodeLineNumbers: Bool,
-        legacyScrollers: Bool = false
+        legacyScrollers: Bool = false,
+        palette: ThemeVariantPalette? = nil,
+        themeId: String = BuiltInThemeCatalog.defaultThemeId,
+        themeRevision: UInt64 = 0
     ) {
         self.isDark = isDark
         self.accentPreset = accentPreset
+        self.palette = palette ?? BuiltInThemeCatalog.graphiteCalm.palette(isDark: isDark)
+        self.themeId = themeId
+        self.themeRevision = themeRevision
         self.proseFontSize = proseFontSize
         self.codeFontSize = codeFontSize
         self.expandThinkingByDefault = expandThinkingByDefault
@@ -96,9 +419,24 @@ struct TranscriptRenderStyle: Equatable, Hashable, Sendable {
         self.legacyScrollers = legacyScrollers
     }
 
+    nonisolated var lookSignature: UInt64 {
+        var h = palette.digest
+        h ^= isDark ? 0x11 : 0x22
+        h &*= 0x0000_0100_0000_01b3
+        h ^= themeRevision
+        return h
+    }
+
+    nonisolated var proseTextNSColor: NSColor { palette.textBody.nsColor }
+    nonisolated var emphasisTextNSColor: NSColor { palette.textEmphasis.nsColor }
+    nonisolated var secondaryTextNSColor: NSColor { palette.textSecondary.nsColor }
+    nonisolated var tertiaryTextNSColor: NSColor { palette.textTertiary.nsColor }
+    nonisolated var inlineCodeNSColor: NSColor { palette.codeInlineFg.nsColor }
+
     var colorScheme: ColorScheme { isDark ? .dark : .light }
-    var theme: AppTheme { AppTheme(scheme: colorScheme) }
-    nonisolated var accentNSColor: NSColor { accentPreset.nsColor(isDark: isDark) }
+    var theme: AppTheme { AppTheme(scheme: colorScheme, palette: palette) }
+    nonisolated var accentNSColor: NSColor { palette.accent.nsColor }
+    nonisolated var linkNSColor: NSColor { palette.link.nsColor }
     var fontScale: TranscriptFontScale {
         TranscriptFontScale(
             proseFontSize: proseFontSize,
@@ -111,14 +449,18 @@ struct TranscriptRenderStyle: Equatable, Hashable, Sendable {
     @MainActor
     static func current(colorScheme: ColorScheme, prefs: MacPreferences? = nil) -> TranscriptRenderStyle {
         let p = prefs ?? .shared
+        let isDark = colorScheme == .dark
         return TranscriptRenderStyle(
-            isDark: colorScheme == .dark,
+            isDark: isDark,
             accentPreset: p.accentPreset,
             proseFontSize: p.proseFontSize,
             codeFontSize: p.codeFontSize,
             expandThinkingByDefault: p.expandThinkingByDefault,
             showCodeLineNumbers: p.showCodeLineNumbers,
-            legacyScrollers: NSScroller.preferredScrollerStyle == .legacy
+            legacyScrollers: NSScroller.preferredScrollerStyle == .legacy,
+            palette: p.activePalette(isDark: isDark),
+            themeId: p.selectedThemeId,
+            themeRevision: p.themeRevision
         )
     }
 }
@@ -282,16 +624,131 @@ final class TranscriptHeightCache {
     }
 }
 
+struct TranscriptTableData: @unchecked Sendable {
+    let alignments: [FfiTableAlignment]
+    let headers: [NSAttributedString]
+    let rows: [[NSAttributedString]]
+    let markdownCopyText: String
+
+    var columnCount: Int {
+        max(headers.count, rows.map(\.count).max() ?? 0)
+    }
+}
+
+struct TranscriptTableSolvedLayout: Sendable {
+    let columnWidths: [CGFloat]
+    let headerHeight: CGFloat
+    let rowHeights: [CGFloat]
+    let totalContentWidth: CGFloat
+    let totalCardHeight: CGFloat
+    let needsHorizontalScroll: Bool
+}
+
+/// Deterministic W3C CSS 17.5.2.2 column-width solver for native AppKit GFM tables.
+enum TranscriptTableLayout {
+    static let cellPadH: CGFloat = 10
+    static let cellPadV: CGFloat = 7
+    static let minColFloor: CGFloat = 64
+    static let maxUnconstrainedCol: CGFloat = 340
+    static let headerBarHeight: CGFloat = 28
+
+    static func solve(
+        table: TranscriptTableData,
+        availableWidth: CGFloat,
+        legacyScroller: Bool
+    ) -> TranscriptTableSolvedLayout {
+        let cols = max(1, table.columnCount)
+        let usableW = max(160, availableWidth)
+        var minWidths = Array(repeating: minColFloor, count: cols)
+        var maxWidths = Array(repeating: minColFloor, count: cols)
+
+        func observeCell(_ attr: NSAttributedString, col: Int) {
+            guard col < cols else { return }
+            let singleLine = ceil(attr.boundingRect(
+                with: NSSize(width: CGFloat.greatestFiniteMagnitude, height: 1000),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            ).width)
+            maxWidths[col] = max(maxWidths[col], min(maxUnconstrainedCol, singleLine + cellPadH * 2 + 6))
+
+            let words = attr.string.split(whereSeparator: \.isWhitespace)
+            if let longest = words.max(by: { $0.count < $1.count }), !longest.isEmpty {
+                let font = (attr.length > 0 ? attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil)
+                    ?? NSFont.systemFont(ofSize: 12.5)
+                let wordW = ceil((String(longest) as NSString).size(withAttributes: [.font: font]).width)
+                minWidths[col] = max(minWidths[col], min(220, wordW + cellPadH * 2 + 4))
+            }
+        }
+
+        for (c, h) in table.headers.enumerated() { observeCell(h, col: c) }
+        for row in table.rows {
+            for (c, cell) in row.enumerated() { observeCell(cell, col: c) }
+        }
+        for c in 0..<cols {
+            maxWidths[c] = max(maxWidths[c], minWidths[c])
+        }
+
+        let sumMin = minWidths.reduce(0, +)
+        let sumMax = maxWidths.reduce(0, +)
+        var solved = minWidths
+        let needsHorizontalScroll: Bool
+        if sumMin > usableW {
+            solved = minWidths
+            needsHorizontalScroll = true
+        } else if sumMax <= usableW {
+            let extra = usableW - sumMax
+            let share = extra / CGFloat(cols)
+            solved = maxWidths.map { floor($0 + share) }
+            needsHorizontalScroll = false
+        } else {
+            let slack = usableW - sumMin
+            let totalFlex = max(1, sumMax - sumMin)
+            solved = (0..<cols).map { c in
+                floor(minWidths[c] + slack * ((maxWidths[c] - minWidths[c]) / totalFlex))
+            }
+            needsHorizontalScroll = false
+        }
+
+        let totalW = max(usableW, solved.reduce(0, +))
+
+        func measureRow(_ cells: [NSAttributedString]) -> CGFloat {
+            var h: CGFloat = 18
+            for (c, attr) in cells.enumerated() where c < solved.count {
+                let textW = max(24, solved[c] - cellPadH * 2)
+                let measured = TranscriptRowRenderer.measureAttributedHeight(attr, width: textW)
+                h = max(h, measured)
+            }
+            return ceil(h) + cellPadV * 2
+        }
+
+        let headerH = table.headers.isEmpty ? 0 : measureRow(table.headers)
+        let rowHs = table.rows.map(measureRow)
+        let bodyH = headerH + rowHs.reduce(0, +)
+        let scrollerReserve = needsHorizontalScroll ? TranscriptLayoutMetrics.legacyHorizontalScrollerReserve(legacyScroller) : 0
+        return TranscriptTableSolvedLayout(
+            columnWidths: solved,
+            headerHeight: headerH,
+            rowHeights: rowHs,
+            totalContentWidth: totalW,
+            totalCardHeight: headerBarHeight + 1 + bodyH + scrollerReserve,
+            needsHorizontalScroll: needsHorizontalScroll
+        )
+    }
+}
+
 enum TranscriptAssistantSegment {
     case prose(NSAttributedString, digest: UInt64)
     case quote(NSAttributedString, digest: UInt64)
     case codeBlock(language: String?, code: String, lineCount: Int, digest: UInt64)
+    case table(TranscriptTableData, digest: UInt64)
+    case mathBlock(latex: String, digest: UInt64)
     case thematicBreak
 
     var digest: UInt64 {
         switch self {
-        case .prose(_, let d), .quote(_, let d), .codeBlock(_, _, _, let d): return d
-        case .thematicBreak: return 0x7468_656d_6174_6963
+        case .prose(_, let d), .quote(_, let d), .codeBlock(_, _, _, let d), .table(_, let d), .mathBlock(_, let d):
+            return d
+        case .thematicBreak:
+            return 0x7468_656d_6174_6963
         }
     }
 }
@@ -300,6 +757,14 @@ struct TranscriptCodeHighlightKey: Hashable, Sendable {
     let language: String?
     let codeHash: UInt64
     let isDark: Bool
+    let paletteDigest: UInt64
+
+    init(language: String?, codeHash: UInt64, isDark: Bool, paletteDigest: UInt64 = 0) {
+        self.language = language
+        self.codeHash = codeHash
+        self.isDark = isDark
+        self.paletteDigest = paletteDigest
+    }
 }
 
 struct TranscriptCodeBlockKey: Hashable, Sendable {
@@ -307,6 +772,15 @@ struct TranscriptCodeBlockKey: Hashable, Sendable {
     let codeHash: UInt64
     let fontTenths: Int
     let isDark: Bool
+    let paletteDigest: UInt64
+
+    init(language: String?, codeHash: UInt64, fontTenths: Int, isDark: Bool, paletteDigest: UInt64 = 0) {
+        self.language = language
+        self.codeHash = codeHash
+        self.fontTenths = fontTenths
+        self.isDark = isDark
+        self.paletteDigest = paletteDigest
+    }
 }
 
 /// Thread-safe lock-protected LRU cache of off-main syntax highlight outputs shared with background preparation.
@@ -416,7 +890,7 @@ final class TranscriptRenderCache {
     @MainActor static let shared = TranscriptRenderCache()
 
     private struct RowKey: Hashable {
-        let itemId: String, contentHash: UInt64, fontScale: TranscriptFontScale, isDark: Bool, accent: MacAccentPreset
+        let itemId: String, contentHash: UInt64, fontScale: TranscriptFontScale, isDark: Bool, accent: MacAccentPreset, paletteDigest: UInt64
     }
     private struct BlocksKey: Hashable {
         let itemId: String, contentHash: UInt64
@@ -578,7 +1052,7 @@ final class TranscriptRenderCache {
             activeBlocksKeyByItemId[itemId] = bk
         }
         if let segments, let style {
-            let rk = RowKey(itemId: itemId, contentHash: contentHash, fontScale: style.fontScale, isDark: style.isDark, accent: style.accentPreset)
+            let rk = RowKey(itemId: itemId, contentHash: contentHash, fontScale: style.fontScale, isDark: style.isDark, accent: style.accentPreset, paletteDigest: style.palette.digest)
             storeRowSegments(segments, for: rk, isStreaming: isStreaming)
         }
     }
@@ -587,13 +1061,13 @@ final class TranscriptRenderCache {
         parsedBlocksLRU.get(BlocksKey(itemId: itemId, contentHash: contentHash))
     }
 
-    func hasCachedCodeHighlight(language: String?, normalizedCode: String, fontTenths: Int, isDark: Bool) -> Bool {
+    func hasCachedCodeHighlight(language: String?, normalizedCode: String, fontTenths: Int, isDark: Bool, paletteDigest: UInt64 = 0) -> Bool {
         let h = TranscriptRowDiff.hashString(normalizedCode)
-        let ck = TranscriptCodeBlockKey(language: language, codeHash: h, fontTenths: fontTenths, isDark: isDark)
+        let ck = TranscriptCodeBlockKey(language: language, codeHash: h, fontTenths: fontTenths, isDark: isDark, paletteDigest: paletteDigest)
         if codeLRU.peek(ck) != nil || preformattedCodeStore.peek(for: ck) != nil {
             return true
         }
-        return peekRawHighlight(for: TranscriptCodeHighlightKey(language: language, codeHash: h, isDark: isDark)) != nil
+        return peekRawHighlight(for: TranscriptCodeHighlightKey(language: language, codeHash: h, isDark: isDark, paletteDigest: paletteDigest)) != nil
     }
 
     func hasPreparedContent(for entry: TranscriptRowEntry, style: TranscriptRenderStyle, expanded: Bool) -> Bool {
@@ -605,15 +1079,15 @@ final class TranscriptRenderCache {
             let app = TranscriptRowRenderer.toolAppearance(for: entry.row)
             let norm = TranscriptRowRenderer.normalizeCodeLineEndings(TranscriptRowRenderer.combinedBody(for: entry.row))
             let tenths = Int((max(CGFloat(style.codeFontSize) - 0.5, 10) * 10).rounded())
-            return hasCachedCodeHighlight(language: app.highlightLanguage, normalizedCode: norm, fontTenths: tenths, isDark: style.isDark)
+            return hasCachedCodeHighlight(language: app.highlightLanguage, normalizedCode: norm, fontTenths: tenths, isDark: style.isDark, paletteDigest: style.palette.digest)
         case .assistant:
             guard entry.hasNonEmptyBody else { return true }
             let tenths = Int((CGFloat(style.codeFontSize) * 10).rounded())
-            let rk = RowKey(itemId: entry.itemId, contentHash: entry.contentHash, fontScale: style.fontScale, isDark: style.isDark, accent: style.accentPreset)
+            let rk = RowKey(itemId: entry.itemId, contentHash: entry.contentHash, fontScale: style.fontScale, isDark: style.isDark, accent: style.accentPreset, paletteDigest: style.palette.digest)
             if let segs = rowLRU.peek(rk) {
                 for seg in segs {
                     if case .codeBlock(let lang, let code, _, _) = seg,
-                       !hasCachedCodeHighlight(language: lang, normalizedCode: TranscriptRowRenderer.normalizeCodeLineEndings(code), fontTenths: tenths, isDark: style.isDark) {
+                       !hasCachedCodeHighlight(language: lang, normalizedCode: TranscriptRowRenderer.normalizeCodeLineEndings(code), fontTenths: tenths, isDark: style.isDark, paletteDigest: style.palette.digest) {
                         return false
                     }
                 }
@@ -628,13 +1102,45 @@ final class TranscriptRenderCache {
         switch segment {
         case .codeBlock(_, _, let lines, _):
             return M.codeCardHeight(lineCount: lines, codeFontSize: CGFloat(style.codeFontSize), legacyScroller: style.legacyScrollers)
+        case .table(let tableData, let digest):
+            let key = SegmentHeightKey(digest: digest, widthHalfPt: Int((innerWidth * 2).rounded()), fontScale: style.fontScale)
+            if let cached = segmentHeightLRU.get(key) { return cached }
+            let solved = TranscriptTableLayout.solve(table: tableData, availableWidth: innerWidth, legacyScroller: style.legacyScrollers)
+            _ = segmentHeightLRU.set(solved.totalCardHeight, for: key)
+            return solved.totalCardHeight
+        case .mathBlock(let latex, let digest):
+            let key = SegmentHeightKey(digest: digest, widthHalfPt: Int((innerWidth * 2).rounded()), fontScale: style.fontScale)
+            if let cached = segmentHeightLRU.get(key) { return cached }
+            let h: CGFloat
+            if Thread.isMainThread {
+                h = MainActor.assumeIsolated {
+                    TranscriptMathRenderer.shared.displayHeight(latex: latex, fontSize: CGFloat(style.proseFontSize), isDark: style.isDark, textColorHex: style.palette.textBody.hex)
+                }
+            } else {
+                h = max(48, ceil(CGFloat(style.proseFontSize) * 2.2) + 24)
+            }
+            _ = segmentHeightLRU.set(h, for: key)
+            return h
         case .thematicBreak:
             return M.thematicBreakHeight
         case .prose(let attr, let digest):
             let key = SegmentHeightKey(digest: digest, widthHalfPt: Int((innerWidth * 2).rounded()), fontScale: style.fontScale)
             if let cached = segmentHeightLRU.get(key) { return cached }
             segmentBoundingMeasureCount += 1
-            let h = TranscriptRowRenderer.measureAttributedHeight(attr, width: innerWidth)
+            let h: CGFloat
+            if Thread.isMainThread {
+                h = MainActor.assumeIsolated {
+                    let resolved = TranscriptMathRenderer.shared.resolveInlineMath(
+                        in: attr,
+                        fontSize: CGFloat(style.proseFontSize),
+                        isDark: style.isDark,
+                        textColorHex: style.palette.textBody.hex
+                    )
+                    return TranscriptRowRenderer.measureAttributedHeight(resolved, width: innerWidth)
+                }
+            } else {
+                h = TranscriptRowRenderer.measureAttributedHeight(attr, width: innerWidth)
+            }
             _ = segmentHeightLRU.set(h, for: key)
             return h
         case .quote(let attr, let digest):
@@ -652,7 +1158,7 @@ final class TranscriptRenderCache {
         style: TranscriptRenderStyle,
         build: () -> [TranscriptAssistantSegment]
     ) -> [TranscriptAssistantSegment] {
-        let key = RowKey(itemId: entry.itemId, contentHash: entry.contentHash, fontScale: style.fontScale, isDark: style.isDark, accent: style.accentPreset)
+        let key = RowKey(itemId: entry.itemId, contentHash: entry.contentHash, fontScale: style.fontScale, isDark: style.isDark, accent: style.accentPreset, paletteDigest: style.palette.digest)
         if let cached = rowLRU.get(key) { return cached }
 
         if Thread.isMainThread {
@@ -680,14 +1186,14 @@ final class TranscriptRenderCache {
         for seg in built {
             if case .codeBlock(let lang, let code, _, _) = seg {
                 let norm = TranscriptRowRenderer.normalizeCodeLineEndings(code)
-                currentCodeKeys.insert(TranscriptCodeBlockKey(language: lang, codeHash: TranscriptRowDiff.hashString(norm), fontTenths: fontTenths, isDark: key.isDark))
+                currentCodeKeys.insert(TranscriptCodeBlockKey(language: lang, codeHash: TranscriptRowDiff.hashString(norm), fontTenths: fontTenths, isDark: key.isDark, paletteDigest: key.paletteDigest))
             }
         }
         if let prevStreamingCodeKeys {
             for dead in prevStreamingCodeKeys where !currentCodeKeys.contains(dead) {
                 _ = codeLRU.remove(dead)
                 preformattedCodeStore.remove(dead)
-                removeRawHighlight(TranscriptCodeHighlightKey(language: dead.language, codeHash: dead.codeHash, isDark: dead.isDark))
+                removeRawHighlight(TranscriptCodeHighlightKey(language: dead.language, codeHash: dead.codeHash, isDark: dead.isDark, paletteDigest: dead.paletteDigest))
             }
         }
         if isStreaming && !currentCodeKeys.isEmpty {
@@ -706,7 +1212,7 @@ final class TranscriptRenderCache {
             for k in codeKeys {
                 _ = codeLRU.remove(k)
                 preformattedCodeStore.remove(k)
-                removeRawHighlight(TranscriptCodeHighlightKey(language: k.language, codeHash: k.codeHash, isDark: k.isDark))
+                removeRawHighlight(TranscriptCodeHighlightKey(language: k.language, codeHash: k.codeHash, isDark: k.isDark, paletteDigest: k.paletteDigest))
             }
         }
         if let tKeys = thinkingKeysByItemId.removeValue(forKey: itemId) {
@@ -737,7 +1243,8 @@ final class TranscriptRenderCache {
             language: language,
             codeHash: codeHash,
             fontTenths: Int((fontSize * 10).rounded()),
-            isDark: style.isDark
+            isDark: style.isDark,
+            paletteDigest: style.palette.digest
         )
         if let cached = codeLRU.get(key) { return (cached.0, cached.1, false) }
         if let preformatted = preformattedCodeStore.get(for: key) {
@@ -745,7 +1252,7 @@ final class TranscriptRenderCache {
             _ = codeLRU.set((preformatted, width), for: key)
             return (preformatted, width, false)
         }
-        if let preHighlighted = cachedRawHighlight(for: TranscriptCodeHighlightKey(language: language, codeHash: codeHash, isDark: style.isDark)) {
+        if let preHighlighted = cachedRawHighlight(for: TranscriptCodeHighlightKey(language: language, codeHash: codeHash, isDark: style.isDark, paletteDigest: style.palette.digest)) {
             let attr = TranscriptRowRenderer.buildHighlightedCode(normalized, language: language, fontSize: fontSize, style: style, preHighlighted: preHighlighted)
             let width = TranscriptRowRenderer.measureSingleLineMaxWidth(attr)
             _ = codeLRU.set((attr, width), for: key)
@@ -754,9 +1261,7 @@ final class TranscriptRenderCache {
         guard allowSyncHighlight else {
             let lineH = TranscriptLayoutMetrics.codeLineHeight(fontSize: fontSize)
             let para = NSMutableParagraphStyle(); para.minimumLineHeight = lineH; para.maximumLineHeight = lineH
-            let fallbackColor = style.isDark
-                ? NSColor(srgbRed: 0.85, green: 0.87, blue: 0.92, alpha: 1.0)
-                : NSColor(srgbRed: 0.14, green: 0.16, blue: 0.20, alpha: 1.0)
+            let fallbackColor = style.palette.syntax.plain.nsColor
             let preview = normalized.utf8.count > 16_384 ? String(normalized.prefix(16_384)) : normalized
             let plain = NSAttributedString(
                 string: preview,
@@ -888,6 +1393,31 @@ struct TranscriptSubagentMeta: Equatable {
     let extraBody: String?
 }
 
+enum TranscriptToolOutcome: Equatable, Sendable {
+    case running
+    case waitingApproval
+    case completed
+    case userStopped
+    case failed
+
+    static func classify(status: String?, streaming: Bool) -> TranscriptToolOutcome {
+        let lower = (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "awaiting_approval" || lower == "approval_required" || lower == "waiting_approval" {
+            return .waitingApproval
+        }
+        if streaming || lower == "running" || lower == "pending" || lower == "in_progress" || lower == "inprogress" || lower == "waiting" {
+            return .running
+        }
+        if lower == "cancelled" || lower == "canceled" || lower == "interrupted" || lower == "stopped" || lower == "aborted" {
+            return .userStopped
+        }
+        if lower == "failed" || lower == "error" || lower == "denied" || lower == "rejected" {
+            return .failed
+        }
+        return .completed
+    }
+}
+
 struct TranscriptWorkGroupInfo {
     struct MemberRef {
         weak var model: ObservableTranscriptRow<FfiTranscriptRow>?
@@ -901,6 +1431,9 @@ struct TranscriptWorkGroupInfo {
     let rowExactIds: Set<ExactItemID>
     let isTrailingLiveRun: Bool
     let isWorking: Bool
+    let outcome: TranscriptToolOutcome
+    let hasPendingApprovalStep: Bool
+    let distinctToolSymbols: [String]
     let summaryText: String
     let durationLabel: String?
     let latestPreview: String?
@@ -1014,6 +1547,10 @@ struct TranscriptWorkGroupInfo {
         let groupId = "__wg__:\(first.itemId)"
         var exactIds = Set<ExactItemID>(minimumCapacity: rows.count)
         var isWorking = isTrailingLiveRun
+        var hasPendingApprovalStep = false
+        var hasFailedStep = false
+        var hasStoppedStep = false
+        var distinctToolSymbols: [String] = []
         var toolCount = 0
         var commands = 0, edits = 0, reads = 0, searches = 0, others = 0
         var latestReasoningPreview: String?
@@ -1033,15 +1570,19 @@ struct TranscriptWorkGroupInfo {
             for b in r.itemId.utf8 { h ^= UInt64(b); h &*= prime }
             h ^= 0xfe; h &*= prime
 
-            if !isWorking {
-                if r.streaming {
-                    isWorking = true
-                } else {
-                    let st = (r.status ?? "").lowercased()
-                    if st == "running" || st == "pending" || st == "in_progress" || st == "inprogress" || st == "waiting" {
-                        isWorking = true
-                    }
-                }
+            let stepOutcome = TranscriptToolOutcome.classify(status: r.status, streaming: r.streaming)
+            switch stepOutcome {
+            case .waitingApproval:
+                hasPendingApprovalStep = true
+                isWorking = true
+            case .running:
+                isWorking = true
+            case .failed:
+                hasFailedStep = true
+            case .userStopped:
+                hasStoppedStep = true
+            case .completed:
+                break
             }
             if startDate == nil, let iso = r.createdAt ?? r.updatedAt {
                 startDate = TranscriptRowRenderer.parseISODate(iso)
@@ -1055,6 +1596,10 @@ struct TranscriptWorkGroupInfo {
                 }
             } else if r.itemType != "checkpoint" {
                 toolCount += 1
+                let appearance = TranscriptRowRenderer.toolAppearance(for: r)
+                if distinctToolSymbols.count < 4 && !distinctToolSymbols.contains(appearance.symbol) {
+                    distinctToolSymbols.append(appearance.symbol)
+                }
                 let lower = (r.title ?? "").lowercased()
                 if r.itemType == "command_execution" || lower.hasPrefix("ran ") {
                     commands += 1
@@ -1067,9 +1612,17 @@ struct TranscriptWorkGroupInfo {
                 } else {
                     others += 1
                 }
-                latestToolLabel = TranscriptRowRenderer.toolAppearance(for: r).label
+                latestToolLabel = appearance.label
             }
         }
+
+        let groupOutcome: TranscriptToolOutcome = {
+            if hasPendingApprovalStep { return .waitingApproval }
+            if isWorking { return .running }
+            if hasFailedStep { return .failed }
+            if hasStoppedStep { return .userStopped }
+            return .completed
+        }()
 
         h ^= h >> 30; h &*= 0xbf58_476d_1ce4_e5b9
         h ^= h >> 27; h &*= 0x94d0_49bb_1331_11eb
@@ -1126,6 +1679,9 @@ struct TranscriptWorkGroupInfo {
             rowExactIds: exactIds,
             isTrailingLiveRun: isTrailingLiveRun,
             isWorking: isWorking,
+            outcome: groupOutcome,
+            hasPendingApprovalStep: hasPendingApprovalStep,
+            distinctToolSymbols: distinctToolSymbols,
             summaryText: summaryText,
             durationLabel: durationLabel,
             latestPreview: latestPreview,
@@ -2257,6 +2813,22 @@ enum TranscriptRowRenderer {
         return ceil(attr.boundingRect(with: NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading]).width)
     }
 
+    static func userMessageLayout(
+        naturalTextHeight: CGFloat,
+        expanded: Bool
+    ) -> (isCollapsible: Bool, visibleTextHeight: CGFloat, totalRowHeight: CGFloat) {
+        let M = TranscriptLayoutMetrics.self
+        let clampedNatural = max(18, naturalTextHeight)
+        let isCollapsible = clampedNatural > M.userCollapseThresholdHeight
+        if !isCollapsible {
+            return (false, clampedNatural, M.userBubbleTopPadding + M.userBubblePaddingV * 2 + clampedNatural)
+        }
+        if expanded {
+            return (true, clampedNatural, M.userBubbleTopPadding + M.userBubblePaddingV + clampedNatural + 8 + M.userToggleFooterHeight)
+        }
+        return (true, M.userCollapsedMaxTextHeight, M.userBubbleTopPadding + M.userBubblePaddingV + M.userCollapsedMaxTextHeight + M.userToggleFooterHeight)
+    }
+
     /// True O(1) zero-allocation height estimate; fixed-height collapsed disclosures avoid scanning body text.
     static func estimateHeight(
         entry: TranscriptRowEntry,
@@ -2297,8 +2869,9 @@ enum TranscriptRowRenderer {
             return M.toolHeaderHeight + M.toolDrawerGap + M.toolDrawerHeight(lineCount: m.newlineCount + 1, codeFontSize: CGFloat(style.codeFontSize), legacyScroller: style.legacyScrollers)
         case .user:
             let m = entry.metrics
-            let maxW = max(80, min(M.userBubbleMaxWidth, max(140, contentWidth - M.userBubbleMinLeadingGap)) - M.userBubblePaddingH * 2)
-            return M.userBubbleTopPadding + M.userBubblePaddingV * 2 + estimateLinesHeight(m, width: maxW, fontSize: CGFloat(style.proseFontSize), lineSpacing: 3.5)
+            let maxW = max(80, contentWidth - M.userBubblePaddingH * 2)
+            let estTextH = estimateLinesHeight(m, width: maxW, fontSize: CGFloat(style.proseFontSize), lineSpacing: 4.5)
+            return userMessageLayout(naturalTextHeight: estTextH, expanded: expanded).totalRowHeight
         case .error:
             guard entry.hasNonEmptyBody else { return M.errorCardPadding * 2 + M.errorTitleHeight }
             let m = entry.metrics
@@ -2308,11 +2881,11 @@ enum TranscriptRowRenderer {
             let m = entry.metrics
             let isPlan = entry.row.itemType == "proposed_plan"
             let inset: CGFloat = isPlan ? M.planCardPadding : 2
-            let extraHeader: CGFloat = (isPlan || entry.row.streaming) ? (M.assistantHeaderHeight + M.assistantHeaderGap) : 0
+            let extraHeader: CGFloat = (isPlan || (entry.row.streaming && !entry.hasNonEmptyBody)) ? (M.assistantHeaderHeight + M.assistantHeaderGap) : 0
             let actionBar: CGFloat = (showAssistantActionBar && !entry.row.streaming && entry.hasNonEmptyBody) ? (M.assistantActionBarGap + M.assistantActionBarHeight) : 0
             let perCardChrome = M.codeHeaderHeight + M.codeSeparatorHeight + M.codePaddingV * 2 + M.legacyHorizontalScrollerReserve(style.legacyScrollers)
             let codeChrome = CGFloat(m.codeBlockCount) * perCardChrome
-            return max(26, M.assistantPaddingV * 2 + inset * 2 + extraHeader + actionBar + codeChrome + estimateLinesHeight(m, width: max(80, contentWidth - inset * 2), fontSize: CGFloat(style.proseFontSize), lineSpacing: 4.5))
+            return max(26, M.assistantPaddingV * 2 + inset * 2 + extraHeader + actionBar + codeChrome + estimateLinesHeight(m, width: max(80, contentWidth - inset * 2), fontSize: CGFloat(style.proseFontSize), lineSpacing: 6.0))
         }
     }
 
@@ -2438,10 +3011,9 @@ enum TranscriptRowRenderer {
             return M.toolHeaderHeight + M.toolDrawerGap + M.toolDrawerHeight(lineCount: lineCount(of: body), codeFontSize: CGFloat(style.codeFontSize), legacyScroller: style.legacyScrollers)
         case .user:
             let body = combinedBody(for: row)
-            let maxBubbleW = min(M.userBubbleMaxWidth, max(140, contentWidth - M.userBubbleMinLeadingGap))
-            let attr = styledText(body.isEmpty ? " " : body, font: .systemFont(ofSize: CGFloat(style.proseFontSize)), color: .labelColor, lineSpacing: 3.5)
-            let textH = max(ceil(CGFloat(style.proseFontSize) * 1.4), measureAttributedHeight(attr, width: max(80, maxBubbleW - M.userBubblePaddingH * 2)))
-            return M.userBubbleTopPadding + M.userBubblePaddingV * 2 + textH
+            let attr = styledText(body.isEmpty ? " " : body, font: .systemFont(ofSize: CGFloat(style.proseFontSize)), color: style.emphasisTextNSColor, lineSpacing: 4.5)
+            let naturalTextH = max(ceil(CGFloat(style.proseFontSize) * 1.4), measureAttributedHeight(attr, width: max(80, contentWidth - M.userBubblePaddingH * 2)))
+            return userMessageLayout(naturalTextHeight: naturalTextH, expanded: expanded).totalRowHeight
         case .error:
             let body = combinedBody(for: row)
             let w = max(80, contentWidth - M.errorCardPadding * 2 - M.errorIconColumnWidth)
@@ -2456,7 +3028,7 @@ enum TranscriptRowRenderer {
             let innerW = max(80, contentWidth - inset * 2)
             let segments = buildAssistantSegments(entry: entry, style: style, renderMarkdown: renderMarkdown, renderCache: renderCache)
             var total = M.assistantPaddingV * 2 + inset * 2
-            if isPlan || row.streaming { total += M.assistantHeaderHeight + (segments.isEmpty ? 0 : M.assistantHeaderGap) }
+            if isPlan || (row.streaming && !entry.hasNonEmptyBody) { total += M.assistantHeaderHeight + (segments.isEmpty ? 0 : M.assistantHeaderGap) }
             for (idx, seg) in segments.enumerated() {
                 if idx > 0 { total += M.assistantSegmentSpacing }
                 total += renderCache.segmentHeight(for: seg, innerWidth: innerW, style: style)
@@ -2487,13 +3059,14 @@ enum TranscriptRowRenderer {
         h ^= hadPrior ? 0x55 : 0xaa; h &*= prime
         mixU64(aux)
         h ^= style.isDark ? 0x11 : 0x22; h &*= prime
+        mixU64(style.palette.digest)
         for b in style.accentPreset.rawValue.utf8 { h ^= UInt64(b); h &*= prime }
         mixU64(UInt64(bitPattern: Int64(style.fontScale.proseTenths)))
         mixU64(UInt64(bitPattern: Int64(style.fontScale.codeTenths)))
         for s in spans {
             mixU64(UInt64(s.text.utf8.count))
             for b in s.text.utf8 { h ^= UInt64(b); h &*= prime }
-            var flags: UInt64 = (s.bold ? 1 : 0) | (s.italic ? 2 : 0) | (s.code ? 4 : 0) | (s.strikethrough ? 8 : 0)
+            var flags: UInt64 = (s.bold ? 1 : 0) | (s.italic ? 2 : 0) | (s.code ? 4 : 0) | (s.strikethrough ? 8 : 0) | (s.math ? 32 : 0)
             if let link = s.linkUrl {
                 flags |= 16
                 mixU64(UInt64(link.utf8.count))
@@ -2531,6 +3104,33 @@ enum TranscriptRowRenderer {
         (mutable.copy() as? NSAttributedString) ?? NSAttributedString(attributedString: mutable)
     }
 
+    private nonisolated static func mixDigest(_ acc: inout UInt64, _ value: UInt64) {
+        acc ^= value &+ 0x9e37_79b9_7f4a_7c15 &+ (acc << 6) &+ (acc >> 2)
+    }
+
+    private nonisolated static func markdownTableCopyText(headers: [FfiTableCell], rows: [FfiTableRow]) -> String {
+        func cellPlain(_ cell: FfiTableCell) -> String {
+            cell.spans.map { s in
+                if s.math { return "$\(s.text)$" }
+                if s.code { return "`\(s.text)`" }
+                return s.text
+            }.joined().replacingOccurrences(of: "|", with: "\\|").replacingOccurrences(of: "\n", with: " ")
+        }
+        var lines: [String] = []
+        let colCount = max(headers.count, rows.map { $0.cells.count }.max() ?? 0)
+        guard colCount > 0 else { return "" }
+        if !headers.isEmpty {
+            let hdr = (0..<colCount).map { $0 < headers.count ? cellPlain(headers[$0]) : "" }
+            lines.append("| " + hdr.joined(separator: " | ") + " |")
+            lines.append("| " + Array(repeating: "---", count: colCount).joined(separator: " | ") + " |")
+        }
+        for row in rows {
+            let cells = (0..<colCount).map { $0 < row.cells.count ? cellPlain(row.cells[$0]) : "" }
+            lines.append("| " + cells.joined(separator: " | ") + " |")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     nonisolated static func buildSegmentsFromBlocks(
         body: String,
         blocks: [FfiRenderedBlock],
@@ -2539,89 +3139,215 @@ enum TranscriptRowRenderer {
     ) -> [TranscriptAssistantSegment] {
         if blocks.isEmpty {
             let d = TranscriptRowDiff.hashString(body) ^ (style.isDark ? 1 : 2)
-            return [.prose(styledText(body, font: .systemFont(ofSize: CGFloat(style.proseFontSize)), color: .labelColor, lineSpacing: 4.5), digest: d == 0 ? 1 : d)]
+            return [.prose(styledText(body, font: .systemFont(ofSize: CGFloat(style.proseFontSize)), color: style.proseTextNSColor, lineSpacing: 6.0), digest: d == 0 ? 1 : d)]
         }
 
         var segments: [TranscriptAssistantSegment] = []
         segments.reserveCapacity(blocks.count)
         let base = CGFloat(style.proseFontSize), code = CGFloat(style.codeFontSize)
 
+        // Coalesce contiguous prose-compatible blocks (heading, paragraph, listItem, quote, thematicBreak)
+        // into a single TextKit 1 NSTextView run so users can natively drag-select across paragraphs and lists.
+        var pendingProse = NSMutableAttributedString()
+        var pendingProseDigest: UInt64 = 0xcbf2_9ce4_8422_2325
+        var prevBottomMargin: CGFloat = 0
+        var prevWasList = false
+
+        func flushProseRun() {
+            guard pendingProse.length > 0 else { return }
+            let finalDigest = pendingProseDigest == 0 ? 1 : pendingProseDigest
+            if let cached = segmentStore.get(for: finalDigest) {
+                segments.append(.prose(cached, digest: finalDigest))
+            } else {
+                let frozen = freezeAttributed(pendingProse)
+                segmentStore.store(frozen, for: finalDigest)
+                segments.append(.prose(frozen, digest: finalDigest))
+            }
+            pendingProse = NSMutableAttributedString()
+            pendingProseDigest = 0xcbf2_9ce4_8422_2325
+            prevBottomMargin = 0
+            prevWasList = false
+        }
+
+        func appendProseParagraph(_ blockAttr: NSAttributedString, topMargin: CGFloat, bottomMargin: CGFloat, blockDigest: UInt64, isList: Bool = false) {
+            mixDigest(&pendingProseDigest, blockDigest)
+            let isFirst = pendingProse.length == 0
+            if !isFirst {
+                pendingProse.append(NSAttributedString(string: "\n"))
+            }
+            let copy = NSMutableAttributedString(attributedString: blockAttr)
+            if !isFirst && copy.length > 0 {
+                let transitionGap: CGFloat = (isList != prevWasList) ? 9.0 : 0.0
+                let collapsedGap = max(prevBottomMargin, topMargin, transitionGap)
+                if let existing = copy.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle,
+                   let mutablePara = existing.mutableCopy() as? NSMutableParagraphStyle {
+                    mutablePara.paragraphSpacingBefore = collapsedGap
+                    copy.addAttribute(.paragraphStyle, value: mutablePara, range: NSRange(location: 0, length: copy.length))
+                }
+            }
+            pendingProse.append(copy)
+            prevBottomMargin = bottomMargin
+            prevWasList = isList
+        }
+
+        func cachedBlock(_ digest: UInt64, build: () -> NSAttributedString) -> NSAttributedString {
+            if let hit = segmentStore.get(for: digest) {
+                return hit
+            }
+            let built = build()
+            segmentStore.store(built, for: digest)
+            return built
+        }
+
         for block in blocks {
             switch block {
             case .heading(let level, let spans):
                 let digest = spansDigest(kind: 1, aux: UInt64(level), hadPrior: false, spans: spans, style: style)
-                if let cached = segmentStore.get(for: digest) {
-                    segments.append(.prose(cached, digest: digest))
-                } else {
+                let attr = cachedBlock(digest) {
                     let out = NSMutableAttributedString()
                     let para = NSMutableParagraphStyle()
-                    para.paragraphSpacingBefore = level <= 2 ? 5 : 2
-                    para.lineSpacing = 3
-                    let size: CGFloat = level <= 1 ? base + 4 : (level == 2 ? base + 1.5 : base + 0.3)
+                    para.lineSpacing = level <= 2 ? 3.5 : 3.0
+                    let size: CGFloat = level <= 1 ? base + 4.5 : (level == 2 ? base + 2.5 : base + 1.0)
                     appendSpans(spans, to: out, baseSize: size, codeSize: code, forceBold: true, muted: false, paragraphStyle: para, style: style)
-                    let frozen = freezeAttributed(out)
-                    segmentStore.store(frozen, for: digest)
-                    segments.append(.prose(frozen, digest: digest))
+                    return freezeAttributed(out)
                 }
+                let topGap: CGFloat = level <= 1 ? 18 : (level == 2 ? 16 : 13)
+                let bottomGap: CGFloat = level <= 1 ? 7 : (level == 2 ? 6 : 5)
+                appendProseParagraph(attr, topMargin: topGap, bottomMargin: bottomGap, blockDigest: digest)
+
             case .paragraph(let spans):
                 let digest = spansDigest(kind: 2, hadPrior: false, spans: spans, style: style)
-                if let cached = segmentStore.get(for: digest) {
-                    segments.append(.prose(cached, digest: digest))
-                } else {
+                let attr = cachedBlock(digest) {
                     let out = NSMutableAttributedString()
                     let para = NSMutableParagraphStyle()
-                    para.lineSpacing = 4.5
+                    para.lineSpacing = 6.0
                     appendSpans(spans, to: out, baseSize: base, codeSize: code, forceBold: false, muted: false, paragraphStyle: para, style: style)
-                    let frozen = freezeAttributed(out)
-                    segmentStore.store(frozen, for: digest)
-                    segments.append(.prose(frozen, digest: digest))
+                    return freezeAttributed(out)
                 }
-            case .listItem(let orderedIndex, let spans):
+                appendProseParagraph(attr, topMargin: 11, bottomMargin: 11, blockDigest: digest)
+
+            case .listItem(let orderedIndex, let depth, let taskChecked, let spans):
+                let auxVal = (orderedIndex.map(UInt64.init) ?? 0)
+                    ^ (UInt64(depth) << 32)
+                    ^ (taskChecked.map { $0 ? 0x100_0000_0000 : 0x200_0000_0000 } ?? 0)
                 let digest = spansDigest(
                     kind: orderedIndex == nil ? 3 : 4,
-                    aux: orderedIndex.map(UInt64.init) ?? 0,
+                    aux: auxVal,
                     hadPrior: false,
                     spans: spans,
                     style: style
                 )
-                if let cached = segmentStore.get(for: digest) {
-                    segments.append(.prose(cached, digest: digest))
-                } else {
+                let attr = cachedBlock(digest) {
+                    let out = NSMutableAttributedString()
+                    let indentBase = CGFloat(min(depth, 5)) * 18.0
+                    let para = NSMutableParagraphStyle()
+                    para.firstLineHeadIndent = indentBase + 4
+                    para.headIndent = indentBase + 18
+                    para.lineSpacing = 5.5
+                    if let checked = taskChecked {
+                        let sym = checked ? "☑  " : "☐  "
+                        out.append(NSAttributedString(string: sym, attributes: [
+                            .font: NSFont.systemFont(ofSize: max(base - 0.5, 12), weight: .medium),
+                            .foregroundColor: checked ? style.accentNSColor : style.secondaryTextNSColor,
+                            .paragraphStyle: para,
+                        ]))
+                    } else {
+                        let markerFont: NSFont = orderedIndex != nil
+                            ? .monospacedDigitSystemFont(ofSize: max(base - 0.5, 12.0), weight: .medium)
+                            : .systemFont(ofSize: max(base - 0.5, 12.0), weight: .semibold)
+                        out.append(NSAttributedString(string: orderedIndex.map { "\($0). " } ?? "•  ", attributes: [
+                            .font: markerFont,
+                            .foregroundColor: style.secondaryTextNSColor,
+                            .paragraphStyle: para,
+                        ]))
+                    }
+                    appendSpans(spans, to: out, baseSize: base, codeSize: code, forceBold: false, muted: false, paragraphStyle: para, style: style)
+                    return freezeAttributed(out)
+                }
+                appendProseParagraph(attr, topMargin: 5.5, bottomMargin: 5.5, blockDigest: digest, isList: true)
+
+            case .quote(let depth, let spans):
+                let safeDepth = max(1, Int(depth))
+                let digest = spansDigest(kind: 5, aux: UInt64(safeDepth), spans: spans, style: style)
+                let attr = cachedBlock(digest) {
                     let out = NSMutableAttributedString()
                     let para = NSMutableParagraphStyle()
-                    para.firstLineHeadIndent = 4; para.headIndent = 20; para.lineSpacing = 4
-                    out.append(NSAttributedString(string: orderedIndex.map { "\($0). " } ?? "•  ", attributes: [
-                        .font: NSFont.systemFont(ofSize: max(base - 0.5, 11.5), weight: .medium),
-                        .foregroundColor: NSColor.secondaryLabelColor,
-                        .paragraphStyle: para,
-                    ]))
-                    appendSpans(spans, to: out, baseSize: base, codeSize: code, forceBold: false, muted: false, paragraphStyle: para, style: style)
-                    let frozen = freezeAttributed(out)
-                    segmentStore.store(frozen, for: digest)
-                    segments.append(.prose(frozen, digest: digest))
-                }
-            case .quote(let spans):
-                let digest = spansDigest(kind: 5, spans: spans, style: style)
-                if let cached = segmentStore.get(for: digest) {
-                    segments.append(.quote(cached, digest: digest))
-                } else {
-                    let out = NSMutableAttributedString(), para = NSMutableParagraphStyle(); para.lineSpacing = 4
+                    let quoteIndent = CGFloat(min(safeDepth, 4)) * 12.0 + 4.0
+                    para.firstLineHeadIndent = quoteIndent
+                    para.headIndent = quoteIndent
+                    para.lineSpacing = 5.0
                     appendSpans(spans, to: out, baseSize: max(base - 0.5, 11.5), codeSize: code, forceBold: false, muted: true, paragraphStyle: para, style: style)
-                    let frozen = freezeAttributed(out)
-                    segmentStore.store(frozen, for: digest)
-                    segments.append(.quote(frozen, digest: digest))
+                    if out.length > 0 {
+                        out.addAttribute(.zxczQuoteDepth, value: style.isDark ? safeDepth : -safeDepth, range: NSRange(location: 0, length: out.length))
+                    }
+                    return freezeAttributed(out)
                 }
+                appendProseParagraph(attr, topMargin: 8, bottomMargin: 8, blockDigest: digest)
+
+            case .thematicBreak:
+                let para = NSMutableParagraphStyle()
+                para.minimumLineHeight = 12
+                para.maximumLineHeight = 12
+                let hr = NSAttributedString(string: " ", attributes: [
+                    .font: NSFont.systemFont(ofSize: 6),
+                    .foregroundColor: NSColor.clear,
+                    .paragraphStyle: para,
+                    .zxczThematicBreak: style.isDark,
+                ])
+                appendProseParagraph(hr, topMargin: 10, bottomMargin: 10, blockDigest: 0x7468_656d_6174_6963 ^ (style.isDark ? 1 : 2))
+
             case .codeBlock(let language, let codeText):
+                flushProseRun()
                 var codeDigest = TranscriptRowDiff.hashString(codeText) ^ (language.map(TranscriptRowDiff.hashString) ?? 0x99)
                 codeDigest ^= style.isDark ? 0x31 : 0x62
+                codeDigest ^= style.palette.digest
                 codeDigest ^= UInt64(bitPattern: Int64(style.fontScale.codeTenths))
                 if style.showCodeLineNumbers { codeDigest ^= 0x5050 }
                 if style.legacyScrollers { codeDigest ^= 0xa0a0 }
                 segments.append(.codeBlock(language: language, code: codeText, lineCount: lineCount(of: codeText), digest: codeDigest == 0 ? 1 : codeDigest))
-            case .thematicBreak:
-                segments.append(.thematicBreak)
+
+            case .table(let alignments, let headers, let rows):
+                flushProseRun()
+                let cellSize = max(base - 1.0, 12.0)
+                let cellCodeSize = max(code - 0.5, 11.0)
+                var tableDigest: UInt64 = 0x7461_626c_6500 ^ (style.isDark ? 0x11 : 0x22) ^ style.palette.digest
+                mixDigest(&tableDigest, UInt64(bitPattern: Int64(style.fontScale.proseTenths)))
+                func buildCell(_ cell: FfiTableCell, col: Int, isHeader: Bool) -> NSAttributedString {
+                    let para = NSMutableParagraphStyle()
+                    para.lineSpacing = 3.0
+                    if col < alignments.count {
+                        switch alignments[col] {
+                        case .left, .none: para.alignment = .left
+                        case .center: para.alignment = .center
+                        case .right: para.alignment = .right
+                        }
+                    }
+                    let out = NSMutableAttributedString()
+                    appendSpans(cell.spans, to: out, baseSize: cellSize, codeSize: cellCodeSize, forceBold: isHeader, muted: false, paragraphStyle: para, style: style)
+                    mixDigest(&tableDigest, spansDigest(kind: isHeader ? 8 : 9, aux: UInt64(col), spans: cell.spans, style: style))
+                    return freezeAttributed(out)
+                }
+                let headerAttrs = headers.enumerated().map { buildCell($0.element, col: $0.offset, isHeader: true) }
+                let rowAttrs = rows.map { row in
+                    row.cells.enumerated().map { buildCell($0.element, col: $0.offset, isHeader: false) }
+                }
+                let data = TranscriptTableData(
+                    alignments: alignments,
+                    headers: headerAttrs,
+                    rows: rowAttrs,
+                    markdownCopyText: markdownTableCopyText(headers: headers, rows: rows)
+                )
+                segments.append(.table(data, digest: tableDigest == 0 ? 1 : tableDigest))
+
+            case .mathBlock(let latex):
+                flushProseRun()
+                var mathDigest = TranscriptRowDiff.hashString(latex) ^ 0x6d61_7468 ^ style.palette.digest
+                mathDigest ^= style.isDark ? 0x17 : 0x29
+                mathDigest ^= UInt64(bitPattern: Int64(style.fontScale.proseTenths))
+                segments.append(.mathBlock(latex: latex, digest: mathDigest == 0 ? 1 : mathDigest))
             }
         }
+        flushProseRun()
         return segments
     }
 
@@ -2641,15 +3367,14 @@ enum TranscriptRowRenderer {
                 language: language,
                 colorScheme: style.colorScheme,
                 fontSize: fontSize,
-                lineHeight: lineH
+                lineHeight: lineH,
+                customPalette: style.palette.syntax.asHighlighterPalette
             )
         }
         let para = NSMutableParagraphStyle(); para.minimumLineHeight = lineH; para.maximumLineHeight = lineH
         let baseFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         let italicFont = Self.italicFont(from: baseFont)
-        let fallback = style.isDark
-            ? NSColor(srgbRed: 0.85, green: 0.87, blue: 0.92, alpha: 1.0)
-            : NSColor(srgbRed: 0.14, green: 0.16, blue: 0.20, alpha: 1.0)
+        let fallback = style.palette.syntax.plain.nsColor
         let out = NSMutableAttributedString()
         out.beginEditing()
         for run in highlighted.runs {
@@ -2666,29 +3391,38 @@ enum TranscriptRowRenderer {
         _ spans: [FfiStyledSpan], to out: NSMutableAttributedString, baseSize: CGFloat, codeSize: CGFloat,
         forceBold: Bool, muted: Bool, paragraphStyle: NSParagraphStyle, style: TranscriptRenderStyle
     ) {
-        let inlineFg = style.isDark
-            ? NSColor(srgbRed: CGFloat(0xE2) / 255.0, green: CGFloat(0xE5) / 255.0, blue: CGFloat(0xEC) / 255.0, alpha: 1.0)
-            : NSColor(srgbRed: CGFloat(0x1F) / 255.0, green: CGFloat(0x29) / 255.0, blue: CGFloat(0x37) / 255.0, alpha: 1.0)
-        let inlineBg = style.isDark
-            ? NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.065)
-            : NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.05)
-        for span in spans {
+        let proseFg = muted ? style.secondaryTextNSColor : style.proseTextNSColor
+        let emphasisFg = muted ? style.secondaryTextNSColor : style.emphasisTextNSColor
+        let inlineFg = style.inlineCodeNSColor
+        let pillStyle = TranscriptInlineCodePillStyle(isDark: style.isDark)
+        let inlineMonoSize = min(max(baseSize * 0.89, 11.5), max(codeSize, 12.0))
+
+        for (spanIndex, span) in spans.enumerated() {
+            guard !span.text.isEmpty else { continue }
+            let isEmphasized = forceBold || span.bold
             var attrs: [NSAttributedString.Key: Any] = [
                 .paragraphStyle: paragraphStyle,
-                .foregroundColor: muted ? NSColor.secondaryLabelColor : NSColor.labelColor,
+                .foregroundColor: isEmphasized ? emphasisFg : proseFg,
             ]
-            if span.code {
-                attrs[.font] = NSFont.monospacedSystemFont(ofSize: max(codeSize, 10.5), weight: .regular)
-                if FileTypeStyle.looksLikeFilePath(span.text) {
-                    let fsColor = FileTypeStyle.forPath(span.text).nsColor
-                    attrs[.foregroundColor] = fsColor
-                    attrs[.backgroundColor] = fsColor.withAlphaComponent(style.isDark ? 0.14 : 0.10)
-                } else {
-                    attrs[.foregroundColor] = inlineFg
-                    attrs[.backgroundColor] = inlineBg
+            if span.math {
+                let serifMath = NSFont(name: "Times-Italic", size: baseSize)
+                    ?? Self.italicFont(from: NSFont.systemFont(ofSize: baseSize, weight: .regular))
+                attrs[.font] = serifMath
+                attrs[.foregroundColor] = proseFg
+                attrs[.zxczMathLatex] = span.text
+            } else if span.code {
+                // Add purely visual kerning before the pill so CJK characters never touch the pill edge,
+                // while keeping the underlying string 100% verbatim for copy-paste.
+                if out.length > 0, let prevScalar = out.string.unicodeScalars.last, prevScalar != "\n" && prevScalar != "\t" {
+                    let prevKern: CGFloat = prevScalar == " " ? 1.8 : 5.2
+                    out.addAttribute(.kern, value: prevKern, range: NSRange(location: out.length - 1, length: 1))
                 }
+                attrs[.font] = NSFont.monospacedSystemFont(ofSize: inlineMonoSize, weight: .regular)
+                attrs[.foregroundColor] = inlineFg
+                attrs[.zxczInlineCodePill] = pillStyle
+                attrs[.baselineOffset] = CGFloat(0.2)
             } else {
-                var font = NSFont.systemFont(ofSize: baseSize, weight: (forceBold || span.bold) ? .semibold : .regular)
+                var font = NSFont.systemFont(ofSize: baseSize, weight: isEmphasized ? .semibold : .regular)
                 if span.italic { font = Self.italicFont(from: font) }
                 attrs[.font] = font
             }
@@ -2696,13 +3430,28 @@ enum TranscriptRowRenderer {
             if let link = span.linkUrl {
                 if let url = URL(string: link) {
                     attrs[.link] = url
-                    attrs[.foregroundColor] = style.accentNSColor
+                    attrs[.foregroundColor] = style.linkNSColor
+                    if url.isFileURL || FileTypeStyle.looksLikeFilePath(span.text) {
+                        attrs[.zxczFileLinkIcon] = url.isFileURL ? url.path : span.text
+                    }
                 } else if !link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     attrs[.link] = link
-                    attrs[.foregroundColor] = style.accentNSColor
+                    attrs[.foregroundColor] = style.linkNSColor
+                    if FileTypeStyle.looksLikeFilePath(span.text) {
+                        attrs[.zxczFileLinkIcon] = span.text
+                    }
                 }
             }
+            let startLoc = out.length
             out.append(NSAttributedString(string: span.text, attributes: attrs))
+            if span.code && out.length > startLoc {
+                if let nextNonEmpty = spans[(spanIndex + 1)...].first(where: { !$0.text.isEmpty }),
+                   let nextScalar = nextNonEmpty.text.unicodeScalars.first,
+                   nextScalar != "\n" && nextScalar != "\t" {
+                    let afterKern: CGFloat = nextScalar == " " ? 1.8 : 5.2
+                    out.addAttribute(.kern, value: afterKern, range: NSRange(location: out.length - 1, length: 1))
+                }
+            }
         }
     }
 }

@@ -28,8 +28,10 @@ pub struct ProviderCatalogEntry {
     pub installed: bool,
     pub version: Option<String>,
     pub status: String,
+    pub status_message: Option<String>,
     pub auth_status: String,
     pub auth_email: Option<String>,
+    pub usage_unavailable_message: Option<String>,
     pub can_authenticate: bool,
     pub can_logout: bool,
     pub can_install: bool,
@@ -224,6 +226,12 @@ impl ServerConfigStore {
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
+                let status_message = p
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let auth = p.get("auth");
                 let auth_status = auth
                     .and_then(|a| a.get("status"))
@@ -232,6 +240,14 @@ impl ServerConfigStore {
                     .to_string();
                 let auth_email = auth
                     .and_then(|a| a.get("email").or_else(|| a.get("label")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let usage_unavailable_message = p
+                    .get("usageLimits")
+                    .and_then(|u| u.get("unavailable"))
+                    .and_then(|u| u.get("message"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -291,8 +307,10 @@ impl ServerConfigStore {
                     installed,
                     version,
                     status,
+                    status_message,
                     auth_status,
                     auth_email,
+                    usage_unavailable_message,
                     can_authenticate,
                     can_logout,
                     can_install,

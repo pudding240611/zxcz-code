@@ -16,32 +16,49 @@ struct ApprovalsInboxSheet: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "tray.full.fill")
-                    .foregroundStyle(.orange)
+                    .font(.system(size: 13))
+                    .foregroundStyle(theme.statusWarning)
                 Text("Approvals & Input Inbox")
-                    .font(.headline)
+                    .font(AppTypography.windowTitle)
+                    .foregroundStyle(theme.textPrimary)
                 if !pendingThreads.isEmpty {
                     Text("\(pendingThreads.count)")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.orange, in: Capsule())
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(theme.attentionBadgeFg)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 1.5)
+                        .background(theme.attentionBadgeBg, in: Capsule())
                 }
                 Spacer()
                 Text("⌘⇧A")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 5)
+                    .font(AppTypography.monoCaption)
+                    .foregroundStyle(theme.textTertiary)
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 4))
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                    .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous))
+                Button {
+                    dismiss()
+                } label: {
+                    Text("Esc")
+                        .font(AppTypography.monoCaption)
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .background(theme.bgHeader)
+            .background(theme.surface)
 
-            Divider()
+            Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
 
             if pendingThreads.isEmpty {
                 ContentUnavailableView(
@@ -146,6 +163,7 @@ struct ApprovalsInboxSheet: View {
             }
         }
         .frame(width: 580, height: 420)
-        .background(theme.bgApp)
+        .background(theme.canvas)
+        .tint(theme.accent)
     }
 }

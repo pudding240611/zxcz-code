@@ -4,6 +4,9 @@ struct PairingSheet: View {
     let presentation: UUID
     @Environment(ClientStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
     @State private var serverUrl: String = "https://"
     @State private var cfClientId: String = ""
@@ -27,9 +30,30 @@ struct PairingSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Connect to zxcz Code")
-                .font(.title2.bold())
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                        .fill(theme.bgSubtle)
+                        .frame(width: 26, height: 26)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
+                        )
+                    Image(systemName: "network")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                Text("Connect to zxcz Code")
+                    .font(AppTypography.windowTitle)
+                    .foregroundStyle(theme.textPrimary)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(theme.surface)
+
+            Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
 
             Form {
                 Section("Server (Public HTTPS)") {
@@ -45,30 +69,38 @@ struct PairingSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .background(theme.canvas)
             .disabled(isBusy)
 
             if let desc = descriptor {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
+                        .foregroundStyle(theme.statusSuccess)
                     Text("\(desc.label) · v\(desc.serverVersion) · protocol v\(desc.orchestrationProtocolVersion ?? 0)")
-                        .font(.callout)
+                        .font(AppTypography.callout)
+                        .foregroundStyle(theme.textPrimary)
                 }
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
             }
 
             if let msg = statusMessage {
                 Text(msg)
-                    .font(.callout)
-                    .foregroundStyle(.red)
+                    .font(AppTypography.callout)
+                    .foregroundStyle(theme.statusDangerText)
                     .textSelection(.enabled)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
             }
+
+            Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
 
             HStack {
                 Button("Test Connection") {
                     run(.inspect)
                 }
+                .buttonStyle(.bordered)
                 .disabled(isBusy || serverUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 Spacer()
@@ -78,6 +110,7 @@ struct PairingSheet: View {
                     guard store.pairingPresentation == presentation else { return }
                     dismiss()
                 }
+                .buttonStyle(.bordered)
                 .keyboardShortcut(.cancelAction)
 
                 Button("Pair & Connect") {
@@ -87,9 +120,13 @@ struct PairingSheet: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(isBusy || pairingToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(theme.surface)
         }
-        .padding(20)
-        .frame(width: 480)
+        .frame(width: 490)
+        .background(theme.canvas)
+        .tint(theme.accent)
         .onDisappear { work?.cancel() }
     }
 

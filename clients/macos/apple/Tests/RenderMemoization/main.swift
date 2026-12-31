@@ -13,6 +13,10 @@ private struct FixtureThread: Equatable {
     let branch: String?
     let settled: Bool
     let archived: Bool
+    var isLive: Bool = false
+    var hasAttention: Bool = false
+    var hasUnconfirmedStop: Bool = false
+    var isUnread: Bool = false
 }
 
 private func checkSidebarGroupingCache() {
@@ -85,6 +89,169 @@ private func checkSidebarGroupingCache() {
     precondition(cache.sections.isEmpty && cache.cachedKey == nil)
     precondition(sync(version: 2, query: "", showSettled: true, threads: nextThreads))
     precondition(cache.rebuildCount == 5)
+
+    // 7. Project title search includes all threads of matching project and keeps empty matching projects.
+    let richThreads = [
+        FixtureThread(id: "t1", projectId: "p1", title: "Alpha task", branch: "main", settled: false, archived: false, isLive: true),
+        FixtureThread(id: "t2", projectId: "p1", title: "Beta task", branch: "feat/x", settled: false, archived: false, hasAttention: true),
+        FixtureThread(id: "t3", projectId: "p1", title: "Unread task", branch: "fix/y", settled: false, archived: false, isUnread: true),
+    ]
+    precondition(cache.update(
+        snapshotVersion: 3,
+        projects: projects,
+        threads: richThreads,
+        searchQuery: "empty",
+        showSettledThreads: false,
+        filter: .all,
+        projectId: \.id,
+        projectTitle: \.title,
+        isProjectArchived: \.archived,
+        threadProjectId: \.projectId,
+        isThreadArchived: \.archived,
+        isThreadSettled: \.settled,
+        threadTitle: \.title,
+        threadBranch: \.branch,
+        isThreadActive: \.isLive,
+        isThreadAttention: { $0.hasAttention || $0.hasUnconfirmedStop },
+        isThreadUnread: \.isUnread
+    ))
+    precondition(cache.sections.map(\.id) == ["p2"])
+
+    // 8. Activity filters (.active, .attention, .unread) hide empty projects and filter accurately.
+    precondition(cache.update(
+        snapshotVersion: 3,
+        projects: projects,
+        threads: richThreads,
+        searchQuery: "",
+        showSettledThreads: false,
+        filter: .active,
+        projectId: \.id,
+        projectTitle: \.title,
+        isProjectArchived: \.archived,
+        threadProjectId: \.projectId,
+        isThreadArchived: \.archived,
+        isThreadSettled: \.settled,
+        threadTitle: \.title,
+        threadBranch: \.branch,
+        isThreadActive: \.isLive,
+        isThreadAttention: { $0.hasAttention || $0.hasUnconfirmedStop },
+        isThreadUnread: \.isUnread
+    ))
+    precondition(cache.sections.map(\.id) == ["p1"])
+    precondition(cache.sections[0].threads.map(\.id) == ["t1", "t2"])
+
+    precondition(cache.update(
+        snapshotVersion: 3,
+        projects: projects,
+        threads: richThreads,
+        searchQuery: "",
+        showSettledThreads: false,
+        filter: .attention,
+        projectId: \.id,
+        projectTitle: \.title,
+        isProjectArchived: \.archived,
+        threadProjectId: \.projectId,
+        isThreadArchived: \.archived,
+        isThreadSettled: \.settled,
+        threadTitle: \.title,
+        threadBranch: \.branch,
+        isThreadActive: \.isLive,
+        isThreadAttention: { $0.hasAttention || $0.hasUnconfirmedStop },
+        isThreadUnread: \.isUnread
+    ))
+    precondition(cache.sections[0].threads.map(\.id) == ["t2"])
+
+    precondition(cache.update(
+        snapshotVersion: 3,
+        projects: projects,
+        threads: richThreads,
+        searchQuery: "",
+        showSettledThreads: false,
+        filter: .unread,
+        projectId: \.id,
+        projectTitle: \.title,
+        isProjectArchived: \.archived,
+        threadProjectId: \.projectId,
+        isThreadArchived: \.archived,
+        isThreadSettled: \.settled,
+        threadTitle: \.title,
+        threadBranch: \.branch,
+        isThreadActive: \.isLive,
+        isThreadAttention: { $0.hasAttention || $0.hasUnconfirmedStop },
+        isThreadUnread: \.isUnread
+    ))
+    precondition(cache.sections[0].threads.map(\.id) == ["t3"])
+}
+
+private func checkSidebarVisibilityAndPresentationHelpers() {
+    // 1. Visibility slicing defaults to 8 while always surfacing selected and live/attention threads beyond index 8.
+    let manyThreads = (0..<26).map { idx in
+        FixtureThread(
+            id: "t\(idx)",
+            projectId: "p1",
+            title: "Thread \(idx)",
+            branch: nil,
+            settled: false,
+            archived: false,
+            isLive: idx == 15,
+            hasAttention: idx == 22,
+            isUnread: idx == 19
+        )
+    }
+    let slice = SidebarProjectVisibility.slice(
+        threads: manyThreads,
+        customLimit: nil,
+        isFiltering: false,
+        threadId: \.id,
+        alwaysVisibleIds: ["t20"],
+        isAlwaysSurfaced: { $0.isLive || $0.hasAttention }
+    )
+    precondition(slice.visible.map(\.id) == ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t15", "t20", "t22"])
+    precondition(slice.hiddenCount == 15)
+    precondition(!slice.isExpandedBeyondDefault)
+
+    // 2. Pagination nextLimit absorbs tiny remainders (<= 5) so users never see "Show 3 more".
+    precondition(SidebarProjectVisibility.nextLimit(currentLimit: nil, totalCount: 26) == 26)
+    precondition(SidebarProjectVisibility.nextLimit(currentLimit: nil, totalCount: 100) == 23)
+    precondition(SidebarProjectVisibility.nextLimit(currentLimit: 23, totalCount: 100) == 38)
+
+    // 3. Project status summary respects priority: danger > attention > running > unread > none.
+    let dangerSummary = SidebarProjectStatusSummary.summarize(
+        threads: [
+            FixtureThread(id: "a", projectId: "p1", title: "A", branch: nil, settled: false, archived: false, isLive: true, isUnread: true),
+            FixtureThread(id: "b", projectId: "p1", title: "B", branch: nil, settled: false, archived: false, hasUnconfirmedStop: true),
+        ],
+        isRunning: \.isLive,
+        hasPendingAttention: \.hasAttention,
+        hasUnconfirmedStop: \.hasUnconfirmedStop,
+        isUnread: \.isUnread
+    )
+    precondition(dangerSummary.tone == .danger && dangerSummary.runningCount == 1 && dangerSummary.attentionCount == 1 && dangerSummary.unreadCount == 1)
+
+    let runningSummary = SidebarProjectStatusSummary.summarize(
+        threads: [
+            FixtureThread(id: "a", projectId: "p1", title: "A", branch: nil, settled: false, archived: false, isLive: true, isUnread: true),
+        ],
+        isRunning: \.isLive,
+        hasPendingAttention: \.hasAttention,
+        hasUnconfirmedStop: \.hasUnconfirmedStop,
+        isUnread: \.isUnread
+    )
+    precondition(runningSummary.tone == .running)
+
+    // 4. Sidebar width clamping handles bounds and non-finite inputs safely.
+    precondition(SidebarLayoutMetrics.clampWidth(100) == SidebarLayoutMetrics.minWidth)
+    precondition(SidebarLayoutMetrics.clampWidth(900) == SidebarLayoutMetrics.maxWidth)
+    precondition(SidebarLayoutMetrics.clampWidth(.nan) == SidebarLayoutMetrics.defaultWidth)
+    precondition(SidebarLayoutMetrics.clampWidth(.infinity) == SidebarLayoutMetrics.defaultWidth)
+    precondition(SidebarLayoutMetrics.clampWidth(310) == 310)
+
+    // 5. Endpoint classification remains exact.
+    precondition(SidebarEnvironmentKind.classify(urlString: "https://code.zxcz.de") == .remote)
+    precondition(SidebarEnvironmentKind.classify(urlString: "http://127.0.0.1:3773") == .loopback)
+    precondition(SidebarEnvironmentKind.classify(urlString: "http://[::1]:3773") == .loopback)
+    precondition(SidebarEnvironmentKind.classify(urlString: "http://0.0.0.0:3773") == .none)
+    precondition(SidebarEnvironmentKind.classify(urlString: nil) == .none)
 }
 
 private func checkServerSettingsCache() {
@@ -134,6 +301,7 @@ private func checkRunSpeedBaselineOnExistingRun() {
 }
 
 checkSidebarGroupingCache()
+checkSidebarVisibilityAndPresentationHelpers()
 checkServerSettingsCache()
 checkRunSpeedBaselineOnExistingRun()
 print("Render memoization tests (sidebar grouping, settings decode cache, run speed baseline) passed.")

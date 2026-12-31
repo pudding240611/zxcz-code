@@ -38,12 +38,14 @@ final class QuickPromptPanelController {
         if let existing = panel {
             existing.contentViewController = NSHostingController(rootView: content)
             positionCentered(existing)
-            existing.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            // Keep truly non-activating: bring ONLY this floating panel to front & make key
+            // without calling NSApp.activate(ignoringOtherApps: true), which would yank all main windows forward.
+            existing.orderFrontRegardless()
+            existing.makeKey()
             return
         }
 
-        let newPanel = NSPanel(
+        let newPanel = NonActivatingKeyPanel(
             contentRect: NSRect(x: 0, y: 0, width: 560, height: 270),
             styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel],
             backing: .buffered,
@@ -52,13 +54,15 @@ final class QuickPromptPanelController {
         newPanel.title = "Quick Prompt"
         newPanel.titlebarAppearsTransparent = true
         newPanel.isFloatingPanel = true
+        newPanel.hidesOnDeactivate = false
+        newPanel.becomesKeyOnlyIfNeeded = false
         newPanel.level = .floating
         newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         newPanel.isMovableByWindowBackground = true
         newPanel.contentViewController = NSHostingController(rootView: content)
         positionCentered(newPanel)
-        newPanel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        newPanel.orderFrontRegardless()
+        newPanel.makeKey()
         panel = newPanel
     }
 
@@ -69,6 +73,104 @@ final class QuickPromptPanelController {
         let x = visible.midX - size.width / 2
         let y = visible.midY - size.height / 2 + 80
         panel.setFrameOrigin(NSPoint(x: x, y: y))
+    }
+}
+
+private final class NonActivatingKeyPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Floating child-window NSPanel host (`addChildWindow`) for Command Palette (⌘K) and Quick Switcher (⌘P),
+/// replacing stacked SwiftUI `.sheet(isPresented:)` modals so palettes float cleanly over the active window
+/// without dimming or colliding with other sheets.
+@MainActor
+final class FloatingPalettePanelController: NSObject, NSWindowDelegate {
+    static let shared = FloatingPalettePanelController()
+
+    enum Kind: Equatable {
+        case commandPalette
+        case quickSwitcher
+    }
+
+    private var panel: NonActivatingKeyPanel?
+    private weak var parentWindow: NSWindow?
+    private var activeKind: Kind?
+    private var onDismissCallback: (() -> Void)?
+
+    func show<Content: View>(
+        kind: Kind,
+        size: NSSize,
+        onDismiss: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) {
+        dismissSilently()
+        activeKind = kind
+        onDismissCallback = onDismiss
+
+        let host = NSHostingController(rootView: content())
+        let p = NonActivatingKeyPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.isFloatingPanel = true
+        p.level = .floating
+        p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        p.isMovableByWindowBackground = true
+        p.delegate = self
+        p.contentViewController = host
+        p.contentView?.wantsLayer = true
+        p.contentView?.layer?.cornerRadius = 14
+        p.contentView?.layer?.masksToBounds = true
+
+        let targetParent = NSApp.keyWindow ?? NSApp.mainWindow
+        position(p, relativeTo: targetParent, size: size)
+        if let targetParent, targetParent !== p {
+            targetParent.addChildWindow(p, ordered: .above)
+            parentWindow = targetParent
+        }
+        p.makeKeyAndOrderFront(nil)
+        panel = p
+    }
+
+    func dismiss(kind: Kind? = nil) {
+        if let kind, activeKind != kind { return }
+        let callback = onDismissCallback
+        dismissSilently()
+        callback?()
+    }
+
+    private func dismissSilently() {
+        onDismissCallback = nil
+        activeKind = nil
+        if let p = panel {
+            parentWindow?.removeChildWindow(p)
+            p.delegate = nil
+            p.orderOut(nil)
+        }
+        panel = nil
+        parentWindow = nil
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        dismiss()
+    }
+
+    private func position(_ panel: NSPanel, relativeTo parent: NSWindow?, size: NSSize) {
+        if let frame = parent?.frame {
+            let x = frame.midX - size.width * 0.5
+            let y = frame.maxY - size.height - min(110, frame.height * 0.14)
+            panel.setFrameOrigin(NSPoint(x: x, y: max(frame.minY + 40, y)))
+        } else if let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+            let x = visible.midX - size.width * 0.5
+            let y = visible.midY - size.height * 0.5 + 80
+            panel.setFrameOrigin(NSPoint(x: x, y: y))
+        }
     }
 }
 

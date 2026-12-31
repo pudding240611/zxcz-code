@@ -5,6 +5,49 @@ enum ArchiveWork: Equatable {
     case idle, loading, restoring(String)
 }
 
+enum ThreadArchiveFilter {
+    /// Returns sorted distinct non-empty project titles present in archived rows.
+    static func availableProjects<Row>(
+        in rows: [Row],
+        projectTitle: (Row) -> String?
+    ) -> [String] {
+        var seen: Set<String> = []
+        for row in rows {
+            if let raw = projectTitle(row)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                seen.insert(raw)
+            }
+        }
+        return seen.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    /// Filters archived rows by optional project and multi-token case-insensitive query
+    /// matching across thread title and project title.
+    static func filter<Row>(
+        _ rows: [Row],
+        query: String,
+        projectFilter: String?,
+        title: (Row) -> String,
+        projectTitle: (Row) -> String?
+    ) -> [Row] {
+        let normalizedProject = projectFilter?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens = query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+
+        return rows.filter { row in
+            let rowProject = projectTitle(row)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if let normalizedProject, !normalizedProject.isEmpty, rowProject != normalizedProject {
+                return false
+            }
+            if tokens.isEmpty { return true }
+            let haystack = "\(title(row).lowercased()) \(rowProject.lowercased())"
+            return tokens.allSatisfy { haystack.contains($0) }
+        }
+    }
+}
+
 @MainActor @Observable
 final class ThreadArchiveBrowser<Row: Identifiable>: Identifiable where Row.ID == String {
     let id = UUID()
