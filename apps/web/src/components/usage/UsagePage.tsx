@@ -1115,6 +1115,18 @@ function figureClass(loading: boolean) {
   return cn("transition-opacity", loading && "opacity-40 delay-150");
 }
 
+// oxlint-disable-next-line t3code/no-em-dash-copy -- Em dash placeholder when total input tokens are zero.
+const EMPTY_METRIC_VALUE = "—";
+
+function formatCacheHitRate(cachedInputTokens: number, uncachedInputTokens: number): string {
+  const totalInputTokens = cachedInputTokens + uncachedInputTokens;
+  if (!Number.isFinite(totalInputTokens) || totalInputTokens <= 0) {
+    return EMPTY_METRIC_VALUE;
+  }
+  const share = Math.max(0, Math.min(1, cachedInputTokens / totalInputTokens));
+  return formatPercent(share);
+}
+
 export function UsageTotals({
   merged,
   loading,
@@ -1138,7 +1150,7 @@ export function UsageTotals({
       <h2 className="text-sm font-medium text-foreground">
         <T>Totals</T>
       </h2>
-      <dl className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
+      <dl className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 sm:grid-cols-3 md:grid-cols-6">
         <Metric
           loading={loading}
           label={gt("Processed tokens")}
@@ -1153,6 +1165,11 @@ export function UsageTotals({
           loading={loading}
           label={gt("Uncached input")}
           value={formatTokens(merged.uncachedInputTokens)}
+        />
+        <Metric
+          loading={loading}
+          label={gt("Cache hit rate")}
+          value={formatCacheHitRate(merged.cachedInputTokens, merged.uncachedInputTokens)}
         />
         <Metric
           loading={loading}

@@ -23,8 +23,9 @@ const baseTotals = {
   },
 } as const;
 
-function outputMetricDefinitions(html: string): ReadonlyArray<string> {
-  const match = html.match(/<div[^>]*><dt[^>]*>Output<\/dt>(.*?)<\/div>/);
+function metricDefinitions(html: string, label: string): ReadonlyArray<string> {
+  const escapedLabel = label.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const match = html.match(new RegExp(`<div[^>]*><dt[^>]*>${escapedLabel}<\\/dt>(.*?)<\\/div>`));
   expect(match).not.toBeNull();
   return [...match![1]!.matchAll(/<dd[^>]*>(.*?)<\/dd>/g)].map((entry) => entry[1]!);
 }
@@ -37,7 +38,7 @@ describe("UsageTotals", () => {
       </GTProvider>,
     );
 
-    expect(outputMetricDefinitions(html)).toEqual(["200K", "incl. 45K reasoning"]);
+    expect(metricDefinitions(html, "Output")).toEqual(["200K", "incl. 45K reasoning"]);
   });
 
   it("omits reasoning token detail under Output when reasoningTokens is 0", () => {
@@ -47,6 +48,53 @@ describe("UsageTotals", () => {
       </GTProvider>,
     );
 
-    expect(outputMetricDefinitions(html)).toEqual(["200K"]);
+    expect(metricDefinitions(html, "Output")).toEqual(["200K"]);
+  });
+
+  it("renders cache hit rate percentage when cached input tokens are positive", () => {
+    const html = renderToStaticMarkup(
+      <GTProvider locale="en" translations={{}}>
+        <UsageTotals merged={baseTotals} loading={false} />
+      </GTProvider>,
+    );
+
+    expect(metricDefinitions(html, "Cache hit rate")).toEqual(["69.2%"]);
+  });
+
+  it("renders 0.0% cache hit rate when cached input is 0 and uncached input is positive", () => {
+    const html = renderToStaticMarkup(
+      <GTProvider locale="en" translations={{}}>
+        <UsageTotals
+          merged={{
+            ...baseTotals,
+            cachedInputTokens: 0,
+            uncachedInputTokens: 400_000,
+          }}
+          loading={false}
+        />
+      </GTProvider>,
+    );
+
+    expect(metricDefinitions(html, "Cache hit rate")).toEqual(["0.0%"]);
+  });
+
+  it("renders an em dash placeholder without NaN% when total input tokens are zero", () => {
+    const html = renderToStaticMarkup(
+      <GTProvider locale="en" translations={{}}>
+        <UsageTotals
+          merged={{
+            ...baseTotals,
+            totalTokens: 0,
+            cachedInputTokens: 0,
+            uncachedInputTokens: 0,
+            outputTokens: 0,
+          }}
+          loading={false}
+        />
+      </GTProvider>,
+    );
+
+    expect(metricDefinitions(html, "Cache hit rate")).toEqual(["—"]);
+    expect(html).not.toContain("NaN");
   });
 });
