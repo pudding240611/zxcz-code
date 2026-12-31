@@ -62,7 +62,8 @@
         // burns CPU and file handles.
         "files.watcherExclude": {
           "**/.repos/**": true,
-          "**/.t3/**": true
+          "**/.t3/**": true,
+          "**/.zxcz/**": true
         },
         "search.exclude": {
           "**/.repos": true
