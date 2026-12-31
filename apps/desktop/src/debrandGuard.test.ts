@@ -39,42 +39,20 @@ const DISALLOWED_PATTERNS: ReadonlyArray<RegExp> = [
 ];
 
 // Exact existing legacy CLI instruction snippets awaiting separate cleanup (never whole-file exemptions).
-const ALLOWED_LEGACY_CLI_LINE_SNIPPETS: Readonly<Record<string, ReadonlyArray<string>>> = {
-  "apps/desktop/src/wsl/DesktopWslBackend.ts": [
-    "run `t3 service uninstall` and optionally reinstall with `t3 service install`",
-  ],
-  "apps/web/src/components/cloud/ConnectCliAuthSurface.tsx": [
-    "Re-run `t3 connect` in your terminal and open the freshly printed URL.",
-  ],
-  "apps/web/src/components/settings/SavedEnvironmentRows.tsx": [
-    "Run `t3 connect link` on the host to link it again.",
-    "Run `t3 connect link` on the host, then restart zxcz Code there.",
-  ],
-  "packages/client-runtime/src/connection/diagnosis.ts": [
-    "On {host}, check Settings > Sharing & access or run `t3 connect status`.",
-    "Or run `t3 auth connect-device approve {code}` on {host}.",
-  ],
-};
+const ALLOWED_LEGACY_CLI_LINE_SNIPPETS: Readonly<Record<string, ReadonlyArray<string>>> = {};
 
 const ALLOWED_LEGACY_T3_CONNECT_LINES: Readonly<Record<string, ReadonlySet<string>>> =
   Object.fromEntries(
-    Object.entries(legacyT3ConnectBaseline.sourceLines).map(([relPath, lines]) => [
-      relPath,
-      new Set(lines),
-    ]),
+    Object.entries(
+      legacyT3ConnectBaseline.sourceLines as Readonly<Record<string, ReadonlyArray<string>>>,
+    ).map(([relPath, lines]) => [relPath, new Set(lines)]),
   );
 
 // Exact About-page legal attribution key across all 10 web locale catalogs.
 const ALLOWED_WEB_TRANSLATION_ATTRIBUTION_KEYS = new Set(["a2c8d3233040963e"]);
 
 // Legacy CLI keys in web en.json whose source strings are tracked in ALLOWED_LEGACY_CLI_LINE_SNIPPETS.
-const ALLOWED_WEB_TRANSLATION_LEGACY_CLI_KEYS = new Set([
-  "5d11910833c27d35",
-  "9cc57bb41f513f35",
-  "09e69d04f7e588eb",
-  "bf1a82ceb6a864f5",
-  "e7f1b51dc64d2ed6",
-]);
+const ALLOWED_WEB_TRANSLATION_LEGACY_CLI_KEYS = new Set<string>();
 
 const ALLOWED_WEB_TRANSLATION_LEGACY_T3_CONNECT_KEYS = new Set(
   legacyT3ConnectBaseline.translationKeys,
@@ -114,6 +92,8 @@ function isAllowedLegacyReferenceLine(relPath: string, line: string): boolean {
       ((relPath === "apps/desktop/src/app/DesktopUserData.ts" ||
         relPath === "apps/desktop/src/app/DesktopLegacyLocalStorage.ts") &&
         line.includes('"T3 Code (Alpha)"')) ||
+      (relPath === "apps/desktop/src/app/DesktopCliShim.ts" &&
+        line.includes("Written by T3 Code: runs the desktop app's bundled t3 CLI.")) ||
       ((relPath === "apps/desktop/src/app/DesktopAppIdentity.ts" ||
         relPath === "apps/web/src/components/settings/SettingsPanels.tsx" ||
         relPath.startsWith("apps/marketing/src/")) &&

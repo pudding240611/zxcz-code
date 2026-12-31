@@ -4,9 +4,15 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import { it as effectIt } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
+import * as DesktopCliShim from "./DesktopCliShim.ts";
 import { type CliShimTarget, renderCliShim } from "./DesktopCliShim.ts";
+import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
 const directories: Array<string> = [];
 afterEach(() => {
@@ -230,9 +236,44 @@ describe("renderCliShim", () => {
     );
     expect(bare).toEqual([]);
     expect(lines).toContain('set "ZXCZ_CLI_PATH=C:\\Users\\José\\.t3\\bin\\t3.cmd"');
-    expect(lines).toContain('if defined ZXCZ_HOME set "t3_check=%ZXCZ_HOME: =%"');
-    expect(lines).toContain('if defined t3_check set "t3_check=%t3_check:\t=%"');
-    expect(lines).toContain('set "ZXCZ_HOME=%t3_home%"');
+    expect(lines).toContain('if defined ZXCZ_HOME set "zxcz_check=%ZXCZ_HOME: =%"');
+    expect(lines).toContain('if defined zxcz_check set "zxcz_check=%zxcz_check:\t=%"');
+    expect(lines).toContain('set "ZXCZ_HOME=%zxcz_home%"');
     expect(lines).toContain('set "ZXCZ_DESKTOP_CLI_LAUNCHER=1"');
   });
+
+  effectIt.effect(
+    "still refreshes an owned legacy t3 shim when bin/zxcz is occupied by a third-party file",
+    () =>
+      Effect.gen(function* () {
+        const root = tempRoot();
+        const binDir = NodePath.join(root, "bin");
+        NodeFS.mkdirSync(binDir, { recursive: true });
+        const primary = NodePath.join(binDir, "zxcz");
+        const legacy = NodePath.join(binDir, "t3");
+        NodeFS.writeFileSync(primary, "#!/bin/sh\necho third-party\n", { mode: 0o755 });
+        NodeFS.writeFileSync(
+          legacy,
+          `#!/bin/sh\n# ${DesktopCliShim.LEGACY_MARKERS[1]}\necho old\n`,
+          { mode: 0o755 },
+        );
+
+        const environment = {
+          isPackaged: true,
+          platform: "linux" as const,
+          baseDir: root,
+          serverRoot: NodePath.join(root, "server"),
+          appImagePath: Option.none(),
+          path: NodePath,
+        } as unknown as DesktopEnvironment.DesktopEnvironment["Service"];
+
+        const installed = yield* DesktopCliShim.install.pipe(
+          Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+          Effect.provide(NodeFileSystem.layer),
+        );
+        expect(Option.isNone(installed)).toBe(true);
+        expect(NodeFS.readFileSync(primary, "utf8")).toContain("third-party");
+        expect(NodeFS.readFileSync(legacy, "utf8")).toContain(DesktopCliShim.MARKER);
+      }),
+  );
 });

@@ -25,7 +25,7 @@ const devElectronCommand =
     ? "node scripts/dev-electron.mjs"
     : "exec node scripts/dev-electron.mjs";
 const publicConfigDefine = {
-  __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(
+  __ZXCZ_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(
     readEnv(repoEnv, "CLERK_PUBLISHABLE_KEY") ?? "",
   ),
 };
