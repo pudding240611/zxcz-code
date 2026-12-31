@@ -1,10 +1,13 @@
-import * as Clock from "effect/Clock";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 
-export const DEFAULT_CLAUDE_LAUNCH_STAGGER_MS = 250;
+const DEFAULT_CLAUDE_LAUNCH_STAGGER_MS = 250;
+
+export interface ClaudeLaunchGateClock {
+  readonly nowMillis: Effect.Effect<number>;
+  readonly sleep: (ms: number) => Effect.Effect<void>;
+}
 
 export interface ClaudeLaunchGate {
   /** Acquires the launch slot, sleeping if needed to enforce the minimum stagger window. */
@@ -13,37 +16,46 @@ export interface ClaudeLaunchGate {
   readonly withGate: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
 }
 
-export interface MakeClaudeLaunchGateOptions {
+interface MakeClaudeLaunchGateOptions {
   readonly graceMs?: number;
-  readonly nowMillis?: Effect.Effect<number>;
-  readonly sleep?: (duration: Duration.Input) => Effect.Effect<void>;
+  readonly clock?: ClaudeLaunchGateClock;
 }
+
+const realWallClock: ClaudeLaunchGateClock = {
+  nowMillis: Effect.sync(() => performance.now()),
+  sleep: (ms) =>
+    Effect.callback<void>((resume) => {
+      const timer = setTimeout(() => resume(Effect.void), ms);
+      return Effect.sync(() => {
+        clearTimeout(timer);
+      });
+    }),
+};
 
 /**
  * Lightweight in-memory serial stagger gate for native Claude CLI launches.
- * Ensures consecutive launches are spaced by at least `graceMs` to avoid concurrent
- * credential lock contention, and releases its semaphore cleanly on fiber interruption.
+ * Uses real wall-clock timers by default so `TestClock` in unrelated `it.effect` tests
+ * never deadlocks; tests can inject a deterministic fake `clock` with zero real sleep.
  */
 export const makeClaudeLaunchGate = Effect.fn("ClaudeLaunchGate.make")(function* (
   options?: MakeClaudeLaunchGateOptions,
 ): Effect.fn.Return<ClaudeLaunchGate> {
   const graceMs = Math.max(0, options?.graceMs ?? DEFAULT_CLAUDE_LAUNCH_STAGGER_MS);
-  const nowMillis = options?.nowMillis ?? Clock.currentTimeMillis;
-  const sleep = options?.sleep ?? Effect.sleep;
+  const clock = options?.clock ?? realWallClock;
   const semaphore = yield* Semaphore.make(1);
   const lastLaunchAtRef = yield* Ref.make<number | undefined>(undefined);
 
   const acquire = semaphore.withPermits(1)(
     Effect.gen(function* () {
-      const now = yield* nowMillis;
+      const now = yield* clock.nowMillis;
       const lastLaunchAt = yield* Ref.get(lastLaunchAtRef);
       if (lastLaunchAt !== undefined && graceMs > 0) {
         const elapsed = now - lastLaunchAt;
         if (elapsed >= 0 && elapsed < graceMs) {
-          yield* sleep(Duration.millis(graceMs - elapsed));
+          yield* clock.sleep(graceMs - elapsed);
         }
       }
-      const launchAt = yield* nowMillis;
+      const launchAt = yield* clock.nowMillis;
       yield* Ref.set(lastLaunchAtRef, launchAt);
     }),
   );
@@ -52,3 +64,6 @@ export const makeClaudeLaunchGate = Effect.fn("ClaudeLaunchGate.make")(function*
 
   return { acquire, withGate };
 });
+
+/** Process-wide shared gate so concurrent launches across multiple Claude accounts stagger cleanly. */
+export const sharedClaudeLaunchGate: ClaudeLaunchGate = Effect.runSync(makeClaudeLaunchGate());

@@ -69,13 +69,15 @@ import {
   mergeClaudeProcessEnvironment,
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
-import { makeClaudeLaunchGate } from "./ClaudeLaunchGate.ts";
-import { syncClaudeSharedConfig } from "./OwnedLink.ts";
+import { sharedClaudeLaunchGate } from "./ClaudeLaunchGate.ts";
+import { cleanupClaudeSharedConfig, syncClaudeSharedConfig } from "./OwnedLink.ts";
 import { customClaudeApiEndpointHost } from "./ClaudeSkills.ts";
 import { makeClaudeCliAuth } from "../ClaudeCliAuth.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
+
+const syncedConfigDirByInstanceId = new Map<string, string>();
 
 const DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
 const CAPABILITIES_PROBE_TTL = Duration.minutes(5);
@@ -199,13 +201,20 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       effectiveConfig.homePath.trim().length > 0 ||
       processEnv.CLAUDE_CONFIG_DIR !== (yield* HostProcess.Environment).CLAUDE_CONFIG_DIR;
     const defaultHostClaudeDir = path.resolve(path.join(homeDirectory, ".claude"));
-    if (customHome && path.resolve(configDir) !== defaultHostClaudeDir) {
+    const resolvedConfigDir = path.resolve(configDir);
+    const previousSyncedDir = syncedConfigDirByInstanceId.get(instanceId);
+    if (previousSyncedDir !== undefined && previousSyncedDir !== resolvedConfigDir) {
+      yield* cleanupClaudeSharedConfig(previousSyncedDir).pipe(Effect.ignoreCause({ log: true }));
+      syncedConfigDirByInstanceId.delete(instanceId);
+    }
+    if (customHome && resolvedConfigDir !== defaultHostClaudeDir) {
       yield* syncClaudeSharedConfig({
         sourceDir: defaultHostClaudeDir,
-        targetDir: configDir,
+        targetDir: resolvedConfigDir,
       }).pipe(Effect.ignoreCause({ log: true }));
+      syncedConfigDirByInstanceId.set(instanceId, resolvedConfigDir);
     }
-    const launchGate = yield* makeClaudeLaunchGate();
+    const launchGate = sharedClaudeLaunchGate;
     // Only a successful probe records routes, so a failed one never sends turns back to slugs
     // the backend rejects.
     const modelRoutes = yield* makeClaudeCodeModelRoutes(
@@ -222,7 +231,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     // Retain reports until the registry subscribes; end its listener on teardown.
     const workspaceRescans = yield* Queue.unbounded<string, Cause.Done>();
     yield* Effect.addFinalizer(() => Queue.end(workspaceRescans));
-    const orchestrationAdapter = yield* createClaudeAdapterV2(
+    const rawOrchestrationAdapter = yield* createClaudeAdapterV2(
       {
         instanceId,
         displayName,
@@ -249,6 +258,11 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           }),
       ),
     );
+    const orchestrationAdapter = {
+      ...rawOrchestrationAdapter,
+      startSession: (input: Parameters<typeof rawOrchestrationAdapter.startSession>[0]) =>
+        launchGate.withGate(rawOrchestrationAdapter.startSession(input)),
+    };
     const textGeneration = yield* makeClaudeTextGeneration(
       effectiveConfig,
       processEnv,
@@ -628,7 +642,13 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       snapshotForCwd: (cwd: string) =>
         snapshot.getSnapshot.pipe(
           Effect.flatMap((machineSnapshot) =>
-            probeClaudeWorkspaceSnapshot(effectiveConfig, machineSnapshot, cwd, processEnv),
+            probeClaudeWorkspaceSnapshot(
+              effectiveConfig,
+              machineSnapshot,
+              cwd,
+              processEnv,
+              launchGate,
+            ),
           ),
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),

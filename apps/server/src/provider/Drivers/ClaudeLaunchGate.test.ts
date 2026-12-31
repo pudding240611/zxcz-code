@@ -1,17 +1,23 @@
 import { it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect } from "vite-plus/test";
 
-import { makeClaudeLaunchGate } from "./ClaudeLaunchGate.ts";
+import { makeClaudeLaunchGate, type ClaudeLaunchGateClock } from "./ClaudeLaunchGate.ts";
+
+const testClockAdapter: ClaudeLaunchGateClock = {
+  nowMillis: Clock.currentTimeMillis,
+  sleep: (ms) => Effect.sleep(Duration.millis(ms)),
+};
 
 describe("ClaudeLaunchGate", () => {
-  it.effect("staggers 3 concurrent launches by at least graceMs using TestClock", () =>
+  it.effect("staggers 3 concurrent launches by at least graceMs using an injected fake clock", () =>
     Effect.gen(function* () {
       const graceMs = 250;
-      const gate = yield* makeClaudeLaunchGate({ graceMs });
+      const gate = yield* makeClaudeLaunchGate({ graceMs, clock: testClockAdapter });
       const timestamps: Array<number> = [];
 
       const launch = gate.withGate(
@@ -24,7 +30,6 @@ describe("ClaudeLaunchGate", () => {
       const f2 = yield* Effect.forkChild(launch);
       const f3 = yield* Effect.forkChild(launch);
 
-      // Advance TestClock in steps so each staggered launch completes with zero real sleep.
       yield* TestClock.adjust("0 millis");
       yield* TestClock.adjust("250 millis");
       yield* TestClock.adjust("250 millis");
@@ -42,7 +47,7 @@ describe("ClaudeLaunchGate", () => {
   it.effect("releases the gate cleanly when a waiting fiber is interrupted", () =>
     Effect.gen(function* () {
       const graceMs = 300;
-      const gate = yield* makeClaudeLaunchGate({ graceMs });
+      const gate = yield* makeClaudeLaunchGate({ graceMs, clock: testClockAdapter });
       const timestamps: Array<number> = [];
 
       const launch = gate.withGate(
@@ -51,16 +56,13 @@ describe("ClaudeLaunchGate", () => {
         }),
       );
 
-      // First launch succeeds immediately at t=0.
       yield* launch;
       expect(timestamps).toEqual([0]);
 
-      // Second launch starts waiting for the 300ms stagger window, then gets interrupted at t=100ms.
       const interruptedFiber = yield* Effect.forkChild(launch);
       yield* TestClock.adjust("100 millis");
       yield* Fiber.interrupt(interruptedFiber);
 
-      // Third launch must NOT deadlock and must still respect >= 300ms since t=0.
       const thirdFiber = yield* Effect.forkChild(launch);
       yield* TestClock.adjust("200 millis");
       yield* Fiber.join(thirdFiber);
@@ -68,5 +70,25 @@ describe("ClaudeLaunchGate", () => {
       expect(timestamps).toHaveLength(2);
       expect(timestamps[1]! - timestamps[0]!).toBeGreaterThanOrEqual(graceMs);
     }),
+  );
+
+  it.effect(
+    "does not deadlock under TestClock when using the default wall-clock implementation",
+    () =>
+      Effect.gen(function* () {
+        const gate = yield* makeClaudeLaunchGate({ graceMs: 5 });
+        let count = 0;
+        yield* gate.withGate(
+          Effect.sync(() => {
+            count += 1;
+          }),
+        );
+        yield* gate.withGate(
+          Effect.sync(() => {
+            count += 1;
+          }),
+        );
+        expect(count).toBe(2);
+      }),
   );
 });

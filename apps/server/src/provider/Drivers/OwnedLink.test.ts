@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- tests verify real filesystem lstat/readlink/symlink invariants.
+// @effect-diagnostics nodeBuiltinImport:off -- tests verify real filesystem lstat/readlink/realpath/symlink invariants.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -6,12 +6,12 @@ import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
-  OWNED_LINK_MANIFEST_FILENAME,
   cleanupClaudeSharedConfigAsync,
   isClaudeCredentialOrSessionEntry,
   syncClaudeSharedConfigAsync,
 } from "./OwnedLink.ts";
 
+const MANIFEST_NAME = ".zxcz-owned-links.json";
 const tempRoots: Array<string> = [];
 
 async function makeTempRoot(): Promise<string> {
@@ -28,7 +28,7 @@ afterEach(async () => {
 });
 
 describe("OwnedLink", () => {
-  it("syncs non-credential config and per-skill links, stays idempotent, and isolates credentials", async () => {
+  it("syncs non-credential symlinks and a sanitized settings.json copy, stays idempotent, and isolates credentials", async () => {
     const root = await makeTempRoot();
     const sourceDir = NodePath.join(root, "source-claude");
     const targetDir = NodePath.join(root, "account-a");
@@ -39,7 +39,23 @@ describe("OwnedLink", () => {
     await NodeFSP.mkdir(NodePath.join(sourceDir, "skills", "beta"), { recursive: true });
     await NodeFSP.mkdir(NodePath.join(sourceDir, "sessions"), { recursive: true });
     await NodeFSP.writeFile(NodePath.join(sourceDir, "CLAUDE.md"), "# shared claude\n");
-    await NodeFSP.writeFile(NodePath.join(sourceDir, "settings.json"), '{"theme":"dark"}\n');
+    const primarySettingsRaw = JSON.stringify(
+      {
+        theme: "dark",
+        apiKeyHelper: "/usr/local/bin/get-key",
+        awsAuthRefresh: "aws sso login",
+        env: {
+          ANTHROPIC_AUTH_TOKEN: "secret-token",
+          ANTHROPIC_API_KEY: "sk-ant-secret",
+          ANTHROPIC_BASE_URL: "http://10.0.0.5:8080",
+          CLAUDE_CODE_OAUTH_TOKEN: "oauth-secret",
+          CUSTOM_SAFE_FLAG: "1",
+        },
+      },
+      null,
+      2,
+    );
+    await NodeFSP.writeFile(NodePath.join(sourceDir, "settings.json"), primarySettingsRaw);
     await NodeFSP.writeFile(NodePath.join(sourceDir, "skills", "alpha", "SKILL.md"), "alpha\n");
     await NodeFSP.writeFile(NodePath.join(sourceDir, "skills", "beta", "SKILL.md"), "beta\n");
 
@@ -64,13 +80,27 @@ describe("OwnedLink", () => {
     ]);
     expect(first.skippedConflicts).toEqual([]);
 
-    // Verify real symlinks & targets.
-    for (const rel of ["CLAUDE.md", "agents", "commands", "settings.json", "skills/alpha"]) {
+    // Verify real symlinks for CLAUDE.md/agents/commands/skills/*.
+    for (const rel of ["CLAUDE.md", "agents", "commands", "skills/alpha"]) {
       const linkPath = NodePath.join(targetDir, rel);
       const stats = await NodeFSP.lstat(linkPath);
       expect(stats.isSymbolicLink()).toBe(true);
       expect(await NodeFSP.readlink(linkPath)).toBe(NodePath.join(sourceDir, rel));
     }
+
+    // Verify settings.json is a regular sanitized file (NOT a symlink) and stripped all credentials/endpoints.
+    const targetSettingsPath = NodePath.join(targetDir, "settings.json");
+    const targetSettingsStats = await NodeFSP.lstat(targetSettingsPath);
+    expect(targetSettingsStats.isSymbolicLink()).toBe(false);
+    expect(targetSettingsStats.isFile()).toBe(true);
+    const targetSettings = JSON.parse(await NodeFSP.readFile(targetSettingsPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(targetSettings).toEqual({
+      theme: "dark",
+      env: { CUSTOM_SAFE_FLAG: "1" },
+    });
 
     // Hard credential isolation assertions.
     for (const forbidden of [
@@ -97,6 +127,17 @@ describe("OwnedLink", () => {
       "skills/alpha",
       "skills/beta",
     ]);
+
+    // Modifying secondary account's settings.json NEVER leaks to primary and is preserved as user-owned.
+    await NodeFSP.writeFile(targetSettingsPath, '{"theme":"light","userOwned":true}\n');
+    expect(await NodeFSP.readFile(NodePath.join(sourceDir, "settings.json"), "utf8")).toBe(
+      primarySettingsRaw,
+    );
+    const afterUserEdit = await syncClaudeSharedConfigAsync({ sourceDir, targetDir });
+    expect(afterUserEdit.skippedConflicts).toContain("settings.json");
+    expect(await NodeFSP.readFile(targetSettingsPath, "utf8")).toBe(
+      '{"theme":"light","userOwned":true}\n',
+    );
   });
 
   it("never overwrites or deletes user-owned files, directories, or third-party symlinks", async () => {
@@ -141,16 +182,14 @@ describe("OwnedLink", () => {
     ).toBe("user-owned-skill\n");
     expect(await NodeFSP.readlink(NodePath.join(targetDir, "commands"))).toBe(thirdPartyCommands);
 
-    // Cleanup removes only owned links and preserves all user assets.
+    // Cleanup removes only owned links and unmodified managed files; preserves all user assets.
     const cleaned = await cleanupClaudeSharedConfigAsync(targetDir);
     expect(cleaned.removed.toSorted()).toEqual(["settings.json", "skills/shared-skill"]);
     await expect(NodeFSP.lstat(NodePath.join(targetDir, "settings.json"))).rejects.toThrow();
     await expect(
       NodeFSP.lstat(NodePath.join(targetDir, "skills", "shared-skill")),
     ).rejects.toThrow();
-    await expect(
-      NodeFSP.lstat(NodePath.join(targetDir, OWNED_LINK_MANIFEST_FILENAME)),
-    ).rejects.toThrow();
+    await expect(NodeFSP.lstat(NodePath.join(targetDir, MANIFEST_NAME))).rejects.toThrow();
 
     expect(await NodeFSP.readFile(NodePath.join(targetDir, "CLAUDE.md"), "utf8")).toBe(
       "user-owned-claude-md\n",
@@ -158,23 +197,26 @@ describe("OwnedLink", () => {
     expect(await NodeFSP.readlink(NodePath.join(targetDir, "commands"))).toBe(thirdPartyCommands);
   });
 
-  it("handles source switching and source entry deletion cleanly", async () => {
+  it("handles source switching, source entry deletion, and realpath boundary checks", async () => {
     const root = await makeTempRoot();
     const sourceA = NodePath.join(root, "source-a");
     const sourceB = NodePath.join(root, "source-b");
+    const outsideSecret = NodePath.join(root, "outside-secret.txt");
     const targetDir = NodePath.join(root, "account-c");
 
+    await NodeFSP.writeFile(outsideSecret, "secret\n");
     await NodeFSP.mkdir(NodePath.join(sourceA, "skills", "s1"), { recursive: true });
     await NodeFSP.mkdir(NodePath.join(sourceA, "skills", "s2"), { recursive: true });
     await NodeFSP.writeFile(NodePath.join(sourceA, "CLAUDE.md"), "from-a\n");
+    // Symlink escaping sourceA must be rejected.
+    await NodeFSP.symlink(outsideSecret, NodePath.join(sourceA, "skills", "escape"));
 
     await NodeFSP.mkdir(NodePath.join(sourceB, "skills", "s1"), { recursive: true });
     await NodeFSP.writeFile(NodePath.join(sourceB, "CLAUDE.md"), "from-b\n");
 
-    await syncClaudeSharedConfigAsync({ sourceDir: sourceA, targetDir });
-    expect(await NodeFSP.readlink(NodePath.join(targetDir, "CLAUDE.md"))).toBe(
-      NodePath.join(sourceA, "CLAUDE.md"),
-    );
+    const initial = await syncClaudeSharedConfigAsync({ sourceDir: sourceA, targetDir });
+    expect(initial.created.toSorted()).toEqual(["CLAUDE.md", "skills/s1", "skills/s2"]);
+    await expect(NodeFSP.lstat(NodePath.join(targetDir, "skills", "escape"))).rejects.toThrow();
 
     // Switch to sourceB (which lacks skills/s2): s1 & CLAUDE.md update, s2 is removed.
     const switched = await syncClaudeSharedConfigAsync({ sourceDir: sourceB, targetDir });
@@ -190,6 +232,15 @@ describe("OwnedLink", () => {
     const afterDelete = await syncClaudeSharedConfigAsync({ sourceDir: sourceB, targetDir });
     expect(afterDelete.removed).toEqual(["CLAUDE.md"]);
     await expect(NodeFSP.lstat(NodePath.join(targetDir, "CLAUDE.md"))).rejects.toThrow();
+
+    // Symlinked target pointing to same physical sourceDir is a safe no-op.
+    const sameDirLink = NodePath.join(root, "source-b-alias");
+    await NodeFSP.symlink(sourceB, sameDirLink);
+    const sameDirResult = await syncClaudeSharedConfigAsync({
+      sourceDir: sourceB,
+      targetDir: sameDirLink,
+    });
+    expect(sameDirResult.created).toEqual([]);
   });
 
   it("classifies credential and session entries as non-shareable", () => {
@@ -197,6 +248,7 @@ describe("OwnedLink", () => {
     expect(isClaudeCredentialOrSessionEntry("oauth.json")).toBe(true);
     expect(isClaudeCredentialOrSessionEntry("auth-state.json")).toBe(true);
     expect(isClaudeCredentialOrSessionEntry(".claude.json")).toBe(true);
+    expect(isClaudeCredentialOrSessionEntry(".env")).toBe(true);
     expect(isClaudeCredentialOrSessionEntry("CLAUDE.md")).toBe(false);
     expect(isClaudeCredentialOrSessionEntry("my-skill")).toBe(false);
   });

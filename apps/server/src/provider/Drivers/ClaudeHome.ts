@@ -17,7 +17,7 @@ import { readClaudeSettingsEnv } from "./ClaudeSkills.ts";
 
 const quotePath = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 
-export const CLAUDE_NON_INTRUSIVE_LAUNCH_ENV_DEFAULTS: Readonly<Record<string, string>> = {
+const CLAUDE_NON_INTRUSIVE_LAUNCH_ENV_DEFAULTS: Readonly<Record<string, string>> = {
   DISABLE_INSTALLATION_CHECKS: "1",
   CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
 };
@@ -69,7 +69,19 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
     ? privacyEnv
     : { ...privacyEnv, CLAUDE_CODE_ENTRYPOINT: "cli" };
   const homePath = config.homePath.trim();
-  if (homePath.length === 0) return resolvedBaseEnv;
+  if (homePath.length === 0) {
+    const inheritedConfigDir = resolvedBaseEnv.CLAUDE_CONFIG_DIR?.trim();
+    if (inheritedConfigDir && inheritedConfigDir.length > 0) {
+      const path = yield* Path.Path;
+      if (!path.isAbsolute(inheritedConfigDir)) {
+        return {
+          ...resolvedBaseEnv,
+          CLAUDE_CONFIG_DIR: path.resolve(inheritedConfigDir),
+        };
+      }
+    }
+    return resolvedBaseEnv;
+  }
   const resolvedHomePath = yield* resolveClaudeHomePath(config);
   return {
     ...resolvedBaseEnv,
