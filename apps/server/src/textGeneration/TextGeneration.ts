@@ -19,6 +19,7 @@ import { TextGenerationError } from "@t3tools/contracts";
 
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProjectAccessPolicy from "../policy/ProjectAccessPolicy.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as ThreadTitleLinks from "./ThreadTitleLinks.ts";
@@ -80,6 +81,7 @@ export const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
   const textGenerators = yield* TextGenerators.TextGenerators;
+  const capturedProjectAccess = yield* ProjectAccessPolicy.captureOptionalProjectAccessServices();
   const generate = Effect.fn("TextGeneration.generate")(function* <A>(
     operation: TextGenerationOp,
     selection: ModelSelection,
@@ -96,17 +98,45 @@ export const make = Effect.gen(function* () {
         operation,
         detail: "The selected provider instance cannot generate this text.",
       });
+    const policyState =
+      projectId != null
+        ? yield* ProjectAccessPolicy.loadProjectAccessState(capturedProjectAccess).pipe(
+            Effect.mapError(
+              (cause) =>
+                new TextGenerationError({
+                  operation,
+                  detail: "Could not verify project provider policy.",
+                  cause,
+                }),
+            ),
+          )
+        : undefined;
+    const initialPolicyVerdict =
+      projectId != null && policyState !== undefined
+        ? ProjectAccessPolicy.evaluateProjectProviderAccess({
+            settings: policyState.settings,
+            bindings: policyState.bindings,
+            projectId,
+            providerInstanceId: selection.instanceId,
+          })
+        : { decision: "allow" as const };
+    const selectedDisallowedByPolicy = initialPolicyVerdict.decision === "deny";
     if (staysOnInstance && projectId != null) {
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation,
-              detail: "Could not read project settings.",
-              cause,
-            }),
-        ),
-      );
+      if (selectedDisallowedByPolicy) {
+        return yield* unavailable();
+      }
+      const settings =
+        policyState?.settings ??
+        (yield* serverSettings.getSettings.pipe(
+          Effect.mapError(
+            (cause) =>
+              new TextGenerationError({
+                operation,
+                detail: "Could not read project settings.",
+                cause,
+              }),
+          ),
+        ));
       if (!resolveTextGenerationSelectionEnabled(settings, projectId, selection.instanceId)) {
         return yield* unavailable();
       }
@@ -163,6 +193,7 @@ export const make = Effect.gen(function* () {
     const selectedDisabled = selected?.enabled === false;
     // Only a failed probe counts: a pending one is also not installed yet.
     const unusable =
+      selectedDisallowedByPolicy ||
       textGeneratorCannotRun ||
       selectedDisabled ||
       (selected?.enabled === true &&
@@ -172,25 +203,37 @@ export const make = Effect.gen(function* () {
           (selected.status === "error" &&
             (!selected.installed || selected.auth.status === "unauthenticated"))));
     if (unusable || exhaustedUsageWindow(selected, now, selection.model)) {
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation,
-              detail: "Could not read fallback model settings.",
-              cause,
-            }),
-        ),
-      );
+      const settings =
+        policyState?.settings ??
+        (yield* serverSettings.getSettings.pipe(
+          Effect.mapError(
+            (cause) =>
+              new TextGenerationError({
+                operation,
+                detail: "Could not read fallback model settings.",
+                cause,
+              }),
+          ),
+        ));
       const rejected = selection;
       const fallbackWhere = (sameInstance: boolean) =>
         fallbackTextGenerationModelSelection(
           settings.providerInstances,
           (instanceId, driver, model) => {
             const provider = snapshots.find((candidate) => candidate.instanceId === instanceId);
+            const policyAllowed =
+              projectId == null ||
+              ProjectAccessPolicy.evaluateProjectProviderAccess({
+                settings,
+                bindings: policyState?.bindings,
+                projectId,
+                providerInstanceId: instanceId,
+                driverKind: driver,
+              }).decision === "allow";
             return (
               (sameInstance ? model !== rejected.model : instanceId !== rejected.instanceId) &&
               provider?.enabled === true &&
+              policyAllowed &&
               resolveProjectProviderInstanceEnabled(settings, projectId ?? null, instanceId) &&
               provider.installed &&
               provider.auth.status !== "unauthenticated" &&
@@ -205,8 +248,21 @@ export const make = Effect.gen(function* () {
           },
           { defaultModelSelection: settings.defaultModelSelection },
         );
-      // Another instance first; the rejected instance's other models only when none qualifies.
-      selection = fallbackWhere(false) ?? fallbackWhere(true) ?? selection;
+      // Another instance first; the rejected instance's other models only when none qualifies
+      // and the rejected instance itself is not blocked by project policy.
+      const fallbackSelection =
+        fallbackWhere(false) ?? (selectedDisallowedByPolicy ? null : fallbackWhere(true));
+      if (selectedDisallowedByPolicy && fallbackSelection === null) {
+        return yield* new TextGenerationError({
+          operation,
+          detail:
+            initialPolicyVerdict.message ??
+            "The selected provider is disallowed for this project and no allowed fallback provider is available.",
+        });
+      }
+      if (fallbackSelection !== null) {
+        selection = fallbackSelection;
+      }
     }
     if (textGeneratorCannotRun && selection.instanceId === textGeneratorId) {
       return yield* new TextGenerationError({

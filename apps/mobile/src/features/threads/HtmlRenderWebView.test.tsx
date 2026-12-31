@@ -6,6 +6,7 @@ import { expect, it, vi } from "vite-plus/test";
 const harness = vi.hoisted(() => ({
   openedLinks: [] as string[],
   openWindow: null as ((event: { nativeEvent: { targetUrl: string } }) => void) | null,
+  webViewProps: null as Record<string, unknown> | null,
 }));
 
 type Children = { children?: ReactNode };
@@ -16,8 +17,9 @@ vi.mock("react-native", () => ({
   Pressable: ({ children }: Children) => <div>{children}</div>,
 }));
 vi.mock("react-native-webview", () => ({
-  WebView: (props: { onOpenWindow: typeof harness.openWindow }) => {
+  WebView: (props: Record<string, unknown> & { onOpenWindow: typeof harness.openWindow }) => {
     harness.openWindow = props.onOpenWindow;
+    harness.webViewProps = props;
     return null;
   },
 }));
@@ -58,5 +60,22 @@ it("opens a render's issue link the way the thread's own links open", async () =
   await act(async () => harness.openWindow?.({ nativeEvent: { targetUrl: issueUrl } }));
 
   expect(harness.openedLinks).toEqual([issueUrl]);
+
+  // Privacy hardening: Safe Browsing disabled, link previews disabled, incognito enabled, subframes blocked.
+  expect(harness.webViewProps?.fraudulentWebsiteWarningEnabled).toBe(false);
+  expect(harness.webViewProps?.allowsLinkPreview).toBe(false);
+  expect(harness.webViewProps?.incognito).toBe(true);
+  const shouldLoad = harness.webViewProps?.onShouldStartLoadWithRequest as (req: {
+    url: string;
+    isTopFrame?: boolean;
+  }) => boolean;
+  expect(shouldLoad({ url: "https://assets.test/render.html", isTopFrame: true })).toBe(true);
+  expect(shouldLoad({ url: "https://assets.test/render.html#section", isTopFrame: true })).toBe(
+    true,
+  );
+  expect(shouldLoad({ url: "https://evil.example/iframe.html", isTopFrame: false })).toBe(false);
+  expect(shouldLoad({ url: "https://assets.test/render.html", isTopFrame: false })).toBe(false);
+  expect(shouldLoad({ url: "https://evil.example/other.html", isTopFrame: true })).toBe(false);
+
   await act(async () => root.unmount());
 });

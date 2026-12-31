@@ -12,7 +12,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
@@ -26,6 +26,7 @@ import {
   THREAD_RESUME_MAX_REPLAY_ENCODED_BYTES,
   THREAD_RESUME_MAX_REPLAY_EVENTS,
 } from "./ThreadStream.ts";
+import { recordSerializedBytes } from "./LiveStreamBudget.ts";
 import { projectDomainEventForWire } from "./WireProjection.ts";
 
 const NOW = DateTime.makeUnsafe("2026-09-08T00:00:00.000Z");
@@ -116,6 +117,21 @@ function timelineProjection(itemCount: number): OrchestrationV2ThreadProjection 
 }
 
 describe("decideThreadResume", () => {
+  it("sums precomputed encodedBytes in threadReplayEncodedBytes without JSON.stringify", () => {
+    const first = { kind: "event" as const, sequence: 1, payload: "a" };
+    const second = { kind: "event" as const, sequence: 2, payload: "b" };
+    recordSerializedBytes(first, 120);
+    recordSerializedBytes(second, 230);
+
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    try {
+      expect(threadReplayEncodedBytes([first, second])).toBe(350);
+      expect(stringifySpy).not.toHaveBeenCalled();
+    } finally {
+      stringifySpy.mockRestore();
+    }
+  });
+
   it("replays when the event count is within the bound", () => {
     expect(
       decideThreadResume({

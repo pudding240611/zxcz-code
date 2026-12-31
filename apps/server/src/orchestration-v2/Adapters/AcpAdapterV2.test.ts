@@ -2799,7 +2799,7 @@ describe("AcpAdapterV2", () => {
         action: "accept",
         content: {
           question_1: "other",
-          question_1_other: `Plain text\n\nAttached image "shot.png": ${JSON.stringify(NodePath.join(directory, "droid-shot.png"))}\nAttached file "spec.txt": ${JSON.stringify(NodePath.join(directory, "droid-spec.txt"))}`,
+          question_1_other: `Plain text\n\nAttached image "image-01.png": ${JSON.stringify(NodePath.join(directory, "droid-shot.png"))}\nAttached file "file-02.txt": ${JSON.stringify(NodePath.join(directory, "droid-spec.txt"))}`,
           question_2: "other",
           question_2_other: "option_1\n\nAttached notes: keep this custom text",
         },

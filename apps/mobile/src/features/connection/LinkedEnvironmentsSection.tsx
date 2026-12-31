@@ -113,7 +113,7 @@ export function LinkedEnvironmentsSection(props: {
               className="flex-row items-center justify-between gap-3 p-4"
             >
               <View className="min-w-0 flex-1 gap-0.5">
-                <Text className="text-base font-t3-bold text-foreground">{link.label}</Text>
+                <Text className="text-base font-zxcz-bold text-foreground">{link.label}</Text>
                 <Text
                   className={
                     health.kind === "reachable" && health.expiresInDays === null

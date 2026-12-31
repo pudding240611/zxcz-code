@@ -2600,7 +2600,7 @@ it("highlights EPUB narration cues during playback and pauses on chapter change"
   const activePhrase = () =>
     screen.container
       .querySelector("iframe")
-      ?.contentDocument?.querySelector(".t3-epub-narration-active")?.id;
+      ?.contentDocument?.querySelector(".zxcz-epub-narration-active")?.id;
   await read.click();
   await vi.waitFor(() => expect(activePhrase()).toBe("first"));
   player.currentTime = 4.1;

@@ -143,6 +143,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly safe?: boolean;
     readonly rememberedRuntimeModes?: ReadonlyArray<RuntimeMode>;
     readonly usage?: Parameters<typeof makeAntigravityProvider>[1]["usage"];
+    readonly readAccountEmail?: Effect.Effect<string | undefined>;
   } = {},
 ) {
   const savedRuntimeModes = yield* Ref.make<ReadonlyArray<ReadonlyArray<RuntimeMode>>>([]);
@@ -159,6 +160,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
       stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
       ...(options.auth ? { auth: options.auth } : {}),
       ...(options.usage ? { usage: options.usage } : {}),
+      ...(options.readAccountEmail ? { readAccountEmail: options.readAccountEmail } : {}),
       ...(options.rememberedRuntimeModes
         ? { rememberedRuntimeModes: options.rememberedRuntimeModes }
         : {}),
@@ -1286,6 +1288,79 @@ it.layer(layerTest)("Antigravity usage auth-expiry closed loop", (it) => {
         expect(stillIncompatible.status).toBe("error");
         expect(stillIncompatible.message).toBe("Update Antigravity to 1.5.22 or newer.");
         expect(stillIncompatible.usageLimits).toBeUndefined();
+      }),
+  );
+
+  it.effect(
+    "surfaces OAuth account email across probes, sessions, expiry, switches, and sign-out",
+    () =>
+      Effect.gen(function* () {
+        const emailRef = yield* Ref.make<string | undefined>("alice@gmail.com");
+        const usageRef = yield* SubscriptionRef.make<
+          Pick<ServerProvider, "usageLimits" | "quotaDiagnostics"> | undefined
+        >(undefined);
+        const usage = {
+          get: SubscriptionRef.get(usageRef),
+          changes: SubscriptionRef.changes(usageRef),
+          refresh: () => Effect.void,
+          clear: SubscriptionRef.set(usageRef, undefined),
+        };
+        const harness = yield* makeHarness({
+          auth: { type: "oauth-personal", label: "Google account" },
+          usage,
+          readAccountEmail: Ref.get(emailRef),
+        });
+        yield* harness.initialize;
+
+        const probed = yield* harness.provider.snapshot.getSnapshot;
+        expect(probed.auth).toMatchObject({
+          status: "unknown",
+          type: "oauth-personal",
+          email: "alice@gmail.com",
+        });
+
+        yield* harness.provider.onSessionStarted(started, "/workspace");
+        const active = yield* harness.provider.snapshot.getSnapshot;
+        expect(active.auth).toMatchObject({
+          status: "authenticated",
+          type: "oauth-personal",
+          label: "Google account",
+          email: "alice@gmail.com",
+        });
+        const firstProfileId = active.auth.profileId;
+        expect(firstProfileId).toBeTruthy();
+
+        // Expiry preserves the account email so the user sees which Google account needs re-auth.
+        const waitExpired = yield* harness.nextPublish(
+          (snapshot) => snapshot.status === "error" && snapshot.auth.status === "unauthenticated",
+        );
+        yield* SubscriptionRef.set(usageRef, {
+          usageLimits: {
+            checkedAt: "2026-12-28T00:09:00.000Z",
+            windows: [],
+            unavailable: {
+              reason: "probeFailed",
+              message:
+                "Antigravity authentication expired or was revoked. Re-authenticate to refresh credentials.",
+            },
+          },
+        });
+        yield* waitExpired;
+        expect((yield* harness.provider.snapshot.getSnapshot).auth.email).toBe("alice@gmail.com");
+
+        // Switching to a different account updates the email and rotates profileId.
+        yield* Ref.set(emailRef, "bob@gmail.com");
+        yield* harness.provider.onSessionStarted(started, "/workspace");
+        const switched = yield* harness.provider.snapshot.getSnapshot;
+        expect(switched.auth.email).toBe("bob@gmail.com");
+        expect(switched.auth.profileId).not.toBe(firstProfileId);
+
+        // Explicit sign-out clears the email and subsequent probes do not resurrect it.
+        yield* harness.provider.onSignedOut;
+        expect((yield* harness.provider.snapshot.getSnapshot).auth.email).toBeUndefined();
+        const refreshedSignedOut = yield* harness.provider.snapshot.refresh;
+        expect(refreshedSignedOut.auth.status).toBe("unauthenticated");
+        expect(refreshedSignedOut.auth.email).toBeUndefined();
       }),
   );
 });

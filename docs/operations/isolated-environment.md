@@ -1,6 +1,6 @@
 # 隔离环境部署
 
-> **提示：** 若目标是**无 AI 账号的远端 Mac / VPS 直接开发**，请优先使用 [A+ 远程工作区架构](../REMOTE_WORKSPACES_A_PLUS.md)（仅在远端容器运行支持 `X-Zxcz-MCP-*` 协议头的匹配 [`zxcz-runner`](https://github.com/pudding240611/zxcz-runner)，并与主控工作台四节点同步升级，AI CLI 集中在主控工作台）。本文档仅适用于需要独立运行完整 `zxcz` 服务端的隔离环境。
+> **提示：** 若目标是**无 AI 账号的远端隔离工作区开发**，请优先使用 [A+ 远程工作区架构](../REMOTE_WORKSPACES_A_PLUS.md)（仅在隔离容器或虚拟机中运行支持 `X-Zxcz-MCP-*` 协议头的匹配 [`zxcz-runner`](https://github.com/pudding240611/zxcz-runner)，并与控制中枢同步版本升级，AI CLI 集中在控制中枢）。本文档仅适用于需要独立运行完整 `zxcz` 服务端的隔离环境。
 
 模板用于运行独立隔离实例：在 Linux 容器内启动 `zxcz serve`，只挂载一个授权检出和一个独立状态卷。源码模式从固定提交构建 Linux x64 或 ARM64 CLI；预编译模式使用同一版本的已校验发布归档。
 
@@ -28,7 +28,7 @@
    bash verify-isolation.sh "$PROJECT_DIR"
    ```
 
-   若宿主机内存较小（例如 2 GiB 无 Swap 的 VPS），可改用校验固定 SHA-256 摘要的 `Dockerfile.release` 直接安装 GitHub Release 归档，跳过源码全量编译：
+   若宿主机内存较小（例如 2 GiB 无 Swap 的小内存主机），可改用校验固定 SHA-256 摘要的 `Dockerfile.release` 直接安装 GitHub Release 归档，跳过源码全量编译：
 
    ```sh
    # 基本模式首次启动或全栈启动
@@ -52,7 +52,7 @@ docker compose exec server zxcz auth pairing create --ttl 5m --base-url "$PAIR_B
 
 - **本机或有 SSH 的 Mac：** 本机使用已发布端口的 loopback URL。远程 Mac 可用普通 SSH 到宿主机的本地端口转发，再使用 Mac 的 loopback URL。不要使用可能在宿主机另启服务的桌面 SSH 安装流程。
 - **Mac 或 iOS 经 HTTPS 直连：** 设备加入同一 tailnet，启用 MagicDNS 和 HTTPS。在**宿主机**设置 `HOST_PORT` 为已发布端口，按 [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) 执行 `tailscale serve --bg "http://localhost:$HOST_PORT"`。只通过 tailnet 策略授权所需设备，不用 Funnel。以输出的 HTTPS 地址为 `PAIR_BASE`；原生客户端在 **Settings → Environments → Add environment** 填此地址和一次性 `Token`，浏览器使用 `Pair URL`。每台设备签发一个新 token；不要分享可能包含临时配对信息的容器日志。
-- **接入控制中枢（Peer Link）：** 若要由常驻 VPS 中枢跨机委派任务到此隔离环境，在两边开启 **Settings → Labs → Linked environments**，先让中枢通过 tailnet HTTPS（`tailscale serve`）可达此环境，再在隔离环境签发 Peer Link 配对码并在中枢完成链接。高敏环境只授所需最小权限，不要开 `full-access` Peer Link。
+- **接入控制中枢（Peer Link）：** 若要由常驻控制中枢跨机委派任务到此隔离环境，在两边开启 **Settings → Labs → Linked environments**，先让中枢通过 tailnet HTTPS（`tailscale serve`）可达此环境，再在隔离环境签发 Peer Link 配对码并在中枢完成链接。高敏环境只授所需最小权限，不要开 `full-access` Peer Link。
 
 ## 在环境内登录 Provider
 

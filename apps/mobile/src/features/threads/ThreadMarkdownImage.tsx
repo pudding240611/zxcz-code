@@ -41,10 +41,26 @@ class SvgLoadError extends Schema.TaggedError<SvgLoadError>()("SvgLoadError", {
   cause: Schema.Defect(),
 }) {}
 
+/** Returns true for external remote http(s) or protocol-relative URLs that would leak IP on auto-fetch. */
+export function isExternalRemoteMediaUri(uri: string | null | undefined): boolean {
+  if (!uri) return false;
+  return /^(?:https?:)?\/\//i.test(uri.trim());
+}
+
+function externalMediaHost(uri: string): string {
+  const normalized = uri.trim().startsWith("//") ? `https:${uri.trim()}` : uri.trim();
+  try {
+    return new URL(normalized).hostname;
+  } catch {
+    return "";
+  }
+}
+
 async function readSvgXml(
   uri: string,
   environmentId: EnvironmentId | null,
   signal: AbortSignal,
+  allowExternal = false,
 ): Promise<string> {
   if (uri.startsWith("data:image/svg+xml")) {
     const comma = uri.indexOf(",");
@@ -55,6 +71,9 @@ async function readSvgXml(
           Uint8Array.from(atob(content), (character) => character.charCodeAt(0)),
         )
       : content;
+  }
+  if (isExternalRemoteMediaUri(uri) && environmentId === null && !allowExternal) {
+    throw new Error("External SVG requires explicit approval");
   }
   // expo/fetch, not the runtime HttpClient: it is the one that reads file:// URIs.
   const headers = sameOriginHeadersForEnvironmentUrl(environmentId, uri);
@@ -80,14 +99,18 @@ const parsedSvgDocumentAtom = Atom.family((_key: string) =>
 );
 
 const svgDocumentAtom = Atom.family((key: string) => {
-  const [environmentId, uri] = JSON.parse(key) as [EnvironmentId | null, string];
+  const [environmentId, uri, allowExternal] = JSON.parse(key) as [
+    EnvironmentId | null,
+    string,
+    boolean,
+  ];
   return Atom.make((get) => {
     const parsed = parsedSvgDocumentAtom(key);
     const cached = get(parsed);
     if (cached !== null) return Effect.succeed(cached);
     return Effect.tryPromise({
       try: async (signal): Promise<SvgDocument> => {
-        const xml = await readSvgXml(uri, environmentId, signal);
+        const xml = await readSvgXml(uri, environmentId, signal, allowExternal);
         signal.throwIfAborted();
         const ast = parse(xml);
         if (!ast) throw new Error("SVG has no root element");
@@ -121,13 +144,23 @@ export function ThreadMarkdownImageView(props: {
   const mediaActions = useMediaActions(props.actionsSource);
   const contextWidth = useContext(MarkdownImageAvailableWidthContext);
   const [measuredWidth, setMeasuredWidth] = useState(0);
+  const [approvedExternalUri, setApprovedExternalUri] = useState<string | null>(null);
   const availableWidth =
     measuredWidth > 0 && contextWidth > 0
       ? Math.min(contextWidth, measuredWidth)
       : contextWidth || measuredWidth;
+  const isUntrustedExternalUri =
+    props.uri !== null && props.environmentId == null && isExternalRemoteMediaUri(props.uri);
+  const gatedExternal = isUntrustedExternalUri && approvedExternalUri !== props.uri;
   const svg = useAtomValue(
-    props.format === "svg" && props.uri !== null
-      ? svgDocumentAtom(JSON.stringify([props.environmentId ?? null, props.uri]))
+    props.format === "svg" && props.uri !== null && !gatedExternal
+      ? svgDocumentAtom(
+          JSON.stringify([
+            props.environmentId ?? null,
+            props.uri,
+            isUntrustedExternalUri && approvedExternalUri === props.uri,
+          ]),
+        )
       : noSvgDocumentAtom,
   );
   const svgDocument = AsyncResult.isSuccess(svg) ? svg.value : null;
@@ -156,12 +189,29 @@ export function ThreadMarkdownImageView(props: {
     availableWidth > 0 ? Math.min(availableWidth, MARKDOWN_IMAGE_MAX_WIDTH) : "100%";
   const frameStyle: ViewStyle = displaySize ?? { width: placeholderWidth, aspectRatio: 16 / 9 };
 
+  const externalHost = gatedExternal && props.uri !== null ? externalMediaHost(props.uri) : "";
+  const externalGateLabel = externalHost
+    ? gt("Load external image from {host}", { host: externalHost })
+    : gt("Load external image");
+
   return (
     <View
       onLayout={(event) => setMeasuredWidth(event.nativeEvent.layout.width)}
       style={{ alignSelf: "stretch", gap: 6 }}
     >
-      {props.uri === null || failed ? (
+      {gatedExternal && props.uri !== null ? (
+        <MediaActionsMenu media={mediaActions}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={externalGateLabel}
+            onPress={() => setApprovedExternalUri(props.uri)}
+            className="items-center justify-center rounded-[10px] bg-md-code-bg px-3 py-4"
+            style={{ width: placeholderWidth }}
+          >
+            <Text className="text-center text-xs text-foreground-muted">{externalGateLabel}</Text>
+          </Pressable>
+        </MediaActionsMenu>
+      ) : props.uri === null || failed ? (
         <MediaActionsMenu media={mediaActions}>
           <Pressable
             accessibilityRole="imagebutton"

@@ -2,6 +2,12 @@ import Foundation
 #if canImport(AppKit)
 import AppKit
 #endif
+#if canImport(ImageIO)
+import ImageIO
+#endif
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 struct AttachmentImportFailure: Error, Equatable, Sendable {
     let name: String
@@ -71,6 +77,9 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         case "jpg", "jpeg": return "image/jpeg"
         case "webp": return "image/webp"
         case "gif": return "image/gif"
+        case "heic": return "image/heic"
+        case "heif": return "image/heif"
+        case "tif", "tiff": return "image/tiff"
         default: return nil
         }
     }
@@ -101,6 +110,240 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         url.isFileURL && mimeType(forExtension: url.pathExtension) != nil
     }
 
+    /// Generates a neutral upload filename (e.g. `image-01.png`, `file-01.pdf`) so local names never leave the device.
+    static func neutralUploadFileName(
+        kind: Kind,
+        mimeType: String,
+        originalName: String,
+        index: Int
+    ) -> String {
+        let ordinal = String(format: "%02d", max(1, index))
+        switch kind {
+        case .image:
+            let ext = imageExtension(forMimeType: mimeType)
+                ?? safeLowercaseAsciiExtension(from: originalName)
+                ?? "png"
+            return "image-\(ordinal).\(ext)"
+        case .file:
+            if let ext = safeLowercaseAsciiExtension(from: originalName) {
+                return "file-\(ordinal).\(ext)"
+            }
+            return "file-\(ordinal)"
+        }
+    }
+
+    private static func imageExtension(forMimeType mimeType: String) -> String? {
+        let base = mimeType.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        switch base {
+        case "image/png": return "png"
+        case "image/jpeg", "image/jpg": return "jpg"
+        case "image/webp": return "webp"
+        case "image/gif": return "gif"
+        default: return nil
+        }
+    }
+
+    private static func safeLowercaseAsciiExtension(from name: String) -> String? {
+        let ext = (name as NSString).pathExtension.lowercased()
+        guard !ext.isEmpty, ext.count <= 10 else { return nil }
+        guard ext.unicodeScalars.allSatisfy({ scalar in
+            (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                || (scalar.value >= 0x30 && scalar.value <= 0x39)
+        }) else {
+            return nil
+        }
+        return ext
+    }
+
+    #if canImport(ImageIO) && canImport(CoreGraphics)
+    private static let maxSanitizedPixelEdge = 8192
+
+    /// Re-exports image bytes through CGImageSourceCreateThumbnailAtIndex(withTransform) -> sRGB CGContext -> CGImageDestination
+    /// to strip all EXIF/GPS/TIFF/IPTC/XMP/ICC/HDRGainMap auxiliary data and bake orientation without using
+    /// CGImageDestinationCopyImageSource (avoiding Apple FB13285956 crashes).
+    static func sanitizeImageData(
+        _ data: Data,
+        mimeType: String,
+        maxBytes: Int = PendingImageAttachment.maxBytes
+    ) -> (data: Data, mimeType: String)? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return nil
+        }
+        let frameCount = CGImageSourceGetCount(source)
+        guard frameCount > 0 else { return nil }
+
+        let normalizedMime = mimeType.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? "image/png"
+
+        if normalizedMime == "image/gif", frameCount > 1 {
+            guard let sanitizedGif = reexportAnimatedGif(source: source, frameCount: frameCount) else {
+                return nil
+            }
+            return (sanitizedGif, "image/gif")
+        }
+
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let pixelWidth = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let pixelHeight = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let maxSourceEdge = max(pixelWidth, pixelHeight)
+
+        var thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if maxSourceEdge > 0 {
+            thumbnailOptions[kCGImageSourceThumbnailMaxPixelSize] = min(maxSourceEdge, maxSanitizedPixelEdge)
+        }
+        guard let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+            return nil
+        }
+
+        let isHeif = normalizedMime == "image/heic" || normalizedMime == "image/heif"
+        let isJpeg = normalizedMime == "image/jpeg" || normalizedMime == "image/jpg" || isHeif
+
+        guard let srgbImage = redrawIntoSRGB(decoded, opaqueWhiteMatte: isJpeg) else {
+            return nil
+        }
+
+        let shouldCompress = data.count > imageCompressionThresholdBytes
+        if isJpeg {
+            let qualities: [Double] = shouldCompress ? [0.82, 0.68, 0.52] : [0.90, 0.78, 0.64]
+            var fallback: Data?
+            for quality in qualities {
+                if let encoded = encodeCGImage(srgbImage, uti: "public.jpeg", quality: quality) {
+                    if encoded.count <= maxBytes {
+                        return (encoded, "image/jpeg")
+                    }
+                    fallback = encoded
+                }
+            }
+            return fallback.map { ($0, "image/jpeg") }
+        }
+
+        if normalizedMime == "image/gif" {
+            guard let encoded = encodeCGImage(srgbImage, uti: "com.compuserve.gif", quality: nil) else {
+                return nil
+            }
+            return (encoded, "image/gif")
+        }
+
+        if normalizedMime == "image/webp" {
+            if let encoded = encodeCGImage(srgbImage, uti: "org.webmproject.webp", quality: 0.90),
+               encoded.count <= maxBytes {
+                return (encoded, "image/webp")
+            }
+            // Fall through to clean PNG/JPEG export when WebP encoding is unavailable on this host.
+        }
+
+        if let png = encodeCGImage(srgbImage, uti: "public.png", quality: nil) {
+            if png.count <= imageCompressionThresholdBytes {
+                return (png, "image/png")
+            }
+            let opaqueForJpeg = redrawIntoSRGB(decoded, opaqueWhiteMatte: true) ?? srgbImage
+            for quality in [0.82, 0.68, 0.52] {
+                if let jpeg = encodeCGImage(opaqueForJpeg, uti: "public.jpeg", quality: quality),
+                   jpeg.count < png.count && jpeg.count <= maxBytes {
+                    return (jpeg, "image/jpeg")
+                }
+            }
+            return (png, "image/png")
+        }
+        return nil
+    }
+
+    private static func reexportAnimatedGif(source: CGImageSource, frameCount: Int) -> Data? {
+        let outData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            outData,
+            "com.compuserve.gif" as CFString,
+            frameCount,
+            nil
+        ) else {
+            return nil
+        }
+        if let containerProps = CGImageSourceCopyProperties(source, nil) as? [CFString: Any],
+           let gifDict = containerProps[kCGImagePropertyGIFDictionary] as? [CFString: Any],
+           let loopCount = gifDict[kCGImagePropertyGIFLoopCount] {
+            let safeContainer: [CFString: Any] = [
+                kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: loopCount]
+            ]
+            CGImageDestinationSetProperties(dest, safeContainer as CFDictionary)
+        }
+        for idx in 0..<frameCount {
+            guard let frame = CGImageSourceCreateImageAtIndex(source, idx, nil),
+                  let srgbFrame = redrawIntoSRGB(frame, opaqueWhiteMatte: false) else {
+                return nil
+            }
+            var safeGif: [CFString: Any] = [:]
+            if let frameProps = CGImageSourceCopyPropertiesAtIndex(source, idx, nil) as? [CFString: Any],
+               let gifDict = frameProps[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
+                if let delay = gifDict[kCGImagePropertyGIFUnclampedDelayTime] {
+                    safeGif[kCGImagePropertyGIFUnclampedDelayTime] = delay
+                }
+                if let delay = gifDict[kCGImagePropertyGIFDelayTime] {
+                    safeGif[kCGImagePropertyGIFDelayTime] = delay
+                }
+            }
+            let props: CFDictionary? = safeGif.isEmpty
+                ? nil
+                : ([kCGImagePropertyGIFDictionary: safeGif] as CFDictionary)
+            CGImageDestinationAddImage(dest, srgbFrame, props)
+        }
+        guard CGImageDestinationFinalize(dest), outData.length > 0 else {
+            return nil
+        }
+        return outData as Data
+    }
+
+    private static func encodeCGImage(_ image: CGImage, uti: String, quality: Double?) -> Data? {
+        let outData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(outData, uti as CFString, 1, nil) else {
+            return nil
+        }
+        let options: CFDictionary? = quality.map {
+            [kCGImageDestinationLossyCompressionQuality: $0] as CFDictionary
+        }
+        CGImageDestinationAddImage(dest, image, options)
+        guard CGImageDestinationFinalize(dest), outData.length > 0 else {
+            return nil
+        }
+        return outData as Data
+    }
+
+    /// Redraws decoded pixels into a clean 8-bit sRGB bitmap context, stripping wide-gamut/monitor ICC profiles
+    /// and ensuring no source metadata or auxiliary gain maps can survive.
+    private static func redrawIntoSRGB(_ image: CGImage, opaqueWhiteMatte: Bool) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let alphaInfo: CGImageAlphaInfo = opaqueWhiteMatte ? .noneSkipLast : .premultipliedLast
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: srgb,
+            bitmapInfo: alphaInfo.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        if opaqueWhiteMatte {
+            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            ctx.fill(rect)
+        }
+        ctx.draw(image, in: rect)
+        return ctx.makeImage()
+    }
+    #endif
+
     private struct PersistAttachmentsRequest: Encodable {
         struct Item: Encodable {
             let id: String
@@ -120,19 +363,34 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         messageId: String,
         images: [PendingImageAttachment]
     ) throws -> String {
+        let items: [PersistAttachmentsRequest.Item] = images.enumerated().map { idx, img in
+            var finalData = img.data
+            var finalMime = img.mimeType
+            #if canImport(ImageIO) && canImport(CoreGraphics)
+            if let sanitized = sanitizeImageData(img.data, mimeType: img.mimeType, maxBytes: PendingImageAttachment.maxBytes) {
+                finalData = sanitized.data
+                finalMime = sanitized.mimeType
+            }
+            #endif
+            let neutralName = neutralUploadFileName(
+                kind: .image,
+                mimeType: finalMime,
+                originalName: img.name,
+                index: idx + 1
+            )
+            return .init(
+                id: img.id,
+                type: "image",
+                name: neutralName,
+                mimeType: finalMime,
+                sizeBytes: finalData.count,
+                dataUrl: "data:\(finalMime);base64,\(finalData.base64EncodedString())"
+            )
+        }
         let payload = PersistAttachmentsRequest(
             threadId: threadId,
             messageId: messageId,
-            attachments: images.map {
-                .init(
-                    id: $0.id,
-                    type: "image",
-                    name: $0.name,
-                    mimeType: $0.mimeType,
-                    sizeBytes: $0.sizeBytes,
-                    dataUrl: $0.dataUrl
-                )
-            }
+            attachments: items
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
@@ -185,7 +443,7 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
         guard url.isFileURL,
               let mime = mimeType(forExtension: url.pathExtension) else {
-            return .failure(.init(name: name, reason: "unsupported image format (use PNG, JPEG, WebP, or GIF)"))
+            return .failure(.init(name: name, reason: "unsupported image format (use PNG, JPEG, WebP, GIF, HEIC, HEIF, or TIFF)"))
         }
         if let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) {
             if values.isRegularFile == false {
@@ -213,12 +471,24 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         if data.count > maxBytes {
             return .failure(.init(name: name, reason: "exceeds the \(limitLabel(for: maxBytes)) limit"))
         }
+        var finalData = data
+        var finalMime = mime
+        #if canImport(ImageIO) && canImport(CoreGraphics)
+        guard let sanitized = sanitizeImageData(data, mimeType: mime, maxBytes: maxBytes) else {
+            return .failure(.init(name: name, reason: "could not be read as a valid image"))
+        }
+        finalData = sanitized.data
+        finalMime = sanitized.mimeType
+        #endif
+        if finalData.count > maxBytes {
+            return .failure(.init(name: name, reason: "exceeds the \(limitLabel(for: maxBytes)) limit"))
+        }
         let cleanId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         return .success(PendingImageAttachment(
             id: "img_\(cleanId)",
             name: name,
-            mimeType: mime,
-            data: data
+            mimeType: finalMime,
+            data: finalData
         ))
     }
 
@@ -291,13 +561,12 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         if isImg {
             var finalData = rawData
             var finalMime = mimeType(forExtension: url.pathExtension) ?? "image/png"
-            #if canImport(AppKit)
-            if finalData.count > imageCompressionThresholdBytes,
-               (finalMime == "image/png" || finalMime == "image/jpeg"),
-               let compressed = compressImageData(finalData, maxBytes: limit) {
-                finalData = compressed.data
-                finalMime = compressed.mimeType
+            #if canImport(ImageIO) && canImport(CoreGraphics)
+            guard let sanitized = sanitizeImageData(finalData, mimeType: finalMime, maxBytes: limit) else {
+                return .failure(.init(name: name, reason: "could not be read as a valid image"))
             }
+            finalData = sanitized.data
+            finalMime = sanitized.mimeType
             #endif
             guard finalData.count <= limit else {
                 return .failure(.init(name: name, reason: "exceeds the \(limitLabel(for: limit)) limit"))
@@ -340,21 +609,6 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         }.value
     }
 
-    #if canImport(AppKit)
-    private static func compressImageData(_ data: Data, maxBytes: Int) -> (data: Data, mimeType: String)? {
-        guard let rep = NSBitmapImageRep(data: data) else { return nil }
-        for quality in [0.82, 0.68, 0.52] {
-            if let jpeg = rep.representation(
-                using: .jpeg,
-                properties: [.compressionFactor: NSNumber(value: quality)]
-            ), jpeg.count < data.count && jpeg.count <= maxBytes {
-                return (jpeg, "image/jpeg")
-            }
-        }
-        return nil
-    }
-    #endif
-
     static func loadFromFileURLs(
         _ urls: [URL],
         maxBytes: Int = PendingImageAttachment.maxBytes
@@ -385,6 +639,23 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         _ tiff: Data,
         maxBytes: Int
     ) -> Result<PendingImageAttachment, AttachmentImportFailure> {
+        #if canImport(ImageIO) && canImport(CoreGraphics)
+        guard let sanitized = sanitizeImageData(tiff, mimeType: "image/png", maxBytes: maxBytes),
+              !sanitized.data.isEmpty else {
+            return .failure(.init(name: "pasted image", reason: "could not be converted to PNG"))
+        }
+        guard sanitized.data.count <= maxBytes else {
+            return .failure(.init(name: "pasted image", reason: "exceeds the \(limitLabel(for: maxBytes)) limit"))
+        }
+        let cleanId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let ext = imageExtension(forMimeType: sanitized.mimeType) ?? "png"
+        return .success(PendingImageAttachment(
+            id: "img_\(cleanId)",
+            name: "image-01.\(ext)",
+            mimeType: sanitized.mimeType,
+            data: sanitized.data
+        ))
+        #else
         guard let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:]),
               !png.isEmpty else {
@@ -396,10 +667,11 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         let cleanId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         return .success(PendingImageAttachment(
             id: "img_\(cleanId)",
-            name: "pasted-\(cleanId.prefix(6)).png",
+            name: "image-01.png",
             mimeType: "image/png",
             data: png
         ))
+        #endif
     }
     #endif
 }

@@ -1,6 +1,6 @@
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
-import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
+import type { ComposerTextPaste } from "../../native/ZxczComposerEditor.types";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
@@ -18,7 +18,7 @@ import {
   type EnvironmentId,
   type MessageId,
   type ModelSelection,
-  type ServerConfig as T3ServerConfig,
+  type ServerConfig,
   type UsageLimitsReport,
 } from "@t3tools/contracts";
 import {
@@ -157,7 +157,7 @@ export interface ThreadComposerProps {
   /** Arms a fresh session for the next message; absent where `/clear` is unavailable. */
   readonly onFreshSession?: () => void;
   readonly offersSideChat?: boolean;
-  readonly serverConfig: T3ServerConfig | null;
+  readonly serverConfig: ServerConfig | null;
   readonly queueCount: number;
   readonly activeThreadBusy: boolean;
   /** Sending declines a pending approval and redirects the agent, so `/side` is plain text. */
@@ -1040,7 +1040,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   ))}
                   {stripAttachments.length > compactAttachmentLimit ? (
                     <View className="size-[30px] items-center justify-center rounded-lg bg-subtle-strong">
-                      <Text className="text-foreground-muted text-2xs font-t3-bold">
+                      <Text className="text-foreground-muted text-2xs font-zxcz-bold">
                         +{stripAttachments.length - compactAttachmentLimit}
                       </Text>
                     </View>

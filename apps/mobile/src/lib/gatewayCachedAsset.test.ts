@@ -44,6 +44,10 @@ vi.mock("expo-file-system", () => {
       mocks.directories.add(this.uri);
     }
 
+    delete(): void {
+      mocks.directories.delete(this.uri);
+    }
+
     list(): Array<File> {
       const prefix = `${this.uri}/`;
       return [...mocks.files.keys()]
@@ -97,10 +101,13 @@ import {
   __resetGatewayAssetCacheForTest,
   downloadGatewayAssetToLocalUri,
   GATEWAY_CACHE_MAX_AGE_MS,
+  GATEWAY_CACHE_MAX_ASSETS,
+  GATEWAY_CACHE_MAX_BYTES,
   sweepGatewayAssetCache,
 } from "./gatewayCachedAsset";
 
-const CACHE_DIR = "file:///cache/t3-gateway-assets";
+const CACHE_DIR = "file:///cache/zxcz-gateway-assets";
+const LEGACY_CACHE_DIR = "file:///cache/t3-gateway-assets";
 const ENV_ID = EnvironmentId.make("env-gateway");
 
 function fnv1a32(input: string): number {
@@ -161,8 +168,8 @@ describe("gatewayCachedAsset", () => {
     });
 
     expect(uriA).not.toBe(uriB);
-    expect(uriA).toMatch(/^file:\/\/\/cache\/t3-gateway-assets\/gw-[0-9a-f]{64}\.png$/);
-    expect(uriB).toMatch(/^file:\/\/\/cache\/t3-gateway-assets\/gw-[0-9a-f]{64}\.png$/);
+    expect(uriA).toMatch(/^file:\/\/\/cache\/zxcz-gateway-assets\/gw-[0-9a-f]{64}\.png$/);
+    expect(uriB).toMatch(/^file:\/\/\/cache\/zxcz-gateway-assets\/gw-[0-9a-f]{64}\.png$/);
     expect(Buffer.from(mocks.files.get(uriA)!.bytes).toString()).toBe("first-bytes");
     expect(Buffer.from(mocks.files.get(uriB)!.bytes).toString()).toBe("second-bytes");
   });
@@ -192,6 +199,95 @@ describe("gatewayCachedAsset", () => {
     expect(mocks.files.has(`${CACHE_DIR}/gw-old-large.png`)).toBe(false);
     expect(mocks.files.has(`${CACHE_DIR}/gw-mid-large.png`)).toBe(true);
     expect(mocks.files.has(`${CACHE_DIR}/gw-fresh.png`)).toBe(true);
+  });
+
+  it("evicts unexpired legacy and new gateway assets from a single combined capacity pool", async () => {
+    mocks.directories.add(LEGACY_CACHE_DIR);
+    mocks.directories.add(CACHE_DIR);
+
+    // Unexpired files split across legacy and new directories: total 4 files, 1200 bytes.
+    mocks.files.set(`${LEGACY_CACHE_DIR}/gw-legacy-oldest.png`, {
+      bytes: new Uint8Array(300),
+      lastModified: mocks.now - 40_000,
+    });
+    mocks.files.set(`${CACHE_DIR}/gw-new-second.png`, {
+      bytes: new Uint8Array(300),
+      lastModified: mocks.now - 30_000,
+    });
+    mocks.files.set(`${LEGACY_CACHE_DIR}/gw-legacy-third.png`, {
+      bytes: new Uint8Array(300),
+      lastModified: mocks.now - 20_000,
+    });
+    mocks.files.set(`${CACHE_DIR}/gw-new-newest.png`, {
+      bytes: new Uint8Array(300),
+      lastModified: mocks.now - 10_000,
+    });
+
+    // Combined byte budget (700) forces oldest-first eviction across both directories.
+    await sweepGatewayAssetCache({ nowMs: mocks.now, maxBytes: 700, maxCount: 10 });
+
+    expect(mocks.files.has(`${LEGACY_CACHE_DIR}/gw-legacy-oldest.png`)).toBe(false);
+    expect(mocks.files.has(`${CACHE_DIR}/gw-new-second.png`)).toBe(false);
+    expect(mocks.files.has(`${LEGACY_CACHE_DIR}/gw-legacy-third.png`)).toBe(true);
+    expect(mocks.files.has(`${CACHE_DIR}/gw-new-newest.png`)).toBe(true);
+    expect(mocks.directories.has(LEGACY_CACHE_DIR)).toBe(true);
+
+    // Tightening combined file count budget to 1 evicts the remaining legacy file and removes the empty legacy directory.
+    await sweepGatewayAssetCache({ nowMs: mocks.now, maxBytes: 700, maxCount: 1 });
+
+    expect(mocks.files.has(`${LEGACY_CACHE_DIR}/gw-legacy-third.png`)).toBe(false);
+    expect(mocks.files.has(`${CACHE_DIR}/gw-new-newest.png`)).toBe(true);
+    expect(mocks.directories.has(LEGACY_CACHE_DIR)).toBe(false);
+  });
+
+  it("enforces combined capacity limits on legacy assets even before the new cache directory exists", async () => {
+    mocks.directories.add(LEGACY_CACHE_DIR);
+    mocks.files.set(`${LEGACY_CACHE_DIR}/gw-legacy-a.png`, {
+      bytes: new Uint8Array(400),
+      lastModified: mocks.now - 30_000,
+    });
+    mocks.files.set(`${LEGACY_CACHE_DIR}/gw-legacy-b.png`, {
+      bytes: new Uint8Array(400),
+      lastModified: mocks.now - 10_000,
+    });
+
+    await sweepGatewayAssetCache({ nowMs: mocks.now, maxBytes: 500, maxCount: 10 });
+
+    expect(mocks.files.has(`${LEGACY_CACHE_DIR}/gw-legacy-a.png`)).toBe(false);
+    expect(mocks.files.has(`${LEGACY_CACHE_DIR}/gw-legacy-b.png`)).toBe(true);
+  });
+
+  it("retains unexpired within-budget legacy files when setEnvironmentGatewayHeaders triggers stale-version eviction", async () => {
+    mocks.directories.add(LEGACY_CACHE_DIR);
+    mocks.directories.add(CACHE_DIR);
+
+    const freshLegacyUri = `${LEGACY_CACHE_DIR}/gw-legacy-fresh.png`;
+    const expiredLegacyUri = `${LEGACY_CACHE_DIR}/gw-legacy-expired.png`;
+    const staleNewUri = `${CACHE_DIR}/gw-stale-new.png`;
+    mocks.files.set(freshLegacyUri, {
+      bytes: new Uint8Array(200),
+      lastModified: mocks.now - 60_000,
+    });
+    mocks.files.set(expiredLegacyUri, {
+      bytes: new Uint8Array(200),
+      lastModified: mocks.now - GATEWAY_CACHE_MAX_AGE_MS - 1,
+    });
+    mocks.files.set(staleNewUri, {
+      bytes: new Uint8Array(200),
+      lastModified: mocks.now - 30_000,
+    });
+
+    // Initial gateway header registration triggers sweepGatewayAssetCache({ evictStaleVersions: true }).
+    setEnvironmentGatewayHeaders(ENV_ID, {
+      httpBaseUrl: "https://gw.example",
+      gatewayHeaders: { "CF-Access-Client-Id": "id", "CF-Access-Client-Secret": "secret-v1" },
+    });
+    await sweepGatewayAssetCache({ nowMs: mocks.now, evictStaleVersions: true });
+
+    expect(mocks.files.has(freshLegacyUri)).toBe(true);
+    expect(mocks.files.has(expiredLegacyUri)).toBe(false);
+    expect(mocks.files.has(staleNewUri)).toBe(false);
+    expect(mocks.directories.has(LEGACY_CACHE_DIR)).toBe(true);
   });
 
   it("sweeps stale cached files on gateway header rotation while protecting active downloads", async () => {
@@ -252,5 +348,70 @@ describe("gatewayCachedAsset", () => {
     const resolvedActiveUri = await inFlightPromise;
     expect(resolvedActiveUri).toBe(activeUri);
     expect(Buffer.from(mocks.files.get(activeUri)!.bytes).toString()).toBe("in-flight-v1");
+  });
+
+  it("enforces combined file-count limit across legacy and new directories immediately after a normal download", async () => {
+    mocks.directories.add(LEGACY_CACHE_DIR);
+    for (let index = 0; index < GATEWAY_CACHE_MAX_ASSETS; index += 1) {
+      mocks.files.set(`${LEGACY_CACHE_DIR}/gw-legacy-${index}.png`, {
+        bytes: new Uint8Array(64),
+        lastModified: mocks.now - (GATEWAY_CACHE_MAX_ASSETS - index) * 1_000,
+      });
+    }
+
+    setEnvironmentGatewayHeaders(ENV_ID, {
+      httpBaseUrl: "https://gw.example",
+      gatewayHeaders: { "CF-Access-Client-Id": "id", "CF-Access-Client-Secret": "secret" },
+    });
+    await sweepGatewayAssetCache({ nowMs: mocks.now, evictStaleVersions: true });
+    expect(mocks.files.size).toBe(GATEWAY_CACHE_MAX_ASSETS);
+
+    mocks.fetch.mockResolvedValueOnce(new Response(new Uint8Array(128), { status: 200 }));
+    const newUri = await downloadGatewayAssetToLocalUri({
+      environmentId: ENV_ID,
+      url: "https://gw.example/assets/fresh-count.png",
+    });
+
+    expect(mocks.files.size).toBe(GATEWAY_CACHE_MAX_ASSETS);
+    expect(mocks.files.has(`${LEGACY_CACHE_DIR}/gw-legacy-0.png`)).toBe(false);
+    expect(mocks.files.has(`${LEGACY_CACHE_DIR}/gw-legacy-1.png`)).toBe(true);
+    expect(mocks.files.has(newUri)).toBe(true);
+  });
+
+  it("enforces combined byte limit across legacy and new directories immediately after a normal download", async () => {
+    mocks.directories.add(LEGACY_CACHE_DIR);
+    const halfLimit = GATEWAY_CACHE_MAX_BYTES / 2;
+    const legacyOldest = `${LEGACY_CACHE_DIR}/gw-legacy-oldest.bin`;
+    const legacyNewer = `${LEGACY_CACHE_DIR}/gw-legacy-newer.bin`;
+    mocks.files.set(legacyOldest, {
+      bytes: new Uint8Array(halfLimit),
+      lastModified: mocks.now - 20_000,
+    });
+    mocks.files.set(legacyNewer, {
+      bytes: new Uint8Array(halfLimit),
+      lastModified: mocks.now - 10_000,
+    });
+
+    setEnvironmentGatewayHeaders(ENV_ID, {
+      httpBaseUrl: "https://gw.example",
+      gatewayHeaders: { "CF-Access-Client-Id": "id", "CF-Access-Client-Secret": "secret" },
+    });
+    await sweepGatewayAssetCache({ nowMs: mocks.now, evictStaleVersions: true });
+    expect(mocks.files.size).toBe(2);
+
+    mocks.fetch.mockResolvedValueOnce(new Response(new Uint8Array(1024), { status: 200 }));
+    const newUri = await downloadGatewayAssetToLocalUri({
+      environmentId: ENV_ID,
+      url: "https://gw.example/assets/fresh-bytes.bin",
+    });
+
+    const totalBytes = [...mocks.files.values()].reduce(
+      (sum, entry) => sum + entry.bytes.byteLength,
+      0,
+    );
+    expect(totalBytes).toBeLessThanOrEqual(GATEWAY_CACHE_MAX_BYTES);
+    expect(mocks.files.has(legacyOldest)).toBe(false);
+    expect(mocks.files.has(legacyNewer)).toBe(true);
+    expect(mocks.files.has(newUri)).toBe(true);
   });
 });

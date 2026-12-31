@@ -43,7 +43,14 @@ export function useMarkdownImageSource(props: {
         workspaceRoot,
         imageEmbed: true,
       });
-      if (media?.access === "direct") return { uri: normalizeNativeMarkdownUrl(media.uri) };
+      if (media?.access === "direct") {
+        const normalized = normalizeNativeMarkdownUrl(media.uri);
+        // Never auto-fetch remote http(s) markdown images in zero-click native rendering.
+        if (/^(?:https?:)?\/\//i.test(normalized.trim())) {
+          throw new Error("External Markdown image requires explicit approval");
+        }
+        return { uri: normalized };
+      }
       if (
         captured ||
         !fileAccess.canReadFiles ||

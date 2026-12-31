@@ -12,7 +12,7 @@ struct PairingSheet: View {
     @State private var cfClientId: String = ""
     @State private var cfClientSecret: String = ""
     @State private var pairingToken: String = ""
-    @State private var deviceLabel: String = Host.current().localizedName ?? "MacBook"
+    @State private var deviceLabel: String = "zxcz Code macOS"
     @State private var useDpop: Bool = true
     @State private var descriptor: FfiServerDescriptor?
     @State private var statusMessage: String?

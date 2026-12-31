@@ -546,7 +546,16 @@ effectIt.effect(
                 params: { name: "read_files", arguments: { paths: ["README.md"] } },
               }),
             );
-            expect(response).toMatchObject({ content: [{ type: "text", text: "ok" }] });
+            expect(response).toMatchObject({
+              content: [
+                {
+                  type: "text",
+                  text: expect.stringMatching(
+                    /^<zxcz_untrusted_data tool="read_files" nonce="[0-9a-f]{16}">ok<\/zxcz_untrusted_data>$/,
+                  ),
+                },
+              ],
+            });
 
             // 3. Second writer on the same remoteProject MUST be rejected while turn is running.
             expect(() =>
@@ -1689,7 +1698,10 @@ effectIt.effect(
                   }),
                 )) as { isError?: boolean; content?: Array<{ text?: string }> };
                 listFilesSucceededDuringTurn =
-                  res.isError !== true && res.content?.[0]?.text === "ok";
+                  res.isError !== true &&
+                  /^<zxcz_untrusted_data tool="list_project_files" nonce="[0-9a-f]{16}">ok<\/zxcz_untrusted_data>$/.test(
+                    res.content?.[0]?.text ?? "",
+                  );
               }
               return {
                 id: providerTurnId,

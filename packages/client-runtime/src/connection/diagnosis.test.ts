@@ -86,7 +86,7 @@ describe("presentConnectionDiagnosis", () => {
         cause: new TypeError("Failed to fetch"),
       }),
     );
-    expect(diagnose(backoff(failure))?.headline).toBe("This device can't reach T3 Connect");
+    expect(diagnose(backoff(failure))?.headline).toBe("This device can't reach zxcz Connect");
     expect(results(backoff(failure))).toEqual([
       "device:ok",
       "relay:failed",
@@ -104,7 +104,7 @@ describe("presentConnectionDiagnosis", () => {
       }),
     );
     const diagnosis = diagnose(backoff(failure));
-    expect(diagnosis?.headline).toBe("T3 Connect returned an error");
+    expect(diagnosis?.headline).toBe("zxcz Connect returned an error");
     expect(diagnosis?.steps.join(" ")).not.toContain("this device");
   });
 
@@ -161,7 +161,7 @@ describe("presentConnectionDiagnosis", () => {
       ),
     );
     expect(diagnosis?.headline).toBe("Mac mini is waiting for someone to approve this device");
-    expect(diagnosis?.steps.join(" ")).toContain("t3 auth connect-device approve K7QM-2XFD");
+    expect(diagnosis?.steps.join(" ")).toContain("zxcz auth connect-device approve K7QM-2XFD");
   });
 
   it("tells a host that refused this device's login to sign in again, not to start zxcz Code", () => {
@@ -196,5 +196,11 @@ describe("presentConnectionDiagnosis", () => {
       relayStatus: { status: "offline", endpointFailure: "tunnel_down", endpointStatus: 530 },
     });
     expect(diagnosis?.facts.map(([label]) => label)).not.toContain("HTTP status");
+  });
+
+  it("labels the relay hop and route fact as zxcz Connect", () => {
+    const diagnosis = diagnose(backoff(unavailable("tunnel_down")));
+    expect(diagnosis?.hops.find((hop) => hop.hop === "relay")?.label).toBe("zxcz Connect");
+    expect(diagnosis?.facts).toContainEqual(["Route", "zxcz Connect"]);
   });
 });

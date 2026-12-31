@@ -285,7 +285,7 @@ import * as RunFinalizationService from "./orchestration-v2/RunFinalizationServi
 import * as ProjectionMaintenance from "./orchestration-v2/ProjectionMaintenance.ts";
 import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
 import * as RemoteDiagnostics from "./workspace/RemoteDiagnostics.ts";
-import * as RetiredWebCodexGuard from "./workspace/RetiredWebCodexGuard.ts";
+import * as RetiredLegacyRunnerGuard from "./workspace/RetiredLegacyRunnerGuard.ts";
 import { makePersistedServerRuntimeState } from "./serverRuntimeState.ts";
 import { closeNonPrivateNetworkConnections, loopbackUrlHostForAddress } from "./startupAccess.ts";
 import * as OrchestrationHttp from "./orchestration-v2/http.ts";
@@ -1062,6 +1062,7 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(ServerHttp.layerApiBodyLimit),
     ),
     ServerHttp.layerOtlpTracesProxyRoute,
+    ServerHttp.layerCanonicalEnvironmentDescriptorRoute,
     ServerHttp.layerDesktopReadinessProofRoute,
     ServerHttp.layerAssetRoute,
     ServerHttp.layerAttachmentUploadRoute,
@@ -1690,7 +1691,7 @@ const layerMakeServer = Layer.unwrap(
       layerRuntimeState.pipe(Layer.provide(layerLauncher)),
       layerTailscaleServe,
       layerCloudDesiredLinkReconcile,
-      Layer.effectDiscard(RetiredWebCodexGuard.cleanupRetiredWebCodexArtifacts()),
+      Layer.effectDiscard(RetiredLegacyRunnerGuard.cleanupRetiredLegacyRunnerArtifacts()),
       HeapSnapshot.layer,
     );
 

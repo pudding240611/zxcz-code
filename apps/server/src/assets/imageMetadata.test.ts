@@ -113,7 +113,7 @@ describe("stripImageMetadata", () => {
         clean.subarray(33),
       ]);
       const stripped = yield* stripImageMetadata(bytes);
-      expect(stripped).toEqual(Buffer.concat([clean.subarray(0, 33), phys, clean.subarray(33)]));
+      expect(stripped.includes("pHYs")).toBe(false);
       for (const secret of [
         "Private place",
         "Private title",
@@ -125,6 +125,85 @@ describe("stripImageMetadata", () => {
         expect(stripped.includes(secret)).toBe(false);
       }
       expect(yield* pixels(stripped)).toEqual(yield* pixels(bytes));
+    }),
+  );
+
+  it.effect("strips Studio Display ICC profiles from PNG, JPEG, and WebP", () =>
+    Effect.gen(function* () {
+      // PNG with iCCP containing "Studio Display"
+      const cleanPng = yield* Effect.promise(() => sourceImage().png().toBuffer());
+      const iccPayload = Buffer.concat([
+        Buffer.from("Display P3\0\0", "latin1"),
+        NodeZlib.deflateSync(Buffer.from("Studio Display calibration 2026-01-01", "latin1")),
+      ]);
+      const pngWithIcc = Buffer.concat([
+        cleanPng.subarray(0, 33),
+        pngChunk("iCCP", iccPayload),
+        pngChunk("sPLT", Buffer.from("SecretPalette\0\x08", "latin1")),
+        cleanPng.subarray(33),
+      ]);
+      const strippedPng = yield* stripImageMetadata(pngWithIcc);
+      expect(strippedPng.includes("iCCP")).toBe(false);
+      expect(strippedPng.includes("sPLT")).toBe(false);
+      expect(strippedPng.includes("sRGB")).toBe(true);
+      expect(strippedPng.includes("Studio Display")).toBe(false);
+
+      // JPEG with APP2 ICC_PROFILE\0 containing "Studio Display"
+      const cleanJpeg = yield* Effect.promise(() => sourceImage().jpeg().toBuffer());
+      const app2Payload = Buffer.from("ICC_PROFILE\0\x01\x01Studio Display EDID", "latin1");
+      const app2Header = Buffer.alloc(4);
+      app2Header[0] = 0xff;
+      app2Header[1] = 0xe2;
+      app2Header.writeUInt16BE(app2Payload.length + 2, 2);
+      const jpegWithIcc = Buffer.concat([
+        cleanJpeg.subarray(0, 2),
+        app2Header,
+        app2Payload,
+        cleanJpeg.subarray(2),
+      ]);
+      const strippedJpeg = yield* stripImageMetadata(jpegWithIcc);
+      expect(strippedJpeg.includes("ICC_PROFILE")).toBe(false);
+      expect(strippedJpeg.includes("Studio Display")).toBe(false);
+
+      // WebP with VP8X + ICCP chunk
+      const baseWebp = yield* Effect.promise(() =>
+        sourceImage()
+          .ensureAlpha(0.5)
+          .webp({ lossless: true })
+          .withExif({ IFD0: { Make: "Test" } })
+          .toBuffer(),
+      );
+      const iccpPayload = Buffer.from("Studio Display ICCP", "latin1");
+      const iccpHeader = Buffer.alloc(8);
+      iccpHeader.write("ICCP", 0, "latin1");
+      iccpHeader.writeUInt32LE(iccpPayload.length, 4);
+      const iccpChunk = Buffer.concat([iccpHeader, iccpPayload, Buffer.from([0])]);
+      const webpWithIcc = Buffer.concat([baseWebp, iccpChunk]);
+      webpWithIcc.writeUInt32LE(webpWithIcc.length - 8, 4);
+      webpWithIcc[20] = (webpWithIcc[20] ?? 0) | 0x20;
+      const strippedWebp = yield* stripImageMetadata(webpWithIcc);
+      expect(strippedWebp.includes("ICCP")).toBe(false);
+      expect(strippedWebp.includes("Studio Display")).toBe(false);
+      expect(strippedWebp[20]! & 0x20).toBe(0);
+    }),
+  );
+
+  it.effect("strips GIF 0x01 Plain Text extension blocks", () =>
+    Effect.gen(function* () {
+      const baseGif = yield* Effect.promise(() => sourceImage().gif().toBuffer());
+      const plainTextExt = Buffer.concat([
+        Buffer.from([0x21, 0x01, 0x0c, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0]),
+        Buffer.from([0x0c]),
+        Buffer.from("Secret text!", "latin1"),
+        Buffer.from([0x00]),
+      ]);
+      const gifWithPlainText = Buffer.concat([
+        baseGif.subarray(0, baseGif.length - 1),
+        plainTextExt,
+        Buffer.from([0x3b]),
+      ]);
+      const stripped = yield* stripImageMetadata(gifWithPlainText);
+      expect(stripped.includes("Secret text!")).toBe(false);
     }),
   );
 

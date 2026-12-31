@@ -142,7 +142,13 @@ function getAppStateFromPath(path: string, options: Parameters<typeof getStateFr
 }
 
 const appLinking = {
-  prefixes: [Linking.createURL("/"), "zxcz-code://", "zxcz-code-dev://", "zxcz-code-preview://"],
+  prefixes: [
+    Linking.createURL("/"),
+    "zxcz-code://",
+    "zxcz-code-dev://",
+    "zxcz-code-preview://",
+    "t3code://",
+  ],
   config: { initialRouteName: "Home" },
   filter: (url: string) => shouldHandleAppLink(url, hasCloudPublicConfig()),
   getInitialURL: async () => (await Linking.getInitialURL()) ?? (await launchWorkspaceURL()),
@@ -309,7 +315,7 @@ function AppContent() {
   useEffect(() => {
     if (Platform.OS !== "android") return;
     void requireNativeModule<{ setNavigationBarStyle(light: boolean): Promise<void> }>(
-      "T3NativeControls",
+      "ZxczNativeControls",
     ).setNavigationBarStyle(themeAppearance === "light");
   }, [themeAppearance]);
 

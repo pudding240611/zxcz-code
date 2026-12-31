@@ -34,7 +34,12 @@ import * as Struct from "effect/Struct";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
-import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
+import {
+  copySerializedBytes,
+  recordSerializedBytes,
+  recordSerializedEventBytes,
+  replayAndBufferProjectedLiveEvents,
+} from "./LiveStreamBudget.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import { projectStoredEventForWire } from "./WireProjection.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
@@ -312,6 +317,35 @@ const matchesProviderThreadWithDefaults = (stored: string, expected: string) => 
   }
 };
 
+// Precompute serialized byte lengths once at write time so multi-subscriber live budgets
+// and resume replay loops sum integers instead of re-running JSON.stringify().
+// Envelope shape: {"sequence":<n>,"commandId":<json>,"event":<event>} -> 35 fixed bytes.
+const STORED_EVENT_BASE_OVERHEAD_BYTES = 35;
+
+function precomputeStoredEventBytes(events: ReadonlyArray<OrchestrationV2StoredEvent>): void {
+  for (const stored of events) {
+    const eventBytes = Buffer.byteLength(JSON.stringify(stored.event), "utf8");
+    recordSerializedEventBytes(stored.sequence, stored.event.id, stored.event, eventBytes);
+    const commandIdBytes =
+      stored.commandId === null ? 4 : Buffer.byteLength(JSON.stringify(stored.commandId), "utf8");
+    const sequenceBytes = String(stored.sequence).length;
+    recordSerializedBytes(
+      stored,
+      eventBytes + STORED_EVENT_BASE_OVERHEAD_BYTES + sequenceBytes + commandIdBytes,
+    );
+  }
+}
+
+function projectStoredEventForWirePreservingBytes(
+  stored: OrchestrationV2StoredEvent,
+): OrchestrationV2StoredEvent {
+  const projected = projectStoredEventForWire(stored);
+  if (projected !== stored && projected.event === stored.event) {
+    copySerializedBytes(stored, projected);
+  }
+  return projected;
+}
+
 const layerBase: Layer.Layer<
   EventSinkV2,
   never,
@@ -364,12 +398,11 @@ const layerBase: Layer.Layer<
       events: ReadonlyArray<OrchestrationV2StoredEvent>,
       outcomes: ReadonlyArray<RunOutcome>,
     ) =>
-      runOutcomes
-        .record(outcomes)
-        .pipe(
-          Effect.andThen(eventStore.publishCommitted(events)),
-          Effect.andThen(publishLiveEvents(events)),
-        );
+      Effect.sync(() => precomputeStoredEventBytes(events)).pipe(
+        Effect.andThen(runOutcomes.record(outcomes)),
+        Effect.andThen(eventStore.publishCommitted(events)),
+        Effect.andThen(publishLiveEvents(events)),
+      );
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
@@ -1214,7 +1247,7 @@ const layerBase: Layer.Layer<
               afterSequence,
               filter: matches,
               replay,
-              project: projectStoredEventForWire,
+              project: projectStoredEventForWirePreservingBytes,
             });
           }
           const subscription = yield* PubSub.subscribe(pubsub);

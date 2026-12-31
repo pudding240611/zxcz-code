@@ -274,3 +274,65 @@ enum RemoteFilePreviewResolver {
         value.unicodeScalars.contains { $0.value <= 0x1F || $0.value == 0x7F }
     }
 }
+
+struct WorkspaceFilePreviewSlice: Equatable, Sendable {
+    let previewText: String
+    let truncated: Bool
+    /// Highest 1-based source line number that actually has content in the preview body
+    /// before the truncation footer is appended. When a byte cap lands immediately after `\n`,
+    /// the following line was completely omitted and is NOT counted here.
+    let visibleSourceLineCount: Int
+
+    func isLineBeyondPreview(_ line: Int) -> Bool {
+        truncated && line > visibleSourceLineCount
+    }
+}
+
+enum WorkspaceFilePreviewTruncation {
+    static let truncationFooter = "\n\n… (truncated preview)"
+
+    static func truncateUTF8(_ text: String, maxBytes: Int, serverTruncated: Bool = false) -> WorkspaceFilePreviewSlice {
+        let utf8 = text.utf8
+        let clientTruncated = utf8.count > maxBytes
+        if !clientTruncated && !serverTruncated {
+            let lineCount = max(1, countNewlines(in: text) + 1)
+            return WorkspaceFilePreviewSlice(
+                previewText: text,
+                truncated: false,
+                visibleSourceLineCount: lineCount
+            )
+        }
+        let body: String
+        if clientTruncated {
+            var end = utf8.index(utf8.startIndex, offsetBy: max(0, maxBytes))
+            while end > utf8.startIndex && (utf8[end] & 0xC0) == 0x80 {
+                end = utf8.index(before: end)
+            }
+            body = String(decoding: utf8[..<end], as: UTF8.self)
+        } else {
+            body = text
+        }
+        let newlines = countNewlines(in: body)
+        let visibleLines: Int
+        if body.isEmpty {
+            visibleLines = 0
+        } else if body.utf8.last == 0x0A {
+            visibleLines = newlines
+        } else {
+            visibleLines = newlines + 1
+        }
+        return WorkspaceFilePreviewSlice(
+            previewText: body + truncationFooter,
+            truncated: true,
+            visibleSourceLineCount: visibleLines
+        )
+    }
+
+    private static func countNewlines(in text: String) -> Int {
+        var count = 0
+        for byte in text.utf8 where byte == 0x0A {
+            count += 1
+        }
+        return count
+    }
+}

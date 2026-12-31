@@ -11,10 +11,10 @@ import {
   type EncodeCanvas,
   encodeCanvasOnThisThread,
   fitImageToMaxEdge,
-  iccProfileIsDisplayP3,
+  IMAGE_CANVAS_COLOR_SPACE,
   type ImageSize,
   MAX_IMAGE_METADATA_BYTES,
-  readImageColorSpace,
+  releaseCanvas,
   renderThumbnail,
   renderThumbnailFromBitmap,
 } from "./imageCanvas";
@@ -98,20 +98,7 @@ function findHeicMetadataBox(
   return null;
 }
 
-/** `colr` is an nclx code point (12 is Display P3) or an embedded ICC profile. */
-function heicColorIsDisplayP3(view: DataView, box: HeicMetadataBox): boolean {
-  if (box.payloadOffset + 6 > box.endOffset) return false;
-  const colorType = view.getUint32(box.payloadOffset);
-  if (colorType === 0x6e636c78) return view.getUint16(box.payloadOffset + 4) === 12;
-  if (colorType === 0x70726f66 || colorType === 0x72494343) {
-    return iccProfileIsDisplayP3(view, box.payloadOffset + 4, box.endOffset);
-  }
-  return false;
-}
-
-type HeicMetadataResult =
-  | { ok: true; displayP3: boolean }
-  | { ok: false; reason: ImageCompressionFailureReason };
+type HeicMetadataResult = { ok: true } | { ok: false; reason: ImageCompressionFailureReason };
 
 async function readHeicMetadata(file: File): Promise<HeicMetadataResult> {
   const unreadable = { ok: false, reason: "unreadable" } as const;
@@ -144,15 +131,7 @@ async function readHeicMetadata(file: File): Promise<HeicMetadataResult> {
   }
   if (!foundImageDimensions) return unreadable;
 
-  let displayP3 = false;
-  offset = containers.payloadOffset;
-  while (!displayP3 && offset < containers.endOffset) {
-    const color = findHeicMetadataBox(view, offset, containers.endOffset, 0x636f6c72);
-    if (!color) break;
-    displayP3 = heicColorIsDisplayP3(view, color);
-    offset = color.endOffset;
-  }
-  return { ok: true, displayP3 };
+  return { ok: true };
 }
 
 export function readFileAsDataUrl(file: Blob): Promise<string> {
@@ -185,11 +164,12 @@ export function dataUrlToFile(dataUrl: string, name: string, mimeType: string): 
   for (let index = 0; index < binary.length; index += 1) {
     bytes[index] = binary.charCodeAt(index);
   }
-  return new File([bytes], name, { type: mimeType });
+  return new File([bytes], name, { type: mimeType, lastModified: 0 });
 }
 
 function fileNameForMimeType(name: string, mimeType: string): string {
-  const extension = mimeType === "image/webp" ? ".webp" : ".jpg";
+  const extension =
+    mimeType === "image/webp" ? ".webp" : mimeType === "image/png" ? ".png" : ".jpg";
   const dotIndex = name.lastIndexOf(".");
   const base = dotIndex > 0 ? name.slice(0, dotIndex) : name;
   return `${base}${extension}`;
@@ -328,12 +308,9 @@ async function renderComposerImageThumbnail(file: File): Promise<string | null> 
   }
 }
 
-async function renderComposerImageThumbnailFromBitmap(
-  bitmap: ImageBitmap,
-  colorSpace: PredefinedColorSpace,
-): Promise<string | null> {
+async function renderComposerImageThumbnailFromBitmap(bitmap: ImageBitmap): Promise<string | null> {
   try {
-    const blob = await renderThumbnailFromBitmap(bitmap, colorSpace, encodeCanvas);
+    const blob = await renderThumbnailFromBitmap(bitmap, encodeCanvas);
     return blob ? await readFileAsDataUrl(blob) : null;
   } catch {
     return null;
@@ -342,7 +319,6 @@ async function renderComposerImageThumbnailFromBitmap(
 
 async function encodeWithinBudget(
   bitmap: ImageBitmap,
-  colorSpace: PredefinedColorSpace,
   maxDimension: number,
   budgetChars: number,
   preferredMimeType?: "image/jpeg",
@@ -350,30 +326,39 @@ async function encodeWithinBudget(
   const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
   const width = Math.max(1, Math.round(bitmap.width * scale));
   const height = Math.max(1, Math.round(bitmap.height * scale));
-  const target = createCanvas(width, height, colorSpace);
+  const target = createCanvas(width, height);
   if (!target) return null;
 
-  // Probe the codec before drawing; JPEG needs a white matte because it has no alpha.
-  const mimeType =
-    preferredMimeType ??
-    ((await encodeCanvas(target.canvas, colorSpace, QUALITY_STEPS[0], "image/webp"))
-      ? "image/webp"
-      : "image/jpeg");
+  try {
+    // Probe the codec before drawing; JPEG needs a white matte because it has no alpha.
+    const mimeType =
+      preferredMimeType ??
+      ((await encodeCanvas(target.canvas, IMAGE_CANVAS_COLOR_SPACE, QUALITY_STEPS[0], "image/webp"))
+        ? "image/webp"
+        : "image/jpeg");
 
-  if (mimeType === "image/jpeg") {
-    target.context.fillStyle = "#ffffff";
-    target.context.fillRect(0, 0, width, height);
-  }
-  target.context.drawImage(bitmap, 0, 0, width, height);
-
-  for (const quality of QUALITY_STEPS) {
-    const encoded = await encodeCanvas(target.canvas, colorSpace, quality, mimeType);
-    if (!encoded) break;
-    if (dataUrlLength(encoded) <= budgetChars) {
-      return { blob: encoded, mimeType, imageSize: { width, height } };
+    if (mimeType === "image/jpeg") {
+      target.context.fillStyle = "#ffffff";
+      target.context.fillRect(0, 0, width, height);
     }
+    target.context.drawImage(bitmap, 0, 0, width, height);
+
+    for (const quality of QUALITY_STEPS) {
+      const encoded = await encodeCanvas(
+        target.canvas,
+        IMAGE_CANVAS_COLOR_SPACE,
+        quality,
+        mimeType,
+      );
+      if (!encoded) break;
+      if (dataUrlLength(encoded) <= budgetChars) {
+        return { blob: encoded, mimeType, imageSize: { width, height } };
+      }
+    }
+    return null;
+  } finally {
+    releaseCanvas(target.canvas);
   }
-  return null;
 }
 
 type ReencodeResult =
@@ -390,10 +375,8 @@ async function reencodeWithinBudget(
   }
 
   let bitmap: ImageBitmap;
-  let colorSpace: PredefinedColorSpace;
   try {
-    colorSpace = await readImageColorSpace(file);
-    bitmap = await createImageBitmap(file);
+    bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
   } catch {
     return { ok: false, reason: "unreadable" };
   }
@@ -406,13 +389,7 @@ async function reencodeWithinBudget(
       const targetDimension = Math.max(1, Math.round(baseDimension * dimensionScale));
       let encoded: Awaited<ReturnType<typeof encodeWithinBudget>>;
       try {
-        encoded = await encodeWithinBudget(
-          bitmap,
-          colorSpace,
-          targetDimension,
-          budgetChars,
-          preferredMimeType,
-        );
+        encoded = await encodeWithinBudget(bitmap, targetDimension, budgetChars, preferredMimeType);
       } catch {
         encodeFailed = true;
         continue;
@@ -478,16 +455,26 @@ async function fitImageFileToMaxEdge(
       (await runInImageWorker({ kind: "fit", file, mimeType, quality: QUALITY_STEPS[0] })) ??
       ({ value: await fitImageToMaxEdge(file, mimeType, QUALITY_STEPS[0], encodeCanvas) } as const);
     if (!fitted.value) return null;
+    const outputMimeType = fitted.value.mimeType;
+    const outputName =
+      outputMimeType === mimeType
+        ? file.name
+        : fileNameForMimeType(file.name || "image", outputMimeType);
     return {
-      file: new File([fitted.value.blob], file.name, {
-        type: mimeType,
-        lastModified: file.lastModified,
+      file: new File([fitted.value.blob], outputName, {
+        type: outputMimeType,
+        lastModified: 0,
       }),
       imageSize: fitted.value.imageSize,
     };
   } catch {
     return null;
   }
+}
+
+function withZeroLastModified(file: File): File {
+  if (file.lastModified === 0) return file;
+  return new File([file], file.name, { type: file.type, lastModified: 0 });
 }
 
 export async function compressImageToByteLimit(
@@ -500,7 +487,7 @@ export async function compressImageToByteLimit(
     return { ok: true, file: fitted.file, recompressed: true, imageSize: fitted.imageSize };
   }
   if (!fitted && file.size <= maxBytes) {
-    return { ok: true, file, recompressed: false };
+    return { ok: true, file: withZeroLastModified(file), recompressed: false };
   }
   if ((options?.sourceSizeBytes ?? file.size) > MAX_COMPRESSIBLE_SOURCE_BYTES) {
     return { ok: false, reason: "too-large" };
@@ -519,7 +506,7 @@ export async function compressImageToByteLimit(
     file: new File(
       [reencoded.blob],
       fileNameForMimeType(file.name || "image", reencoded.mimeType),
-      { type: reencoded.mimeType },
+      { type: reencoded.mimeType, lastModified: 0 },
     ),
     recompressed: true,
     imageSize: reencoded.imageSize,
@@ -552,17 +539,6 @@ function prepareHeicImage(file: File) {
   return preparation;
 }
 
-async function readPixelsAsDisplayP3(
-  bitmap: ImageBitmap,
-  { width, height }: ImageSize,
-): Promise<ImageBitmap | undefined> {
-  const raw = createCanvas(width, height, "srgb");
-  if (!raw) return undefined;
-  raw.context.drawImage(bitmap, 0, 0, width, height);
-  const pixels = raw.context.getImageData(0, 0, width, height);
-  return createImageBitmap(new ImageData(pixels.data, width, height, { colorSpace: "display-p3" }));
-}
-
 async function convertHeicImage(
   file: File,
   onThumbnail: (src: string | null) => void,
@@ -579,7 +555,6 @@ async function convertHeicImage(
       typeof createImageBitmap === "function"
         ? await createImageBitmap(file).catch(() => undefined)
         : undefined;
-    const decodedNatively = bitmap !== undefined;
     if (!bitmap) {
       const { heicTo } = await import("heic-to/csp");
       bitmap = await heicTo({ blob: file, type: "bitmap" });
@@ -588,27 +563,26 @@ async function convertHeicImage(
       width: bitmap.width,
       height: bitmap.height,
     };
-    // heic-to ignores the color profile and hands back the raw Display P3 values as sRGB.
-    if (!decodedNatively && metadata.displayP3) {
-      const source = bitmap;
-      bitmap = await readPixelsAsDisplayP3(source, imageSize);
-      source.close();
-      if (!bitmap) return { ok: false, reason: "unreadable" };
-    }
-    const colorSpace = metadata.displayP3 ? "display-p3" : "srgb";
-    const surface = createCanvas(imageSize.width, imageSize.height, colorSpace);
+    const surface = createCanvas(imageSize.width, imageSize.height);
     if (!surface) return { ok: false, reason: "unreadable" };
-    surface.context.drawImage(bitmap, 0, 0, imageSize.width, imageSize.height);
-    const [converted] = await Promise.all([
-      encodeCanvas(surface.canvas, colorSpace, QUALITY_STEPS[0], "image/jpeg"),
-      renderComposerImageThumbnailFromBitmap(bitmap, colorSpace).then(onThumbnail),
-    ]);
+    let converted: Blob | null;
+    try {
+      surface.context.fillStyle = "#ffffff";
+      surface.context.fillRect(0, 0, imageSize.width, imageSize.height);
+      surface.context.drawImage(bitmap, 0, 0, imageSize.width, imageSize.height);
+      [converted] = await Promise.all([
+        encodeCanvas(surface.canvas, IMAGE_CANVAS_COLOR_SPACE, QUALITY_STEPS[0], "image/jpeg"),
+        renderComposerImageThumbnailFromBitmap(bitmap).then(onThumbnail),
+      ]);
+    } finally {
+      releaseCanvas(surface.canvas);
+    }
     if (!converted) return { ok: false, reason: "unreadable" };
     return {
       ok: true,
       file: new File([converted], fileNameForMimeType(file.name || "image", "image/jpeg"), {
         type: "image/jpeg",
-        lastModified: file.lastModified,
+        lastModified: 0,
       }),
       recompressed: true,
       imageSize,

@@ -15,6 +15,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProjectAccessPolicy from "../policy/ProjectAccessPolicy.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
@@ -143,12 +144,32 @@ export const layerFromProjectStore: Layer.Layer<
     const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
     const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const capturedRemoteServices = yield* RemoteBinding.captureOptionalRemoteServices();
+    const capturedProjectAccess = yield* ProjectAccessPolicy.captureOptionalProjectAccessServices();
     // The same ceiling the orchestrator enforces, fixed for the server's life.
     const { managedPolicy } = yield* ServerSettings.ServerSettingsService;
     const maxRuntimeMode = managedPolicy?.limits?.maxRuntimeMode;
     return RuntimePolicyV2.of({
       resolve: Effect.fn("RuntimePolicyV2.resolve")(function* (input) {
         yield* refuseAboveCeiling(managedPolicy, input.thread);
+        yield* ProjectAccessPolicy.assertProjectProviderAccess(
+          {
+            projectId: input.thread.projectId,
+            providerInstanceId: input.modelSelection.instanceId,
+            // Resume/retry/wake/queued turns still enforce driver-level hard bans
+            // (`disallowedProviders`) even when per-instance enablement filters are skipped.
+            skipInstanceEnablementCheck: true,
+          },
+          capturedProjectAccess,
+        ).pipe(
+          Effect.mapError(
+            (cause) =>
+              new RuntimePolicyResolveError({
+                projectId: input.thread.projectId,
+                providerInstanceId: input.modelSelection.instanceId,
+                cause,
+              }),
+          ),
+        );
         const instance = yield* providerInstances.getInstance(input.modelSelection.instanceId);
         const supportedRuntimeModes =
           instance === undefined

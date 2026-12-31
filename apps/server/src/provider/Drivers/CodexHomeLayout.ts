@@ -1,7 +1,11 @@
 import { ProviderDriverKind, type CodexSettings } from "@t3tools/contracts";
+import * as Base64Url from "effect/encoding/Base64Url";
+import * as Hex from "effect/encoding/Hex";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as PlatformError from "effect/PlatformError";
 
@@ -30,7 +34,12 @@ const KNOWN_SHARED_DIRECTORIES = [
 ] as const;
 
 // auth.lock guards the shadow home's private auth.json.
-const PRIVATE_ENTRY_NAMES = new Set(["auth.json", "auth.lock", "models_cache.json"]);
+const PRIVATE_ENTRY_NAMES = new Set([
+  "auth.json",
+  "auth.lock",
+  "models_cache.json",
+  "installation_id",
+]);
 // Windows SQLite names -wal/-shm after the path it opens, so a linked database gets a second WAL.
 // Shadow homes open the shared databases in place through CODEX_SQLITE_HOME instead.
 const SQLITE_ENTRY_PATTERN = /\.sqlite(?:-wal|-shm|-journal)?$/i;
@@ -49,6 +58,137 @@ function resolveHomePath(path: Path.Path, home: string, value: string | undefine
   return path.resolve(expanded);
 }
 
+function extractJwtStableIdentityParts(token: string): {
+  readonly accountId?: string | undefined;
+  readonly userId?: string | undefined;
+} {
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) return {};
+  const decoded = Base64Url.decodeString(parts[1]);
+  if (!Result.isSuccess(decoded)) return {};
+  try {
+    const payload: unknown = JSON.parse(decoded.success);
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return {};
+    const record = payload as Record<string, unknown>;
+    const authClaim =
+      typeof record["https://api.openai.com/auth"] === "object" &&
+      record["https://api.openai.com/auth"] !== null &&
+      !Array.isArray(record["https://api.openai.com/auth"])
+        ? (record["https://api.openai.com/auth"] as Record<string, unknown>)
+        : undefined;
+
+    let accountId: string | undefined;
+    for (const candidate of [
+      authClaim?.chatgpt_account_id,
+      record.chatgpt_account_id,
+      record.account_id,
+    ]) {
+      if (typeof candidate === "string" && candidate.trim().length > 0) {
+        accountId = candidate.trim();
+        break;
+      }
+    }
+
+    let userId: string | undefined;
+    for (const candidate of [authClaim?.chatgpt_user_id, record.user_id, record.sub]) {
+      if (typeof candidate === "string" && candidate.trim().length > 0) {
+        userId = candidate.trim();
+        break;
+      }
+    }
+    if (
+      userId === undefined &&
+      typeof record.email === "string" &&
+      record.email.trim().length > 0
+    ) {
+      userId = `email:${record.email.trim().toLowerCase()}`;
+    }
+
+    return { accountId, userId };
+  } catch {
+    return {};
+  }
+}
+
+function extractStableCodexAuthIdentifier(rawAuthJson: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(rawAuthJson);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+    const record = parsed as Record<string, unknown>;
+    const tokens =
+      typeof record.tokens === "object" && record.tokens !== null && !Array.isArray(record.tokens)
+        ? (record.tokens as Record<string, unknown>)
+        : undefined;
+
+    let accountId: string | undefined;
+    for (const candidate of [tokens?.account_id, record.account_id]) {
+      if (typeof candidate === "string" && candidate.trim().length > 0) {
+        accountId = candidate.trim();
+        break;
+      }
+    }
+
+    let userId: string | undefined;
+    for (const jwt of [tokens?.id_token, record.id_token]) {
+      if (typeof jwt === "string" && jwt.trim().length > 0) {
+        const claims = extractJwtStableIdentityParts(jwt.trim());
+        accountId ??= claims.accountId;
+        userId ??= claims.userId;
+      }
+    }
+    if (
+      userId === undefined &&
+      typeof record.email === "string" &&
+      record.email.trim().length > 0
+    ) {
+      userId = `email:${record.email.trim().toLowerCase()}`;
+    }
+
+    // Combine workspace/account_id with stable user identity so switching members in the same workspace changes continuationKey.
+    const identityParts = [
+      accountId !== undefined ? `acct:${accountId}` : undefined,
+      userId !== undefined ? `user:${userId}` : undefined,
+    ].filter((part): part is string => part !== undefined);
+    if (identityParts.length > 0) {
+      return identityParts.join("|");
+    }
+
+    if (typeof record.OPENAI_API_KEY === "string" && record.OPENAI_API_KEY.trim().length > 0) {
+      return `apikey:${record.OPENAI_API_KEY.trim()}`;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+const readCodexAccountDigest = Effect.fn("CodexHomeLayout.readAccountDigest")(function* (
+  homePath: string,
+): Effect.fn.Return<string | undefined, never, Path.Path> {
+  const fsOption = yield* Effect.serviceOption(FileSystem.FileSystem);
+  if (Option.isNone(fsOption)) return undefined;
+  const path = yield* Path.Path;
+  const raw = yield* fsOption.value
+    .readFileString(path.join(homePath, "auth.json"))
+    .pipe(Effect.orElseSucceed(() => undefined));
+  if (raw === undefined) return undefined;
+  const stableId = extractStableCodexAuthIdentifier(raw);
+  if (stableId === undefined) return undefined;
+  const digest = yield* Effect.tryPromise({
+    try: async () => {
+      const bytes = new Uint8Array(
+        await globalThis.crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(`codex-account\0${stableId}`),
+        ),
+      );
+      return Hex.encode(bytes).slice(0, 16);
+    },
+    catch: () => "digest_failed" as const,
+  }).pipe(Effect.orElseSucceed(() => undefined));
+  return digest;
+});
+
 export const resolveCodexHomeLayout = Effect.fn("resolveCodexHomeLayout")(function* (
   config: CodexSettings,
 ): Effect.fn.Return<CodexHomeLayout, never, Path.Path> {
@@ -57,20 +197,29 @@ export const resolveCodexHomeLayout = Effect.fn("resolveCodexHomeLayout")(functi
   const sharedHomePath = resolveHomePath(path, home, config.homePath);
   const shadowHomePath = config.shadowHomePath.trim();
   if (shadowHomePath.length === 0) {
+    const acctDigest = yield* readCodexAccountDigest(sharedHomePath);
     return {
       mode: "direct",
       sharedHomePath,
       effectiveHomePath: config.homePath.trim().length > 0 ? sharedHomePath : undefined,
-      continuationKey: `codex:home:${sharedHomePath}`,
+      continuationKey:
+        acctDigest === undefined
+          ? `codex:home:${sharedHomePath}`
+          : `codex:home:${sharedHomePath}:acct:${acctDigest}`,
     };
   }
 
   const effectiveHomePath = path.resolve(expandHomePath(shadowHomePath, home));
+  const acctDigest = yield* readCodexAccountDigest(effectiveHomePath);
   return {
     mode: "authOverlay",
     sharedHomePath,
     effectiveHomePath,
-    continuationKey: `codex:home:${sharedHomePath}`,
+    // Isolate each shadow home and logged-in account so cross-account switches always start a clean session via create_with_handoff.
+    continuationKey:
+      acctDigest === undefined
+        ? `codex:shadow:${effectiveHomePath}`
+        : `codex:shadow:${effectiveHomePath}:acct:${acctDigest}`,
   };
 });
 

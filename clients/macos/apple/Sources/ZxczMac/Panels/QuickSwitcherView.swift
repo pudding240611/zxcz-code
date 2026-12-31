@@ -25,8 +25,9 @@ struct QuickSwitcherView: View {
 
     @State private var query: String = ""
     @State private var includeArchived: Bool = true
-    @State private var selectedIndex: Int = 0
+    @State private var navigation = QuickSwitcherNavigation()
     @State private var serverMatches: [ThreadSearchMatchItem] = []
+    @State private var serverMatchesQuery: String = ""
     @State private var isSearchingServer = false
     @State private var searchTask: Task<Void, Never>?
     @State private var armedHover = PaletteArmedHover()
@@ -74,7 +75,8 @@ struct QuickSwitcherView: View {
         }
         .map(\.0)
 
-        if trimmed.count < 2 {
+        let normalizedQuery = trimmed.lowercased()
+        if trimmed.count < 2 || serverMatchesQuery != normalizedQuery {
             return Array(localRanked.prefix(32))
         }
         var indexByThreadId = Dictionary(
@@ -97,8 +99,9 @@ struct QuickSwitcherView: View {
 
     var body: some View {
         let items = combinedItems
-        let safeIdx = items.isEmpty ? 0 : min(max(selectedIndex, 0), items.count - 1)
-        let selectedItem = items.isEmpty ? nil : items[safeIdx]
+        let itemThreadIds = items.map(\.threadId)
+        let activeThreadId = navigation.resolvedSelection(in: itemThreadIds)
+        let selectedItem = activeThreadId.flatMap { tid in items.first(where: { $0.threadId == tid }) }
         let quickShortcut = store.resolvedMenuBindingsById["go.quickSwitcher"]?.displayShortcut
 
         VStack(spacing: 0) {
@@ -110,10 +113,9 @@ struct QuickSwitcherView: View {
                     text: $query,
                     placeholder: "Search active & archived threads or message content…",
                     move: { down in
-                        guard !items.isEmpty else { return }
-                        armedHover.disarmForKeyboardNavigation(currentHoverId: selectedItem?.id)
-                        let delta = down ? 1 : -1
-                        selectedIndex = (selectedIndex + delta + items.count) % items.count
+                        guard !itemThreadIds.isEmpty else { return }
+                        armedHover.disarmForKeyboardNavigation(currentHoverId: activeThreadId)
+                        navigation.move(down: down, in: itemThreadIds)
                     },
                     submit: {
                         guard let selectedItem else { return }
@@ -125,12 +127,23 @@ struct QuickSwitcherView: View {
                     },
                     cancel: { closeSwitcher() }
                 )
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search query")
+                }
                 if isSearchingServer {
                     ProgressView().controlSize(.small)
                 }
                 Button {
                     includeArchived.toggle()
-                    selectedIndex = 0
+                    navigation.selectedThreadId = nil
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "archivebox")
@@ -178,8 +191,8 @@ struct QuickSwitcherView: View {
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(spacing: AppSpacing.xxs) {
-                                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                                    let isSelected = idx == safeIdx
+                                ForEach(items) { item in
+                                    let isSelected = item.threadId == activeThreadId
                                     Button {
                                         open(item, inSplit: NSEvent.modifierFlags.contains(.command))
                                     } label: {
@@ -194,10 +207,11 @@ struct QuickSwitcherView: View {
                                                         .font(isSelected ? AppTypography.rowTitleActive : AppTypography.rowTitle)
                                                         .foregroundStyle(theme.textPrimary)
                                                         .lineLimit(1)
+                                                        .truncationMode(.tail)
                                                     if item.isArchived {
                                                         Text("Archived")
                                                             .font(.system(size: 9, weight: .medium))
-                                                            .foregroundStyle(theme.textTertiary)
+                                                            .foregroundStyle(theme.textSecondary)
                                                             .padding(.horizontal, 5)
                                                             .padding(.vertical, 1)
                                                             .background(theme.bgSubtle, in: Capsule())
@@ -209,12 +223,14 @@ struct QuickSwitcherView: View {
                                                             .font(AppTypography.micro)
                                                             .foregroundStyle(theme.textSecondary)
                                                             .lineLimit(1)
+                                                            .truncationMode(.tail)
                                                     }
                                                     if let branch = item.branch, !branch.isEmpty {
                                                         Text("· \(branch)")
                                                             .font(AppTypography.monoCaption)
-                                                            .foregroundStyle(theme.textTertiary)
+                                                            .foregroundStyle(theme.textSecondary)
                                                             .lineLimit(1)
+                                                            .truncationMode(.middle)
                                                     }
                                                 }
                                                 if let snippet = item.snippet, !snippet.isEmpty {
@@ -236,18 +252,20 @@ struct QuickSwitcherView: View {
                                         .interactiveRowBackground(isSelected: isSelected, cornerRadius: AppRadius.md)
                                     }
                                     .buttonStyle(.plain)
-                                    .id(idx)
+                                    .id(item.threadId)
                                     .onHover { hovering in
-                                        if hovering, armedHover.handleHover(id: item.id) {
-                                            selectedIndex = idx
+                                        if hovering, armedHover.handleHover(id: item.threadId) {
+                                            navigation.selectedThreadId = item.threadId
                                         }
                                     }
                                 }
                             }
                             .padding(8)
                         }
-                        .onChange(of: selectedIndex) { _, newIdx in
-                            proxy.scrollTo(newIdx, anchor: .center)
+                        .onChange(of: activeThreadId) { _, newId in
+                            if let newId {
+                                proxy.scrollTo(newId, anchor: .center)
+                            }
                         }
                     }
                     .frame(width: 410)
@@ -284,11 +302,20 @@ struct QuickSwitcherView: View {
                 .strokeBorder(theme.strongBorder, lineWidth: 0.85)
         )
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .onChange(of: query) { _, newQuery in
-            selectedIndex = 0
-            scheduleServerSearch(for: newQuery)
+        .onAppear {
+            navigation.reconcile(query: query, threadIds: itemThreadIds)
         }
-        .onDisappear { searchTask?.cancel() }
+        .onChange(of: itemThreadIds) { _, nextIds in
+            navigation.reconcile(query: query, threadIds: nextIds)
+        }
+        .onChange(of: query) { _, newQuery in
+            scheduleServerSearch(for: newQuery)
+            navigation.reconcile(query: newQuery, threadIds: combinedItems.map(\.threadId))
+        }
+        .onDisappear {
+            searchTask?.cancel()
+            searchTask = nil
+        }
     }
 
     private func previewPane(for item: ThreadSearchMatchItem) -> some View {
@@ -410,10 +437,15 @@ struct QuickSwitcherView: View {
     private func scheduleServerSearch(for raw: String) {
         searchTask?.cancel()
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Synchronous zero-lag clear when emptied.
+        let normalized = trimmed.lowercased()
+        if serverMatchesQuery != normalized {
+            serverMatches = []
+            serverMatchesQuery = ""
+        }
         guard trimmed.count >= 2 else {
             isSearchingServer = false
             serverMatches = []
+            serverMatchesQuery = ""
             return
         }
         isSearchingServer = true
@@ -426,6 +458,8 @@ struct QuickSwitcherView: View {
                     try core.searchThreads(environmentId: env, query: queryPrefix, limit: 25)
                 }
                 guard !Task.isCancelled else { return }
+                let currentNormalized = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard currentNormalized == normalized else { return }
                 serverMatches = matches.map { m in
                     let localRow = store.threadsById[m.threadId]
                     let title = localRow?.title ?? m.title ?? "Thread"
@@ -441,10 +475,13 @@ struct QuickSwitcherView: View {
                         isArchived: localRow?.archived ?? false
                     )
                 }
+                serverMatchesQuery = normalized
             } catch {
                 // Keep local matches if server search fails.
             }
-            if !Task.isCancelled {
+            if !Task.isCancelled,
+               query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalized
+            {
                 isSearchingServer = false
             }
         }

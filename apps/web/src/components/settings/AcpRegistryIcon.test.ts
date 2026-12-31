@@ -61,6 +61,96 @@ describe("ACP Registry icon cache", () => {
     expect(put).not.toHaveBeenCalled();
   });
 
+  it("falls back to legacy t3-acp-registry-icons-v1 cache, validates it, and writes back to zxcz cache", async () => {
+    const url = "https://cdn.agentclientprotocol.com/registry/icons/legacy-fallback.svg";
+    const byName = new Map<string, Map<string, Response>>([
+      ["zxcz-acp-registry-icons-v1", new Map()],
+      [
+        "t3-acp-registry-icons-v1",
+        new Map([
+          [
+            url,
+            new Response("<svg>legacy</svg>", {
+              status: 200,
+              headers: { "content-type": "image/svg+xml" },
+            }),
+          ],
+        ]),
+      ],
+    ]);
+    vi.stubGlobal("caches", {
+      open: vi.fn(async (name: string) => {
+        let bucket = byName.get(name);
+        if (!bucket) {
+          bucket = new Map();
+          byName.set(name, bucket);
+        }
+        return {
+          match: vi.fn(async (key: string) => bucket.get(key)?.clone()),
+          put: vi.fn(async (key: string, response: Response) => {
+            bucket.set(key, response.clone());
+          }),
+        };
+      }),
+    });
+
+    const blob = await loadCachedAcpRegistryIcon(url);
+
+    expect(blob.type).toBe("image/svg+xml");
+    expect(await blob.text()).toBe("<svg>legacy</svg>");
+    expect(fetchIcon).not.toHaveBeenCalled();
+    expect(byName.get("zxcz-acp-registry-icons-v1")?.has(url)).toBe(true);
+  });
+
+  it("ignores invalid responses in legacy t3-acp-registry-icons-v1 cache and fetches fresh icon", async () => {
+    const url = "https://cdn.agentclientprotocol.com/registry/icons/legacy-invalid.svg";
+    const byName = new Map<string, Map<string, Response>>([
+      ["zxcz-acp-registry-icons-v1", new Map()],
+      [
+        "t3-acp-registry-icons-v1",
+        new Map([
+          [
+            url,
+            new Response("not an image", {
+              status: 200,
+              headers: { "content-type": "text/plain" },
+            }),
+          ],
+        ]),
+      ],
+    ]);
+    vi.stubGlobal("caches", {
+      open: vi.fn(async (name: string) => {
+        let bucket = byName.get(name);
+        if (!bucket) {
+          bucket = new Map();
+          byName.set(name, bucket);
+        }
+        return {
+          match: vi.fn(async (key: string) => bucket.get(key)?.clone()),
+          put: vi.fn(async (key: string, response: Response) => {
+            bucket.set(key, response.clone());
+          }),
+        };
+      }),
+    });
+    fetchIcon.mockResolvedValue(
+      new Response("<svg>fresh</svg>", {
+        status: 200,
+        headers: { "content-type": "image/svg+xml" },
+      }),
+    );
+
+    const blob = await loadCachedAcpRegistryIcon(url);
+
+    expect(blob.type).toBe("image/svg+xml");
+    expect(await blob.text()).toBe("<svg>fresh</svg>");
+    expect(fetchIcon).toHaveBeenCalledOnce();
+    expect(await byName.get("zxcz-acp-registry-icons-v1")?.get(url)?.text()).toBe(
+      "<svg>fresh</svg>",
+    );
+  });
+
   it("accepts only credential-free HTTPS URLs on the official CDN", () => {
     expect(
       resolveOfficialAcpRegistryIconUrl(

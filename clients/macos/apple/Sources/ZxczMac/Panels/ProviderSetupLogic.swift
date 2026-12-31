@@ -360,131 +360,121 @@ enum ProviderSettingsVisibility {
     }
 }
 
-/// Pure Foundation detector for expired or revoked provider credentials, matching
-/// `apps/mobile/src/features/settings/providerAuthExpiry.ts` so macOS, Web, and Mobile agree.
-enum ProviderAuthExpiryDetector {
-    private static let nonAuthHttpOrGatewayPatterns: [NSRegularExpression] = compile([
-        #"\b(?:http\s+)?(?:403|429|5\d\d)\b"#,
-        #"\bforbidden\b"#,
-        #"\bservice\s+unavailable\b"#,
-        #"\bbad\s+gateway\b"#,
-        #"\bgateway\s+timeout\b"#,
-    ])
+// MARK: - Re-authentication Confirmation & Auto-Start Policy (#468 parity)
 
-    private static let explicitTokenExpiryPatterns: [NSRegularExpression] = compile([
-        #"refresh[\s_-]*token[\s_-]*(?:was[\s_-]*)?(?:revoked|expired|invalidated|reused|invalid)"#,
-        #"\binvalid_grant\b"#,
-        #"\binvalid_refresh_token\b"#,
-        #"\b(?:oauth[\s_-]*|access[\s_-]*|id[\s_-]*)?token[\s_-]*(?:has[\s_-]*)?expired\b"#,
-        #"\bsession[\s_-]*(?:has[\s_-]*)?expired\b"#,
-        #"\bauthentication_error\b"#,
-        #"\bauthentication\s+expired\s+or\s+was\s+revoked\b"#,
-    ])
+struct ProviderAuthConfirmationPrompt: Equatable, Sendable {
+    let title: String
+    let message: String
+}
 
-    private static let authExpiredPatterns: [NSRegularExpression] =
-        explicitTokenExpiryPatterns + compile([
-            #"\b(?:http\s+)?401\b(?:\s+unauthorized)?"#,
-        ])
-
-    private static let unauthorizedPattern: NSRegularExpression =
-        try! NSRegularExpression(pattern: #"\bunauthorized\b"#, options: [.caseInsensitive])
-
-    private static let usagePermissionContextPattern: NSRegularExpression =
-        try! NSRegularExpression(pattern: #"\b(?:usage|quota|billing|plan|permission|scope)\b"#, options: [.caseInsensitive])
-
-    private static func compile(_ patterns: [String]) -> [NSRegularExpression] {
-        patterns.compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+enum ProviderAuthReauthPolicy {
+    static func isManagedCodex(driver: String, methods: [ProviderAuthMethodModel], credentialOwner: String?) -> Bool {
+        guard driver == "codex" else { return false }
+        if credentialOwner == "server" { return true }
+        return methods.contains(where: { $0.id == "chatgpt" || $0.id == "chatgpt-change-account" })
     }
 
-    private static func matches(_ regex: NSRegularExpression, in text: String) -> Bool {
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.firstMatch(in: text, options: [], range: range) != nil
-    }
-
-    static func isAuthExpiredMessage(_ message: String?) -> Bool {
-        guard let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return false
-        }
-        if nonAuthHttpOrGatewayPatterns.contains(where: { matches($0, in: trimmed) }) {
-            return false
-        }
-        if authExpiredPatterns.contains(where: { matches($0, in: trimmed) }) {
-            return true
-        }
-        return matches(unauthorizedPattern, in: trimmed) && !matches(usagePermissionContextPattern, in: trimmed)
-    }
-
-    static func expiryDetail(
-        enabled: Bool,
-        installed: Bool,
-        authStatus: String,
-        statusMessage: String?,
-        usageUnavailableMessage: String?,
-        paneError: String? = nil
+    /// Resolves which method ID a manual sign-in / re-auth click should send once `authState` is loaded.
+    /// Honors the user's explicit selection when valid; defaults managed Codex to `"chatgpt"`.
+    static func resolveManualStartMethodId(
+        driver: String,
+        methods: [ProviderAuthMethodModel],
+        selectedMethodId: String,
+        credentialOwner: String?
     ) -> String? {
-        guard enabled, installed else { return nil }
-        if isAuthExpiredMessage(statusMessage), let detail = statusMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
-            return detail
+        if !selectedMethodId.isEmpty, methods.contains(where: { $0.id == selectedMethodId }) {
+            return selectedMethodId
         }
-        if authStatus == "unauthenticated",
-           isAuthExpiredMessage(usageUnavailableMessage),
-           let detail = usageUnavailableMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !detail.isEmpty {
-            return detail
+        if isManagedCodex(driver: driver, methods: methods, credentialOwner: credentialOwner),
+           methods.contains(where: { $0.id == "chatgpt" }) {
+            return "chatgpt"
         }
-        if isAuthExpiredMessage(paneError), let detail = paneError?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
-            return detail
-        }
-        return nil
+        return methods.first?.id
     }
 
-    static func isReauthRequired(
-        enabled: Bool,
-        installed: Bool,
+    /// Resolves which method ID a quick/auto-start re-auth flow should launch automatically, if any.
+    /// Managed Codex always returns multiple methods (`chatgpt`, `chatgpt-change-account`, saved profiles),
+    /// so quick re-auth targets `"chatgpt"` by default while still letting users switch accounts manually.
+    static func resolveAutoStartMethodId(
+        driver: String,
+        methods: [ProviderAuthMethodModel],
+        selectedMethodId: String,
+        credentialOwner: String?
+    ) -> (shouldStart: Bool, methodId: String?) {
+        if isManagedCodex(driver: driver, methods: methods, credentialOwner: credentialOwner),
+           methods.contains(where: { $0.id == "chatgpt" }) {
+            return (true, "chatgpt")
+        }
+        guard methods.count <= 1 else {
+            return (false, nil)
+        }
+        if !selectedMethodId.isEmpty, methods.contains(where: { $0.id == selectedMethodId }) {
+            return (true, selectedMethodId)
+        }
+        return (true, methods.first?.id)
+    }
+
+    /// Matches PR #468 (`ProviderAuthenticationSection.tsx` & `CodexSetupSection.tsx`):
+    /// confirm before replacing credentials or interrupting shared sessions for Codex and Claude
+    /// whenever the provider is signed in, expired, or still carries an account email.
+    static func confirmationPrompt(
+        driver: String,
+        displayName: String,
+        instanceId: String,
+        isSignedIn: Bool,
+        reauthRequired: Bool,
         authStatus: String,
-        statusMessage: String?,
-        usageUnavailableMessage: String?,
-        paneError: String? = nil
-    ) -> Bool {
-        expiryDetail(
-            enabled: enabled,
-            installed: installed,
-            authStatus: authStatus,
-            statusMessage: statusMessage,
-            usageUnavailableMessage: usageUnavailableMessage,
-            paneError: paneError
-        ) != nil
-    }
+        authEmail: String?,
+        methods: [ProviderAuthMethodModel],
+        credentialOwner: String?
+    ) -> ProviderAuthConfirmationPrompt? {
+        guard driver == "codex" || driver == "claudeAgent" else { return nil }
+        let hasEmail = !(authEmail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let mayInterruptExistingSession = isSignedIn || reauthRequired || authStatus == "authenticated" || hasEmail
+        guard mayInterruptExistingSession else { return nil }
 
-    static func failureSignature(authStatus: String, detail: String?) -> String {
-        "\(authStatus)\u{0000}\(detail ?? "")"
-    }
+        if driver == "codex" && !isManagedCodex(driver: driver, methods: methods, credentialOwner: credentialOwner) {
+            return ProviderAuthConfirmationPrompt(
+                title: "Start a new Codex sign-in?",
+                message: "Starting Codex CLI sign-in clears the current login for \(instanceId) even if you cancel."
+            )
+        }
 
-    static func dismissalKey(environmentId: String, threadId: String, instanceId: String) -> String {
-        "\(environmentId)\u{0000}\(threadId)\u{0000}\(instanceId)"
+        let label = displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? driver : displayName
+        return ProviderAuthConfirmationPrompt(
+            title: "Start a new \(label) sign-in?",
+            message: "Running threads sharing this login on the server may be interrupted."
+        )
     }
 }
 
-/// Tracks per-(environment, thread, provider) dismissed failure signatures so a dismissed
-/// auth-expiry card stays quiet for the same failure but automatically reappears if a new failure arrives.
-struct ProviderAuthExpiryDismissals: Equatable {
-    private var signaturesByKey: [String: String] = [:]
+/// Authoritative state holder for `ProviderAuthSheet` backed strictly by live
+/// `provider.auth.subscribe` snapshots. Mutation RPC responses (`start`, `cancel`,
+/// `respond`, `complete`, `logout`, `removeMethod`) never overwrite `snapshot`, preventing
+/// a late mutation response from clobbering a newer live subscription update.
+struct ProviderAuthStreamState: Equatable {
+    private(set) var snapshot: ProviderAuthStateModel?
+    private(set) var isLiveStreamReady: Bool = false
 
-    mutating func dismiss(environmentId: String, threadId: String, instanceId: String, signature: String) {
-        let key = ProviderAuthExpiryDetector.dismissalKey(
-            environmentId: environmentId,
-            threadId: threadId,
-            instanceId: instanceId
-        )
-        signaturesByKey[key] = signature
+    var liveSnapshot: ProviderAuthStateModel? {
+        isLiveStreamReady ? snapshot : nil
     }
 
-    func isDismissed(environmentId: String, threadId: String, instanceId: String, signature: String) -> Bool {
-        let key = ProviderAuthExpiryDetector.dismissalKey(
-            environmentId: environmentId,
-            threadId: threadId,
-            instanceId: instanceId
-        )
-        return signaturesByKey[key] == signature
+    var hasActiveFlow: Bool {
+        liveSnapshot?.isActive == true
+    }
+
+    mutating func applySubscriptionSnapshot(_ next: ProviderAuthStateModel) {
+        snapshot = next
+        isLiveStreamReady = true
+    }
+
+    mutating func invalidate() {
+        snapshot = nil
+        isLiveStreamReady = false
+    }
+
+    func canSignOut(isSignedIn: Bool, canLogout: Bool) -> Bool {
+        isSignedIn && canLogout && liveSnapshot != nil && !hasActiveFlow
     }
 }

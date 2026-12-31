@@ -1,5 +1,10 @@
 import { resolveProjectAutoResumeLimitedThreads } from "@t3tools/shared/projectSettings";
 import {
+  detectDelegationWaitCycle,
+  evaluateDelegationProviderIsolation,
+  evaluateDelegationStrikeBreaker,
+} from "./DelegationGuard.ts";
+import {
   quotaLineage,
   quotaScheduleDue,
   quotaThreadBlocked,
@@ -15,6 +20,7 @@ import type {
   OrchestrationV2SearchThreadResult,
   OrchestrationV2ThreadHistoryPage,
   ProjectId,
+  ProviderDriverKind,
   ProviderThreadId,
 } from "@t3tools/contracts";
 import {
@@ -68,6 +74,8 @@ import {
   type OrchestrationV2RemoteStopStatus,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2RemoteTaskChild,
+  type OrchestrationV2RuntimeRequest,
+  type RuntimeRequestId,
   type OrchestrationV2ModelSwitch,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
@@ -85,6 +93,9 @@ import {
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderInteractionMode,
   isRuntimeModeAbove,
+  isProviderDriverDisallowedForProject,
+  resolveProjectDisallowedProviders,
+  resolveProviderInstanceDriver,
   resolveProviderInstanceEnabled,
   resolveProjectProviderInstanceEnabled,
   type ProviderSessionId,
@@ -1833,6 +1844,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const quotaRoutingOption = yield* Effect.serviceOption(QuotaRoutingService.QuotaRoutingService);
   const providerAdapters = yield* ProviderAdapterRegistryV2;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
@@ -1881,6 +1893,269 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       stopModeLimit: narrowDispatchModes(existing.stopModeLimit, incoming.stopModeLimit),
     };
   };
+
+  const resolveWorkspaceQuotaContext = Effect.fnUntraced(function* (
+    projection: Pick<OrchestrationV2ThreadProjection, "thread">,
+  ) {
+    let remoteWorkspace =
+      (providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+        providerSessions.remoteRoutes.isKnownRemote(projection.thread.id)) ||
+      RemoteBinding.isRemotePlaceholderPath(projection.thread.worktreePath);
+    const project = yield* projects.get(projection.thread.projectId).pipe(Effect.option);
+    const projectCwd = Option.isSome(project)
+      ? Option.getOrUndefined(project.value)?.workspaceRoot
+      : undefined;
+    if (RemoteBinding.isRemotePlaceholderPath(projectCwd)) {
+      remoteWorkspace = true;
+    }
+    let disallowedDrivers: ReadonlyArray<ProviderDriverKind> = [];
+    if (Option.isSome(serverConfig)) {
+      const bindings = yield* RemoteBinding.loadBindings().pipe(
+        Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.option,
+      );
+      if (Option.isNone(bindings)) {
+        remoteWorkspace = true;
+      } else {
+        disallowedDrivers = RemoteBinding.extractBindingDisallowedProviders(
+          bindings.value,
+          projection.thread.projectId,
+        );
+        if (
+          RemoteBinding.isRemoteProjectOrPlaceholder(
+            bindings.value,
+            projection.thread.projectId,
+            projectCwd,
+            projection.thread.worktreePath,
+          )
+        ) {
+          remoteWorkspace = true;
+        }
+      }
+    }
+    return { remoteWorkspace, disallowedDrivers };
+  });
+
+  const resolvePreTurnQuotaSwitch = Effect.fn("Orchestrator.resolvePreTurnQuotaSwitch")(
+    function* (input: {
+      readonly projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
+        Partial<Pick<OrchestrationV2ThreadProjection, "providerSessions" | "providerThreads">>;
+      readonly activeProviderThread: OrchestrationV2ProviderThread | undefined;
+      readonly modelSelection: ModelSelection;
+      readonly freshContext: boolean;
+    }) {
+      if (Option.isNone(quotaRoutingOption)) return { status: "stay" as const };
+      const quotaRouting = quotaRoutingOption.value;
+      if (
+        typeof quotaRouting.isInstanceHealthyForModel !== "function" ||
+        typeof quotaRouting.selectForModel !== "function"
+      ) {
+        return { status: "stay" as const };
+      }
+      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      const { remoteWorkspace, disallowedDrivers } = yield* resolveWorkspaceQuotaContext(
+        input.projection,
+      );
+      const sourceDriver = resolveProviderInstanceDriver(settings, input.modelSelection.instanceId);
+      // Never auto-route around an explicit project disablement or disallowedProviders policy.
+      if (
+        !resolveProjectProviderInstanceEnabled(
+          settings,
+          input.projection.thread.projectId,
+          input.modelSelection.instanceId,
+        ) ||
+        isProviderDriverDisallowedForProject(
+          settings,
+          input.projection.thread.projectId,
+          sourceDriver,
+          disallowedDrivers,
+        )
+      ) {
+        return { status: "stay" as const };
+      }
+      const excludedInstances = new Set<ProviderInstanceId>([input.modelSelection.instanceId]);
+      const maxCandidateAttempts = 8;
+      let sawExhausted = false;
+      for (let attempt = 0; attempt < maxCandidateAttempts; attempt += 1) {
+        let target: ModelSelection;
+        let reservationId: string | undefined;
+        let reason: QuotaRoutingService.PreTurnSwitchReason = "exhausted_pre_turn_switch";
+        let currentRemainingPercent: number | undefined;
+        let targetRemainingPercent: number | undefined;
+
+        if (typeof quotaRouting.assessPreTurnSwitch === "function") {
+          const decision = yield* Effect.suspend(() =>
+            quotaRouting.assessPreTurnSwitch({
+              instanceId: input.modelSelection.instanceId,
+              model: input.modelSelection.model,
+              ...(sourceDriver === undefined ? {} : { sourceDriver }),
+              sourceOptions: input.modelSelection.options,
+              projectId: input.projection.thread.projectId,
+              runtimeMode: input.projection.thread.runtimeMode,
+              remoteWorkspace,
+              disallowedDrivers,
+              allowBalanceRelay: settings.modelOrchestration.enabled,
+              excludeInstanceIds: excludedInstances,
+              settings,
+            }),
+          ).pipe(Effect.catchDefect(() => Effect.succeed({ kind: "stay" as const })));
+          if (decision.kind === "stay") {
+            return { status: "stay" as const };
+          }
+          if (decision.kind === "all_exhausted") {
+            return {
+              status: "all_exhausted" as const,
+              reason:
+                "All eligible accounts for this model are currently exhausted or cooling down.",
+            };
+          }
+          target = decision.selection.modelSelection;
+          reservationId = decision.selection.reservationId;
+          reason = decision.reason;
+          currentRemainingPercent = decision.currentRemainingPercent;
+          targetRemainingPercent = decision.targetRemainingPercent;
+          if (reason === "exhausted_pre_turn_switch") {
+            sawExhausted = true;
+          }
+        } else {
+          if (attempt === 0) {
+            const healthy = yield* Effect.suspend(() =>
+              quotaRouting.isInstanceHealthyForModel({
+                instanceId: input.modelSelection.instanceId,
+                model: input.modelSelection.model,
+                projectId: input.projection.thread.projectId,
+                runtimeMode: input.projection.thread.runtimeMode,
+                remoteWorkspace,
+                disallowedDrivers,
+                settings,
+              }),
+            ).pipe(Effect.catchDefect(() => Effect.succeed(true)));
+            if (healthy) return { status: "stay" as const };
+            sawExhausted = true;
+          }
+
+          const routed = yield* Effect.suspend(() =>
+            quotaRouting.selectForModel({
+              model: input.modelSelection.model,
+              ...(sourceDriver === undefined ? {} : { sourceDriver }),
+              sourceOptions: input.modelSelection.options,
+              projectId: input.projection.thread.projectId,
+              runtimeMode: input.projection.thread.runtimeMode,
+              remoteWorkspace,
+              disallowedDrivers,
+              allowBalanceRelay: settings.modelOrchestration.enabled,
+              excludeInstanceIds: excludedInstances,
+              excludeSameAccountAsInstanceId: input.modelSelection.instanceId,
+              settings,
+            }),
+          ).pipe(Effect.catchDefect(() => Effect.succeedNone));
+          if (Option.isNone(routed)) {
+            return {
+              status: "all_exhausted" as const,
+              reason:
+                "All eligible accounts for this model are currently exhausted or cooling down.",
+            };
+          }
+          target = routed.value.modelSelection;
+          reservationId = routed.value.reservationId;
+        }
+        const releaseReservation = Effect.suspend(() =>
+          reservationId !== undefined &&
+          typeof quotaRouting.releasePendingTurnReservation === "function"
+            ? quotaRouting.releasePendingTurnReservation(reservationId)
+            : Effect.void,
+        ).pipe(Effect.catchDefect(() => Effect.void));
+        if (target.instanceId === input.modelSelection.instanceId) {
+          yield* releaseReservation;
+          return sawExhausted
+            ? {
+                status: "all_exhausted" as const,
+                reason:
+                  "All eligible accounts for this model are currently exhausted or cooling down.",
+              }
+            : { status: "stay" as const };
+        }
+        excludedInstances.add(target.instanceId);
+
+        if (input.activeProviderThread !== undefined && !input.freshContext) {
+          const targetCapabilities = yield* providerAdapters.get(target.instanceId).pipe(
+            Effect.flatMap((adapter) => adapter.getCapabilities()),
+            Effect.option,
+          );
+          if (
+            Option.isNone(targetCapabilities) ||
+            !targetCapabilities.value.context.canConsumeHandoffSummaries ||
+            !targetCapabilities.value.context.acceptsSyntheticUserContext
+          ) {
+            yield* releaseReservation;
+            continue;
+          }
+          const planResult = yield* providerSwitchService
+            .plan({
+              projection: {
+                ...input.projection,
+                providerSessions: input.projection.providerSessions ?? [],
+                providerThreads: input.projection.providerThreads ?? [],
+                thread: {
+                  ...input.projection.thread,
+                  modelSelection: {
+                    ...input.projection.thread.modelSelection,
+                    instanceId: input.activeProviderThread.providerInstanceId,
+                  },
+                },
+              },
+              targetModelSelection: target,
+            })
+            .pipe(Effect.option);
+          if (Option.isNone(planResult)) {
+            yield* releaseReservation;
+            continue;
+          }
+          let blockedByBackgroundWork = false;
+          for (const session of input.projection.providerSessions ?? []) {
+            if (
+              !planResult.value.releaseProviderSessionIds.includes(session.id) ||
+              session.status === "stopped" ||
+              session.status === "error"
+            ) {
+              continue;
+            }
+            if (yield* sessionHasBackgroundWork(session, input.projection.providerThreads ?? [])) {
+              blockedByBackgroundWork = true;
+              break;
+            }
+          }
+          if (blockedByBackgroundWork) {
+            yield* releaseReservation;
+            continue;
+          }
+        }
+        yield* Effect.logInfo("quota-routing.pre-turn-switch", {
+          threadId: input.projection.thread.id,
+          fromInstanceId: input.modelSelection.instanceId,
+          toInstanceId: target.instanceId,
+          model: target.model,
+          reason,
+          ...(currentRemainingPercent === undefined ? {} : { currentRemainingPercent }),
+          ...(targetRemainingPercent === undefined ? {} : { targetRemainingPercent }),
+        });
+        return {
+          status: "switched" as const,
+          modelSelection: target,
+          reason,
+          ...(reservationId === undefined ? {} : { reservationId }),
+        };
+      }
+      return sawExhausted
+        ? {
+            status: "all_exhausted" as const,
+            reason: "All eligible accounts for this model are currently exhausted or cooling down.",
+          }
+        : { status: "stay" as const };
+    },
+  );
 
   /** The driver when this provider runs `/goal` natively, else undefined. */
   const goalDriverFor = Effect.fn("Orchestrator.goalDriverFor")(function* (
@@ -2865,7 +3140,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const queuedMessage = projection.messages.find(
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
-      const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      let modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      const queuedFreshContext = storedQueuedRun.freshContext === true;
+      let queuedPreTurnSwitchReason: QuotaRoutingService.PreTurnSwitchReason | null = null;
+      if (
+        Option.isSome(quotaRoutingOption) &&
+        queuedMessage !== undefined &&
+        !isNativeMaintenanceCommand(queuedMessage) &&
+        !isBufferedProviderNotification(queuedMessage) &&
+        queuedMessage.idleCompaction === undefined &&
+        parseGoalCommand(queuedMessage) === null
+      ) {
+        const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
+          projection,
+          activeProviderThread: dispatchProviderThread(
+            projection,
+            queuedMessage,
+            queuedFreshContext,
+          ),
+          modelSelection,
+          freshContext: queuedFreshContext,
+        });
+        if (preTurnSwitch.status === "switched") {
+          modelSelection = preTurnSwitch.modelSelection;
+          queuedPreTurnSwitchReason = preTurnSwitch.reason;
+        } else if (preTurnSwitch.status === "all_exhausted") {
+          // Keep the queued run pending instead of firing into a confirmed exhausted/cooling account.
+          return;
+        }
+      }
       const queuedRun = {
         ...storedQueuedRun,
         modelSelection,
@@ -2903,6 +3206,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failedRun.workspacePreparation?.type === "worktree" &&
         projection.thread.worktreePath === null;
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      const queuedDriver = resolveProviderInstanceDriver(settings, queuedRun.providerInstanceId);
+      const driverDisallowedForProject = isProviderDriverDisallowedForProject(
+        settings,
+        projection.thread.projectId,
+        queuedDriver,
+      );
       const projectOverride =
         settings.projectSettingsOverrides[projection.thread.projectId]?.providerInstances?.[
           queuedRun.providerInstanceId
@@ -2914,9 +3223,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? settings.providerInstances[queuedRun.providerInstanceId]
         : undefined;
       const instanceDisabledForProject =
-        projectOverride !== undefined
+        driverDisallowedForProject ||
+        (projectOverride !== undefined
           ? !projectOverride
-          : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance);
+          : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance));
       const providerFailed =
         failureClass !== undefined &&
         failureClass !== "validation_error" &&
@@ -3517,7 +3827,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               parentItemId: null,
               ordinal: ordinal * 100 - 1,
               status: "completed",
-              title: handoff === null ? "Imported context" : "Provider handoff",
+              title:
+                handoff === null
+                  ? "Imported context"
+                  : queuedPreTurnSwitchReason === "proactive_near_limit_handoff"
+                    ? "Proactive near-limit handoff (proactive_near_limit_handoff)"
+                    : queuedPreTurnSwitchReason === "exhausted_pre_turn_switch"
+                      ? "Quota pre-turn switch (exhausted_pre_turn_switch)"
+                      : "Provider handoff",
               startedAt: now,
               completedAt: now,
               updatedAt: now,
@@ -5270,7 +5587,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: "A thread cannot watch itself.",
+          cause: "deadlock_detected: A thread cannot watch itself.",
         });
       }
       const targetThread = yield* projectionStore
@@ -5290,28 +5607,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const allWatchers = yield* projectionStore
         .getThreadsWithThreadWatches()
         .pipe(mapDispatchError(command));
-      const adjacency = new Map<ThreadId, ReadonlyArray<ThreadId>>(
+      const waitEdges = new Map<ThreadId, ReadonlySet<ThreadId>>(
         allWatchers.map((entry) => [
           entry.id,
-          entry.threadWatches.map((watch) => watch.targetThreadId),
+          new Set(entry.threadWatches.map((watch) => watch.targetThreadId)),
         ]),
       );
-      const visited = new Set<ThreadId>();
-      const queue: Array<ThreadId> = [command.targetThreadId];
-      while (queue.length > 0) {
-        const current = queue.shift()!;
-        if (current === command.threadId) {
-          return yield* new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause: "Cannot create a circular thread watch.",
-          });
-        }
-        if (visited.has(current)) continue;
-        visited.add(current);
-        for (const next of adjacency.get(current) ?? []) {
-          if (!visited.has(next)) queue.push(next);
-        }
+      const cycleCheck = detectDelegationWaitCycle({
+        waitEdges,
+        watcherThreadId: command.threadId,
+        targetThreadId: command.targetThreadId,
+      });
+      if (cycleCheck.detected) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `${cycleCheck.code}: Cannot create a circular thread watch (${cycleCheck.cycle.join(" -> ")}).`,
+        });
       }
       const targetRuns = yield* projectionStore
         .getThreadRecords(command.targetThreadId, ["runs"])
@@ -6513,7 +6825,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return { ...thread, runtimeMode: command.runtimeMode, updatedAt: now };
         case "thread.interaction-mode.set":
           return { ...thread, interactionMode: command.interactionMode, updatedAt: now };
-        case "thread.model-selection.set":
+        case "thread.model-selection.set": {
+          const cas = command as {
+            readonly expectedModelSelection?: ModelSelection | undefined;
+            readonly expectedLatestRunId?: RunId | undefined;
+          };
+          if (
+            cas.expectedModelSelection !== undefined &&
+            !modelSelectionsEqual(thread.modelSelection, cas.expectedModelSelection)
+          ) {
+            return thread;
+          }
+          return {
+            ...thread,
+            providerInstanceId: command.modelSelection.instanceId,
+            modelSelection: command.modelSelection,
+            updatedAt: now,
+          };
+        }
         case "provider.switch":
           return {
             ...thread,
@@ -9147,17 +9476,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
-      yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
+      let effectiveSteerModelSelection =
+        delegatedCompletion === undefined && notification === undefined
+          ? modelSelection
+          : (projection.runs.find((run) => run.id === dispatchMode.targetRunId)?.modelSelection ??
+            modelSelection);
+      if (
+        Option.isSome(quotaRoutingOption) &&
+        dispatchMode.type === "restart_active" &&
+        !isNativeMaintenanceCommand(command) &&
+        command.idleCompaction === undefined &&
+        command.quotaFailoverOfRunId === undefined &&
+        goalCommand === null
+      ) {
+        const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
+          projection,
+          activeProviderThread: undefined,
+          modelSelection: effectiveSteerModelSelection,
+          freshContext,
+        });
+        if (preTurnSwitch.status === "switched") {
+          effectiveSteerModelSelection = preTurnSwitch.modelSelection;
+        }
+      }
+      yield* ensureGoalCommandSupported(command, command, effectiveSteerModelSelection.instanceId);
       yield* dispatchSteerIntoRun({
         command,
         events,
         effects,
         projection,
-        modelSelection:
-          delegatedCompletion === undefined && notification === undefined
-            ? modelSelection
-            : (projection.runs.find((run) => run.id === dispatchMode.targetRunId)?.modelSelection ??
-              modelSelection),
+        modelSelection: effectiveSteerModelSelection,
         delegatedCompletion,
         ...(notification === undefined ? {} : { notification }),
         targetRunId: dispatchMode.targetRunId,
@@ -9633,6 +9981,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       return;
+    }
+    let preTurnSwitchReason: QuotaRoutingService.PreTurnSwitchReason | null = null;
+    if (
+      Option.isSome(quotaRoutingOption) &&
+      !isNativeMaintenanceCommand(command) &&
+      command.idleCompaction === undefined &&
+      command.quotaFailoverOfRunId === undefined &&
+      goalCommand === null
+    ) {
+      const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
+        projection,
+        activeProviderThread,
+        modelSelection,
+        freshContext,
+      });
+      if (preTurnSwitch.status === "switched") {
+        modelSelection = preTurnSwitch.modelSelection;
+        preTurnSwitchReason = preTurnSwitch.reason;
+        if (
+          activeProviderThread !== undefined &&
+          activeProviderThread.providerInstanceId !== modelSelection.instanceId
+        ) {
+          projection = yield* getProjectionWithPendingEvents(command.threadId, events);
+        }
+      }
     }
     // A scheduled fresh run is a side conversation, so it must not drop the fork's context.
     const supersedesForkTransfer = freshContext && command.scheduledTaskId === undefined;
@@ -10891,7 +11264,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               portableForkHandoff !== null
                 ? "Fork context"
                 : providerSwitchHandoff !== null
-                  ? "Provider handoff"
+                  ? command.quotaFailoverOfRunId !== undefined
+                    ? "Usage limit failover (usage_limit_failover)"
+                    : preTurnSwitchReason === "proactive_near_limit_handoff"
+                      ? "Proactive near-limit handoff (proactive_near_limit_handoff)"
+                      : preTurnSwitchReason === "exhausted_pre_turn_switch"
+                        ? "Quota pre-turn switch (exhausted_pre_turn_switch)"
+                        : "Provider handoff"
                   : "Merge-back context",
             startedAt: now,
             completedAt: now,
@@ -11251,6 +11630,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
+  const delegationOutcomesByParent = new Map<
+    ThreadId,
+    Array<{ readonly id: string; readonly status: string; readonly updatedAtMs: number }>
+  >();
+  const recordDelegationOutcome = (event: OrchestrationV2DomainEvent) => {
+    if (event.type !== "subagent.updated" || event.payload.origin !== "app_owned") return;
+    const status = event.payload.status;
+    if (status !== "failed" && status !== "completed") return;
+    const parentThreadId = event.payload.threadId;
+    const existing = delegationOutcomesByParent.get(parentThreadId) ?? [];
+    const filtered = existing.filter((entry) => entry.id !== event.payload.id);
+    filtered.push({
+      id: event.payload.id,
+      status,
+      updatedAtMs: DateTime.toEpochMillis(event.payload.completedAt ?? event.payload.updatedAt),
+    });
+    if (filtered.length > 12) filtered.splice(0, filtered.length - 12);
+    delegationOutcomesByParent.delete(parentThreadId);
+    delegationOutcomesByParent.set(parentThreadId, filtered);
+    if (delegationOutcomesByParent.size > 512) {
+      const oldestKey = delegationOutcomesByParent.keys().next().value;
+      if (oldestKey !== undefined) delegationOutcomesByParent.delete(oldestKey);
+    }
+  };
+
   const dispatchDelegatedTaskRequest = Effect.fn("orchestrationV2.dispatch.delegatedTaskRequest")(
     function* (
       command: Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>,
@@ -11297,6 +11701,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: command.type,
           cause: `Parent node ${command.parentNodeId} is not part of active run ${parentRun.id}.`,
         });
+      }
+      const recentDelegations = delegationOutcomesByParent.get(command.parentThreadId);
+      if (recentDelegations !== undefined && recentDelegations.length > 0) {
+        const delegationNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        const strikeCheck = evaluateDelegationStrikeBreaker({
+          outcomes: recentDelegations,
+          nowMs: delegationNowMs,
+        });
+        if (strikeCheck.tripped) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `${strikeCheck.code}: parent thread ${command.parentThreadId} hit ${strikeCheck.consecutiveFailures} consecutive delegated task failures within the circuit window.`,
+          });
+        }
       }
 
       const childProjectId = command.targetProjectId ?? parentProjection.thread.projectId;
@@ -11416,6 +11835,66 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
+
+      const delegationSettings = yield* serverSettings.getSettings.pipe(
+        Effect.mapError(
+          () =>
+            new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "Unable to verify project provider permissions for delegation.",
+            }),
+        ),
+      );
+      const delegationBindings =
+        isCrossProject || parentProjection.thread.remoteWorkspaceBound === true
+          ? Option.isSome(serverConfig)
+            ? yield* RemoteBinding.loadBindings().pipe(
+                Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+                Effect.mapError(
+                  () =>
+                    new OrchestratorDispatchError({
+                      commandId: command.commandId,
+                      commandType: command.type,
+                      cause:
+                        "Unable to load project workspace bindings to verify delegation permissions.",
+                    }),
+                ),
+              )
+            : ({} as Readonly<Record<string, unknown>>)
+          : ({} as Readonly<Record<string, unknown>>);
+      const parentDriver = resolveProviderInstanceDriver(
+        delegationSettings,
+        parentRun.providerInstanceId,
+      );
+      const parentProjectDisallowed = resolveProjectDisallowedProviders(
+        delegationSettings,
+        parentProjection.thread.projectId,
+        RemoteBinding.extractBindingDisallowedProviders(
+          delegationBindings,
+          parentProjection.thread.projectId,
+        ),
+      );
+      const targetProjectDisallowed = resolveProjectDisallowedProviders(
+        delegationSettings,
+        childProjectId,
+        RemoteBinding.extractBindingDisallowedProviders(delegationBindings, childProjectId),
+      );
+      const delegationIsolation = evaluateDelegationProviderIsolation({
+        parentDriver,
+        childDriver: targetAdapter.driver,
+        parentProjectDisallowed,
+        targetProjectDisallowed,
+      });
+      if (!delegationIsolation.allowed) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: delegationIsolation.message,
+        });
+      }
 
       const now = command.createdAt ?? (yield* DateTime.now);
       const taskNodeId = idAllocator.derive.delegatedTaskNode({
@@ -13114,10 +13593,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: runtimeRequest.responseCapability.reason,
         });
       }
+      const supportsDurableFeedback =
+        runtimeRequest.responseCapability.type === "message" &&
+        runtimeRequest.kind !== "user_input";
       if (
         command.feedback !== undefined &&
-        (runtimeRequest.responseCapability.type !== "live" ||
-          !runtimeRequest.responseCapability.supportsFeedback ||
+        ((!supportsDurableFeedback &&
+          (runtimeRequest.responseCapability.type !== "live" ||
+            !runtimeRequest.responseCapability.supportsFeedback)) ||
           runtimeRequest.kind === "user_input" ||
           command.decision !== "decline" ||
           !command.feedback.trim())
@@ -13177,6 +13660,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const replies: string[] = [];
       if (
         runtimeRequest.responseCapability.type === "message" &&
+        runtimeRequest.kind === "user_input" &&
         resolvedNodeStatus !== "cancelled"
       ) {
         if (approvalTurnItem?.type !== "user_input_request") {
@@ -13396,8 +13880,129 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         });
       }
-      if (runtimeRequest.responseCapability.type === "message") {
-        if (resolvedNodeStatus === "cancelled") return;
+      const buildDurableApprovalSummary = (
+        resolvedApprovals: ReadonlyArray<{
+          readonly id: RuntimeRequestId;
+          readonly kind: OrchestrationV2RuntimeRequest["kind"];
+          readonly decision: string;
+          readonly feedback?: string;
+          readonly answers?: Readonly<Record<string, unknown>>;
+        }>,
+      ): string => {
+        const lines: Array<string> = [];
+        for (const item of resolvedApprovals) {
+          lines.push(
+            `[Durable Approval Decision] Request ${item.id} (${item.kind}): ${item.decision}.`,
+          );
+          if (item.feedback !== undefined && item.feedback.trim().length > 0) {
+            lines.push(`Feedback: ${item.feedback.trim()}`);
+          }
+          if (item.answers !== undefined && Object.keys(item.answers).length > 0) {
+            const formattedAnswers = Object.entries(item.answers)
+              .map(
+                ([key, value]) =>
+                  `${key}: ${Array.isArray(value) ? value.join(", ") : String(value)}`,
+              )
+              .join("; ");
+            lines.push(`Answers: ${formattedAnswers}`);
+          }
+        }
+        const anyDeclined = resolvedApprovals.some(
+          (item) => item.decision === "decline" || item.decision === "cancel",
+        );
+        lines.push(
+          anyDeclined
+            ? "One or more actions were declined or cancelled. Acknowledge every decision above and proceed without running declined actions."
+            : "All pending actions were approved. Resume where you left off using these decisions.",
+        );
+        return lines.join("\n");
+      };
+      const collectResolvedDurableApprovalsForRun = (
+        records: {
+          readonly runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>;
+          readonly nodes: ReadonlyArray<OrchestrationV2ExecutionNode>;
+        },
+        sourceRunId: RunId,
+        currentOverride?: {
+          readonly id: RuntimeRequestId;
+          readonly kind: OrchestrationV2RuntimeRequest["kind"];
+          readonly decision: string;
+          readonly feedback?: string;
+          readonly answers?: Readonly<Record<string, unknown>>;
+        },
+      ) => {
+        const nodeRunIdByNodeId = new Map(records.nodes.map((node) => [node.id, node.runId]));
+        const collected: Array<{
+          readonly id: RuntimeRequestId;
+          readonly kind: OrchestrationV2RuntimeRequest["kind"];
+          readonly decision: string;
+          readonly feedback?: string;
+          readonly answers?: Readonly<Record<string, unknown>>;
+          readonly sortKey: number;
+        }> = [];
+        for (const req of records.runtimeRequests) {
+          if (req.id === currentOverride?.id) continue;
+          if (
+            req.kind === "user_input" ||
+            req.responseCapability.type !== "message" ||
+            req.status !== "resolved" ||
+            req.decision === undefined
+          ) {
+            continue;
+          }
+          if (nodeRunIdByNodeId.get(req.nodeId) !== sourceRunId) continue;
+          collected.push({
+            id: req.id,
+            kind: req.kind,
+            decision: req.decision,
+            ...(req.feedback === undefined ? {} : { feedback: req.feedback }),
+            ...(req.answers === undefined ? {} : { answers: req.answers }),
+            sortKey: DateTime.toEpochMillis(req.createdAt),
+          });
+        }
+        if (currentOverride !== undefined) {
+          collected.push({
+            ...currentOverride,
+            sortKey: DateTime.toEpochMillis(runtimeRequest.createdAt),
+          });
+        }
+        collected.sort((a, b) => a.sortKey - b.sortKey || a.id.localeCompare(b.id));
+        return collected;
+      };
+      if (
+        runtimeRequest.responseCapability.type === "message" &&
+        runtimeRequest.kind === "user_input"
+      ) {
+        const liveRecords = yield* projectionStore
+          .getThreadRecords(command.threadId, ["runs", "nodes", "runtimeRequests"])
+          .pipe(mapDispatchError(command));
+        const hasOtherPendingRequests = liveRecords.runtimeRequests.some(
+          (candidate) => candidate.id !== command.requestId && candidate.status === "pending",
+        );
+        const sourceRunId = context.node?.runId ?? latestExecutedRun(liveRecords.runs)?.id;
+        const priorDurableApprovals =
+          !hasOtherPendingRequests && sourceRunId !== undefined
+            ? collectResolvedDurableApprovalsForRun(liveRecords, sourceRunId)
+            : [];
+        if (resolvedNodeStatus === "cancelled") {
+          if (priorDurableApprovals.length > 0 && sourceRunId !== undefined) {
+            yield* Ref.update(effects, (existing) => [
+              ...existing,
+              {
+                id: `effect:approval-resume:${sourceRunId}:${command.requestId}`,
+                commandId: command.commandId,
+                threadId: command.threadId,
+                request: {
+                  type: "provider-runtime.continue",
+                  sourceRunId,
+                  resumedRequestId: command.requestId,
+                  approvalDecisionSummary: buildDurableApprovalSummary(priorDurableApprovals),
+                },
+              } satisfies PendingOrchestrationEffectV2,
+            ]);
+          }
+          return;
+        }
         let dispatchMode: Extract<
           OrchestrationV2Command,
           { type: "message.dispatch" }
@@ -13431,12 +14036,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             dispatchMode = { type: "steer_active", targetRunId: activeRun.id };
           }
         }
+        const combinedText =
+          priorDurableApprovals.length > 0
+            ? `${buildDurableApprovalSummary(priorDurableApprovals)}\n\n${replies.join("\n\n")}`
+            : replies.join("\n\n");
         const answer = {
           type: "message.dispatch" as const,
           commandId: command.commandId,
           threadId: command.threadId,
           messageId: MessageId.make(`async-answer:${command.requestId}`),
-          text: replies.join("\n\n"),
+          text: combinedText,
           attachments: Object.values(command.attachmentsByQuestionId ?? {}).flat(),
           createdBy: "user" as const,
           creationSource: "server" as const,
@@ -13444,6 +14053,61 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         };
         yield* dispatchMessage(answer, events, effects, { preserveQueueHold: true });
         return yield* recordSubagentFollowup(answer, events).pipe(mapDispatchError(answer));
+      }
+      if (
+        runtimeRequest.responseCapability.type === "message" &&
+        runtimeRequest.kind !== "user_input"
+      ) {
+        if (command.decision === undefined) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Durable approval resolution requires an explicit decision.",
+          });
+        }
+        const thread = yield* projectionStore
+          .getThread(command.threadId)
+          .pipe(mapDispatchError(command));
+        if (thread.snoozedUntil != null) {
+          yield* emitEvent({
+            type: "thread.unsnoozed",
+            threadId: command.threadId,
+            providerInstanceId: thread.providerInstanceId,
+            occurredAt: now,
+            payload: { ...thread, snoozedUntil: null, snoozedAt: null, updatedAt: now },
+          });
+        }
+        const liveRecords = yield* projectionStore
+          .getThreadRecords(command.threadId, ["runs", "nodes", "runtimeRequests"])
+          .pipe(mapDispatchError(command));
+        const hasOtherPendingRequests = liveRecords.runtimeRequests.some(
+          (candidate) => candidate.id !== command.requestId && candidate.status === "pending",
+        );
+        if (hasOtherPendingRequests) return;
+        const sourceRunId = context.node?.runId ?? latestExecutedRun(liveRecords.runs)?.id;
+        if (sourceRunId === undefined) return;
+        const resolvedApprovals = collectResolvedDurableApprovalsForRun(liveRecords, sourceRunId, {
+          id: command.requestId,
+          kind: runtimeRequest.kind,
+          decision: command.decision,
+          ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
+          ...(answers === undefined ? {} : { answers }),
+        });
+        yield* Ref.update(effects, (existing) => [
+          ...existing,
+          {
+            id: `effect:approval-resume:${sourceRunId}:${command.requestId}`,
+            commandId: command.commandId,
+            threadId: command.threadId,
+            request: {
+              type: "provider-runtime.continue",
+              sourceRunId,
+              resumedRequestId: command.requestId,
+              approvalDecisionSummary: buildDurableApprovalSummary(resolvedApprovals),
+            },
+          } satisfies PendingOrchestrationEffectV2,
+        ]);
+        return;
       }
       if (providerSessionId === null) return;
       if (runtimeRequest.kind === "user_input" && resolvedNodeStatus === "completed") {
@@ -14349,8 +15013,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const now = yield* DateTime.now;
+      let effectiveModelSelection = state.run.modelSelection;
+      if (Option.isSome(quotaRoutingOption)) {
+        const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
+          projection,
+          activeProviderThread: state.providerThread,
+          modelSelection: state.run.modelSelection,
+          freshContext: state.run.freshContext === true,
+        });
+        if (preTurnSwitch.status === "switched") {
+          effectiveModelSelection = preTurnSwitch.modelSelection;
+        }
+      }
       const resolvedRuntimePolicy = yield* runtimePolicy
-        .resolve({ thread: projection.thread, modelSelection: state.run.modelSelection })
+        .resolve({ thread: projection.thread, modelSelection: effectiveModelSelection })
         .pipe(mapDispatchError(command));
       const checkpointScope = yield* checkpointService
         .prepareRootRunScope({
@@ -16791,7 +17467,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             Effect.option,
           )
         : Option.some<Readonly<Record<string, unknown>>>({});
-      if (
+      const isRemoteTarget =
         Option.isNone(rollbackProject) ||
         Option.isNone(rollbackBindings) ||
         RemoteBinding.isRemoteProjectOrPlaceholder(
@@ -16799,8 +17475,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           projection.thread.projectId,
           Option.getOrUndefined(rollbackProject.value)?.workspaceRoot,
           projection.thread.worktreePath,
-        )
-      ) {
+        );
+      const hasValidRemoteBinding =
+        Option.isSome(rollbackProject) &&
+        Option.isSome(rollbackProject.value) &&
+        Option.isSome(rollbackBindings) &&
+        RemoteBinding.normalizedBinding(rollbackBindings.value[projection.thread.projectId]) !==
+          undefined;
+      if (isRemoteTarget && !hasValidRemoteBinding) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -16891,10 +17573,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (command.restoreFiles === false || restoresRepositories)
         )
       ) {
+        const cause =
+          isRemoteTarget && hasValidRemoteBinding && targetCheckpoint.status === "missing"
+            ? "This remote runner does not support file-level checkpoint restore (missing snapshot). Rewind the conversation without restoring files instead."
+            : isRemoteTarget && hasValidRemoteBinding && targetCheckpoint.status === "error"
+              ? "Remote checkpoint capture failed for this turn. Rewind the conversation without restoring files instead."
+              : `Checkpoint ${command.checkpointId} is ${targetCheckpoint.status} and cannot be restored.`;
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: `Checkpoint ${command.checkpointId} is ${targetCheckpoint.status} and cannot be restored.`,
+          cause,
         });
       }
       const targetScope = projection.checkpointScopes.find(
@@ -16932,6 +17620,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             path,
             fileSystem,
             projections: projectionStore,
+            isRemoteWorkspace: isRemoteTarget && hasValidRemoteBinding,
           },
         ).pipe(
           Effect.mapError(
@@ -18466,10 +19155,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         }
         const nextRun = selectedRun ?? queuedRunsInDeliveryOrder(projection)[0];
-        const nextInstanceId =
+        let nextModelSelection =
           nextRun === undefined
-            ? projection.thread.providerInstanceId
-            : queuedRunModelSelection(projection, nextRun).instanceId;
+            ? projection.thread.modelSelection
+            : queuedRunModelSelection(projection, nextRun);
+        if (Option.isSome(quotaRoutingOption) && nextRun !== undefined) {
+          const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
+            projection,
+            activeProviderThread: undefined,
+            modelSelection: nextModelSelection,
+            freshContext: nextRun.freshContext === true,
+          });
+          if (preTurnSwitch.status === "switched") {
+            nextModelSelection = preTurnSwitch.modelSelection;
+            if (
+              preTurnSwitch.reservationId !== undefined &&
+              Option.isSome(quotaRoutingOption) &&
+              typeof quotaRoutingOption.value.releasePendingTurnReservation === "function"
+            ) {
+              yield* quotaRoutingOption.value
+                .releasePendingTurnReservation(preTurnSwitch.reservationId)
+                .pipe(Effect.catchDefect(() => Effect.void));
+            }
+          }
+        }
+        const nextInstanceId = nextModelSelection.instanceId;
         // A manual start only honors a usage limit on the latest executed run.
         const latest = latestExecutedRun(runs);
         if (latest?.status === "failed" && latest.providerInstanceId === nextInstanceId) {
@@ -19589,6 +20299,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         startNextQueuedRun(command.threadId, { latestRunEnded: true }),
       );
     }
+    for (const stored of committed.storedEvents) {
+      recordDelegationOutcome(stored.event);
+    }
 
     return {
       sequence: committed.receipt.resultSequence,
@@ -19933,6 +20646,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const holdingTaskIdsByProviderThread = new Map<string, ReadonlySet<string>>();
   const settlesChildWork = (stored: OrchestrationV2StoredEvent) => {
     const { event } = stored;
+    recordDelegationOutcome(event);
     if (event.type === "subagent.updated")
       return !isOrchestrationV2WorkActive(event.payload.status);
     if (event.type !== "provider-thread.updated") return false;

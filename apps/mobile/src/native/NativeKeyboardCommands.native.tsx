@@ -12,7 +12,7 @@ interface NativeKeyboardCommandsProps extends ViewProps {
 }
 
 const NativeKeyboardCommandsView =
-  requireNativeView<NativeKeyboardCommandsProps>("T3KeyboardCommands");
+  requireNativeView<NativeKeyboardCommandsProps>("ZxczKeyboardCommands");
 
 export function NativeKeyboardCommands(
   props: PropsWithChildren<{

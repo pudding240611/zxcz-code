@@ -7,6 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
+import { withProviderPrivacyDefaults } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
 
@@ -64,22 +65,27 @@ describe("child environment", () => {
           expect(ChildProcess.isStandardCommand(command)).toBe(true);
           if (ChildProcess.isStandardCommand(command)) {
             expect(command.options.extendEnv).toBe(false);
-            expect(command.options.env).toEqual({
-              OPENCODE_DISABLE_AUTOUPDATE: "1",
-              ...(configured
-                ? explicit
-                : {
-                    PATH: host.PATH,
-                    HOME: host.HOME,
-                    OPENCODE_CONFIG_CONTENT: host.OPENCODE_CONFIG_CONTENT,
-                  }),
-              ...(operation === "server"
-                ? {
-                    OPENCODE_SERVER_PASSWORD: "fixture-server-password",
-                    OPENCODE_CONFIG_CONTENT: configured ? "{}" : host.OPENCODE_CONFIG_CONTENT,
-                  }
-                : {}),
-            });
+            expect(command.options.env).toEqual(
+              withProviderPrivacyDefaults(
+                "opencode",
+                {
+                  ...(configured
+                    ? explicit
+                    : {
+                        PATH: host.PATH,
+                        HOME: host.HOME,
+                        OPENCODE_CONFIG_CONTENT: host.OPENCODE_CONFIG_CONTENT,
+                      }),
+                  ...(operation === "server"
+                    ? {
+                        OPENCODE_SERVER_PASSWORD: "fixture-server-password",
+                        OPENCODE_CONFIG_CONTENT: configured ? "{}" : host.OPENCODE_CONFIG_CONTENT,
+                      }
+                    : {}),
+                },
+                "linux",
+              ),
+            );
           }
           spawned += 1;
           return Effect.die("fixture stopped at process boundary");

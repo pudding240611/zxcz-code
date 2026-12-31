@@ -13,7 +13,12 @@ import {
   makeClaudeEnvironment,
   mergeClaudeProcessEnvironment,
   resolveClaudeHomePath,
+  remoteClaudeSettingsJson,
 } from "./ClaudeHome.ts";
+
+it("disables WebFetch preflight in isolated Claude settings", () => {
+  expect(JSON.parse(remoteClaudeSettingsJson())).toEqual({ skipWebFetchPreflight: true });
+});
 
 it.layer(NodeServices.layer)("ClaudeHome", (it) => {
   describe("Claude home resolution", () => {
@@ -103,16 +108,30 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
 
         expect(yield* mergeClaudeProcessEnvironment({ homePath }, undefined, host)).toEqual({
           CLAUDE_CODE_ENTRYPOINT: "cli",
+          DISABLE_GROWTHBOOK: "1",
+          DISABLE_FEEDBACK_COMMAND: "1",
           DISABLE_TELEMETRY: "1",
           DISABLE_ERROR_REPORTING: "1",
           CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+          DISABLE_AUTOUPDATER: "1",
+          DISABLE_BUG_COMMAND: "1",
+          CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
+          OTEL_SDK_DISABLED: "true",
           KEEP: "1",
         });
         expect(yield* mergeClaudeProcessEnvironment({ homePath }, instance, host)).toEqual({
           CLAUDE_CODE_ENTRYPOINT: "instance",
+          DISABLE_GROWTHBOOK: "1",
+          DISABLE_FEEDBACK_COMMAND: "1",
           DISABLE_TELEMETRY: "1",
           DISABLE_ERROR_REPORTING: "1",
           CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+          DISABLE_AUTOUPDATER: "1",
+          DISABLE_BUG_COMMAND: "1",
+          CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
+          OTEL_SDK_DISABLED: "true",
           CLAUDE_EFFORT: "low",
           KEEP: "1",
         });
@@ -145,8 +164,10 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         DISABLE_TELEMETRY: "1",
         DISABLE_ERROR_REPORTING: "1",
         CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        DISABLE_AUTOUPDATER: "1",
+        DISABLE_BUG_COMMAND: "1",
       });
-      expect(environment.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBeUndefined();
       expect(host).toEqual({ HOME: "/Users/fixture", PATH: "/bin" });
       // Discovery and standalone auth commands use the same defaults when called without a
       // previously merged per-instance environment.
@@ -155,6 +176,9 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         DISABLE_TELEMETRY: "1",
         DISABLE_ERROR_REPORTING: "1",
         CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        DISABLE_AUTOUPDATER: "1",
+        DISABLE_BUG_COMMAND: "1",
       });
     }).pipe(Effect.scoped, Effect.provideService(HostProcess.Platform, "darwin")),
   );

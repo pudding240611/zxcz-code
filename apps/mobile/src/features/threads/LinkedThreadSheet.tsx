@@ -212,7 +212,7 @@ function FailureCard(props: {
       accessibilityLiveRegion="polite"
       className="gap-1 rounded-2xl border border-danger-border bg-danger px-3.5 py-3"
     >
-      <Text className="font-t3-medium text-sm text-danger-foreground">{props.failure.title}</Text>
+      <Text className="font-zxcz-medium text-sm text-danger-foreground">{props.failure.title}</Text>
       <Text className="text-sm text-danger-foreground">
         {props.failure.detail}
         {props.stale ? ` ${gt("Showing what was read before.")}` : ""}
@@ -242,7 +242,7 @@ function MobilePendingApprovalCard(props: {
         ];
   return (
     <View className="gap-2 rounded-2xl border border-border bg-subtle px-3.5 py-3">
-      <Text className="font-t3-medium text-sm text-foreground">{gt("Approval required")}</Text>
+      <Text className="font-zxcz-medium text-sm text-foreground">{gt("Approval required")}</Text>
       {approval.detail ? (
         <Text className="text-xs text-foreground-secondary">{approval.detail}</Text>
       ) : null}
@@ -285,7 +285,7 @@ function MobilePendingQuestionCard(props: {
   const builtAnswers = buildPendingUserInputAnswers(pending.questions, drafts);
   return (
     <View className="gap-2 rounded-2xl border border-border bg-subtle px-3.5 py-3">
-      <Text className="font-t3-medium text-sm text-foreground">{gt("Input needed")}</Text>
+      <Text className="font-zxcz-medium text-sm text-foreground">{gt("Input needed")}</Text>
       {pending.questions.map((question) => {
         const draft = drafts[question.id];
         return (
@@ -408,7 +408,7 @@ function LinkedThreadComposer(props: {
           accessibilityLiveRegion="polite"
           className="gap-1 rounded-2xl border border-danger-border bg-danger px-3.5 py-3"
         >
-          <Text className="font-t3-medium text-sm text-danger-foreground">
+          <Text className="font-zxcz-medium text-sm text-danger-foreground">
             {props.controlError.title}
           </Text>
           <Text className="text-xs text-danger-foreground">{props.controlError.detail}</Text>
@@ -431,7 +431,9 @@ function LinkedThreadComposer(props: {
           accessibilityLiveRegion="polite"
           className="gap-1 rounded-2xl border border-border bg-subtle px-3.5 py-3"
         >
-          <Text className="font-t3-medium text-sm text-foreground">{props.restriction.title}</Text>
+          <Text className="font-zxcz-medium text-sm text-foreground">
+            {props.restriction.title}
+          </Text>
           <Text className="text-xs text-foreground-secondary">{props.restriction.detail}</Text>
           {props.restriction.retryable && props.onRetryControlState ? (
             <View className="mt-1 self-start">
@@ -457,7 +459,7 @@ function LinkedThreadComposer(props: {
           />
         ) : (
           <View className="gap-1 rounded-2xl border border-border bg-subtle px-3.5 py-3">
-            <Text className="font-t3-medium text-sm text-foreground">
+            <Text className="font-zxcz-medium text-sm text-foreground">
               {gt("Approval requires a full-access link")}
             </Text>
             <Text className="text-xs text-foreground-secondary">
@@ -480,7 +482,7 @@ function LinkedThreadComposer(props: {
           />
         ) : props.questionRestriction ? (
           <View className="gap-1 rounded-2xl border border-border bg-subtle px-3.5 py-3">
-            <Text className="font-t3-medium text-sm text-foreground">
+            <Text className="font-zxcz-medium text-sm text-foreground">
               {props.questionRestriction.title}
             </Text>
             <Text className="text-xs text-foreground-secondary">
@@ -534,7 +536,7 @@ function LinkedThreadComposer(props: {
       ) : (
         <ReadOnlyComposerBar>
           <View accessible className="min-w-0 flex-1 gap-0.5">
-            <Text numberOfLines={1} className="font-t3-bold text-sm text-foreground">
+            <Text numberOfLines={1} className="font-zxcz-bold text-sm text-foreground">
               <T>Read-only</T>
             </Text>
             <Text numberOfLines={1} className="font-sans text-xs text-foreground-secondary">
@@ -778,7 +780,7 @@ export function LinkedThreadView(props: {
                   accessibilityLiveRegion="polite"
                   className="gap-1 rounded-2xl border border-danger-border bg-danger px-3.5 py-3"
                 >
-                  <Text className="font-t3-medium text-sm text-danger-foreground">
+                  <Text className="font-zxcz-medium text-sm text-danger-foreground">
                     {gt("{label} is not reachable from this device", {
                       label: connectState.label,
                     })}

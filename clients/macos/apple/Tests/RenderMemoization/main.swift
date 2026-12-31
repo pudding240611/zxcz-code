@@ -304,4 +304,253 @@ checkSidebarGroupingCache()
 checkSidebarVisibilityAndPresentationHelpers()
 checkServerSettingsCache()
 checkRunSpeedBaselineOnExistingRun()
-print("Render memoization tests (sidebar grouping, settings decode cache, run speed baseline) passed.")
+// Provider auth expiry & re-authentication detection (#468 parity)
+precondition(ProviderAuthHealth.isAuthExpiredMessage("OAuth refresh token was revoked"))
+precondition(ProviderAuthHealth.isAuthExpiredMessage("invalid_grant: refresh token expired"))
+precondition(ProviderAuthHealth.isAuthExpiredMessage("HTTP 401 unauthorized"))
+precondition(ProviderAuthHealth.isAuthExpiredMessage("authentication_error: token has expired"))
+precondition(ProviderAuthHealth.isAuthExpiredMessage("Session expired. Sign in again."))
+precondition(ProviderAuthHealth.isAuthExpiredMessage("Unauthorized request"))
+
+// Non-auth HTTP/gateway errors and quota-scoped unauthorized must NOT trigger false expiry.
+precondition(!ProviderAuthHealth.isAuthExpiredMessage(nil))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("   "))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("HTTP 403 Forbidden: unauthorized"))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("HTTP 429 rate limited: invalid_grant"))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("HTTP 503 service unavailable"))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("502 Bad Gateway"))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("Unauthorized to read usage quota for this plan"))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("Network timeout ECONNRESET"))
+
+// Reauth precedence, usage-only expiry, and reverse recovery.
+precondition(
+    ProviderAuthHealth.isReauthRequired(
+        enabled: true, installed: true, authStatus: "authenticated",
+        message: "OAuth token expired", usageUnavailableMessage: nil
+    )
+)
+precondition(
+    ProviderAuthHealth.isReauthRequired(
+        enabled: true, installed: true, authStatus: "unauthenticated",
+        message: nil, usageUnavailableMessage: "HTTP 401 unauthorized"
+    )
+)
+// Recovery: once authStatus returns to "authenticated" and message clears, stale usageUnavailableMessage must NOT keep reauth stuck.
+precondition(
+    !ProviderAuthHealth.isReauthRequired(
+        enabled: true, installed: true, authStatus: "authenticated",
+        message: nil, usageUnavailableMessage: "HTTP 401 unauthorized"
+    )
+)
+precondition(
+    !ProviderAuthHealth.isReauthRequired(
+        enabled: false, installed: true, authStatus: "unauthenticated",
+        message: "HTTP 401 unauthorized", usageUnavailableMessage: nil
+    )
+)
+precondition(!ProviderAuthHealth.isSignedIn(authStatus: "authenticated", reauthRequired: true))
+precondition(ProviderAuthHealth.isSignedIn(authStatus: "authenticated", reauthRequired: false))
+precondition(ProviderAuthHealth.isSignedIn(authStatus: "unknown", reauthRequired: false, authFlowPhase: "succeeded"))
+
+let expiredSummary = ProviderAuthHealth.summary(
+    driver: "codex", enabled: true, installed: true, status: "warning",
+    authStatus: "authenticated", authType: "chatgpt", authLabel: "ChatGPT Plus",
+    message: "Refresh token was revoked", usageUnavailableMessage: nil,
+    canAuthenticate: true, canInstall: true, canLogout: true
+)
+precondition(expiredSummary.statusKind == .error)
+precondition(expiredSummary.reauthRequired && expiredSummary.needsSignIn && !expiredSummary.isSignedIn)
+precondition(expiredSummary.actionTitle == "Re-authenticate")
+precondition(expiredSummary.headline == "Re-authentication required · ChatGPT Plus")
+
+let recoveredSummary = ProviderAuthHealth.summary(
+    driver: "codex", enabled: true, installed: true, status: "ready",
+    authStatus: "authenticated", authType: "chatgpt", authLabel: "ChatGPT Plus",
+    message: nil, usageUnavailableMessage: nil,
+    canAuthenticate: true, canInstall: true, canLogout: true
+)
+precondition(recoveredSummary.statusKind == .ready)
+precondition(!recoveredSummary.reauthRequired && !recoveredSummary.needsSignIn && recoveredSummary.isSignedIn)
+precondition(recoveredSummary.actionTitle == "Setup")
+
+let agyUnchecked = ProviderAuthHealth.summary(
+    driver: "antigravity", enabled: true, installed: true, status: "warning",
+    authStatus: "unknown", authType: "oauth-personal", authLabel: nil,
+    message: nil, usageUnavailableMessage: nil,
+    canAuthenticate: true, canInstall: false, canLogout: true
+)
+precondition(agyUnchecked.statusKind == .neutral && agyUnchecked.headline == "Installed · Sign-in not checked")
+
+let notice = ProviderAuthHealth.threadAuthNotice(
+    instanceId: "codex", displayName: "Codex", enabled: true, installed: true,
+    authStatus: "unauthenticated", message: "HTTP 401 unauthorized", usageUnavailableMessage: nil,
+    canAuthenticate: true
+)
+precondition(notice?.kind == .reauthRequired && notice?.canAuthenticate == true)
+let clearedNotice = ProviderAuthHealth.threadAuthNotice(
+    instanceId: "codex", displayName: "Codex", enabled: true, installed: true,
+    authStatus: "authenticated", message: nil, usageUnavailableMessage: "HTTP 401 unauthorized",
+    canAuthenticate: true
+)
+precondition(clearedNotice == nil)
+
+// Deduplication of pane-level auth error vs thread provider notice requires matching origin provider.
+precondition(
+    ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
+        paneError: "HTTP 401 unauthorized: session expired",
+        paneErrorOriginProviderId: "codex",
+        threadProviderNotice: notice
+    )
+)
+precondition(
+    !ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
+        paneError: "HTTP 401 unauthorized: session expired",
+        paneErrorOriginProviderId: "claudeAgent",
+        threadProviderNotice: notice
+    )
+)
+precondition(
+    !ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
+        paneError: "Network timeout while sending message",
+        paneErrorOriginProviderId: "codex",
+        threadProviderNotice: notice
+    )
+)
+precondition(
+    ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
+        paneError: "OAuth refresh token was revoked",
+        errorBoundProviderInstanceId: "codex",
+        currentProviderInstanceId: "codex",
+        wasExplicitAuthFailure: true,
+        isNowHealthyAuthenticated: true
+    )
+)
+// Unrelated provider change or disabling the bound provider must NOT clear the pane's 401 error.
+precondition(
+    !ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
+        paneError: "OAuth refresh token was revoked",
+        errorBoundProviderInstanceId: "codex",
+        currentProviderInstanceId: "claudeAgent",
+        wasExplicitAuthFailure: true,
+        isNowHealthyAuthenticated: true
+    )
+)
+precondition(
+    !ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
+        paneError: "OAuth refresh token was revoked",
+        errorBoundProviderInstanceId: "codex",
+        currentProviderInstanceId: "codex",
+        wasExplicitAuthFailure: true,
+        isNowHealthyAuthenticated: false
+    )
+)
+precondition(
+    !ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
+        paneError: "OAuth refresh token was revoked",
+        errorBoundProviderInstanceId: "codex",
+        currentProviderInstanceId: "codex",
+        wasExplicitAuthFailure: false,
+        isNowHealthyAuthenticated: true
+    )
+)
+precondition(
+    !ProviderAuthHealth.isExplicitAuthFailureState(
+        enabled: false, installed: true, authStatus: "unauthenticated",
+        message: "HTTP 401 unauthorized", usageUnavailableMessage: nil
+    )
+)
+precondition(
+    !ProviderAuthHealth.isExplicitAuthFailureState(
+        enabled: true, installed: false, authStatus: "unauthenticated",
+        message: "HTTP 401 unauthorized", usageUnavailableMessage: nil
+    )
+)
+precondition(
+    ProviderAuthHealth.isExplicitAuthFailureState(
+        enabled: true, installed: true, authStatus: "unauthenticated",
+        message: nil, usageUnavailableMessage: nil
+    )
+)
+// BoundPaneAuthErrorState freezes originProviderInstanceId across model switches and rejects disable->enable false recovery.
+var boundDisableTest = BoundPaneAuthErrorState.capture(
+    paneError: "HTTP 401 unauthorized",
+    visitId: 7,
+    originProviderInstanceId: "codex",
+    originIsExplicitAuthFailure: false
+)!
+// Disabling codex is NOT an explicit auth failure, so re-enabling codex must NOT auto-clear the error.
+precondition(!boundDisableTest.evaluateOriginUpdate(originProviderId: "codex", isEnabled: false, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: false))
+precondition(!boundDisableTest.evaluateOriginUpdate(originProviderId: "codex", isEnabled: true, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: true))
+
+// Even if explicit auth failure was already observed, disabling or uninstalling resets the failure flag so
+// a subsequent re-enable reporting authenticated does NOT masquerade as in-place re-authentication recovery.
+var boundFailedThenDisabled = BoundPaneAuthErrorState.capture(
+    paneError: "HTTP 401 unauthorized",
+    visitId: 7,
+    originProviderInstanceId: "codex",
+    originIsExplicitAuthFailure: true
+)!
+precondition(!boundFailedThenDisabled.evaluateOriginUpdate(originProviderId: "codex", isEnabled: false, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: false))
+precondition(!boundFailedThenDisabled.observedExplicitAuthFailure)
+precondition(!boundFailedThenDisabled.evaluateOriginUpdate(originProviderId: "codex", isEnabled: true, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: true))
+
+var boundFailedThenUninstalled = BoundPaneAuthErrorState.capture(
+    paneError: "HTTP 401 unauthorized",
+    visitId: 7,
+    originProviderInstanceId: "codex",
+    originIsExplicitAuthFailure: true
+)!
+precondition(!boundFailedThenUninstalled.evaluateOriginUpdate(originProviderId: "codex", isEnabled: true, isInstalled: false, isExplicitAuthFailure: false, isHealthyAuthenticated: false))
+precondition(!boundFailedThenUninstalled.observedExplicitAuthFailure)
+precondition(!boundFailedThenUninstalled.evaluateOriginUpdate(originProviderId: "codex", isEnabled: true, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: true))
+
+// Switching to claudeAgent recovering must NEVER clear codex's frozen error.
+var boundSwitchTest = BoundPaneAuthErrorState.capture(
+    paneError: "HTTP 401 unauthorized",
+    visitId: 7,
+    originProviderInstanceId: "codex",
+    originIsExplicitAuthFailure: true
+)!
+precondition(!boundSwitchTest.evaluateOriginUpdate(originProviderId: "claudeAgent", isEnabled: true, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: true))
+// Only when the frozen origin provider ("codex") itself transitions to healthy authenticated does it auto-clear.
+precondition(boundSwitchTest.evaluateOriginUpdate(originProviderId: "codex", isEnabled: true, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: true))
+precondition(
+    !ProviderAuthHealth.isHealthyAuthenticated(
+        enabled: false, installed: true, authStatus: "authenticated",
+        message: nil, usageUnavailableMessage: nil
+    )
+)
+precondition(
+    ProviderAuthHealth.isHealthyAuthenticated(
+        enabled: true, installed: true, authStatus: "authenticated",
+        message: nil, usageUnavailableMessage: "HTTP 401 unauthorized"
+    )
+)
+precondition(
+    !ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
+        paneError: "Disk quota exceeded",
+        errorBoundProviderInstanceId: "codex",
+        currentProviderInstanceId: "codex",
+        wasExplicitAuthFailure: true,
+        isNowHealthyAuthenticated: true
+    )
+)
+
+// Model picker search matches providers by display name, instanceId, or driver.
+precondition(
+    ProviderAuthHealth.providerMatchesSearchQuery(
+        query: "anti", displayName: "A_ultra", instanceId: "antigravity_a2", driver: "antigravity"
+    )
+)
+precondition(
+    ProviderAuthHealth.providerMatchesSearchQuery(
+        query: "ultra", displayName: "A_ultra", instanceId: "antigravity_a2", driver: "antigravity"
+    )
+)
+precondition(
+    !ProviderAuthHealth.providerMatchesSearchQuery(
+        query: "claude", displayName: "A_ultra", instanceId: "antigravity_a2", driver: "antigravity"
+    )
+)
+
+print("Render memoization tests (sidebar grouping, settings decode cache, run speed baseline, provider auth health) passed.")

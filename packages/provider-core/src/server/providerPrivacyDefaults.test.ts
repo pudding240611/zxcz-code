@@ -8,17 +8,33 @@ import {
 } from "./instanceEnvironment.ts";
 
 const cases = [
+  ["antigravity", { DO_NOT_TRACK: "1" }],
   [
     "claudeAgent",
     {
+      DISABLE_GROWTHBOOK: "1",
+      DISABLE_FEEDBACK_COMMAND: "1",
       DISABLE_TELEMETRY: "1",
       DISABLE_ERROR_REPORTING: "1",
       CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      DISABLE_AUTOUPDATER: "1",
+      DISABLE_BUG_COMMAND: "1",
+      CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
+      OTEL_SDK_DISABLED: "true",
     },
   ],
+  ["codex", { DO_NOT_TRACK: "1" }],
   ["grok", { GROK_DISABLE_AUTOUPDATER: "1" }],
   ["muse", { MUSE_NO_AUTO_UPDATE: "1" }],
-  ["opencode", { OPENCODE_DISABLE_AUTOUPDATE: "1" }],
+  [
+    "opencode",
+    {
+      OPENCODE_DISABLE_AUTOUPDATE: "1",
+      OPENCODE_DISABLE_MODELS_FETCH: "1",
+      OPENCODE_DISABLE_CLAUDE_CODE: "1",
+    },
+  ],
   ["pi", { PI_TELEMETRY: "0", PI_SKIP_VERSION_CHECK: "1" }],
 ] as const;
 
@@ -31,11 +47,9 @@ describe("provider privacy defaults", () => {
 
   it.each([
     "acp",
-    "codex",
     "cursor",
     "fx",
     "kiro",
-    "antigravity",
     "copilot",
     "gemini",
     "kimi",
@@ -56,9 +70,16 @@ describe("provider privacy defaults", () => {
       }),
     ).toEqual({
       PATH: "/bin",
+      DISABLE_GROWTHBOOK: "1",
+      DISABLE_FEEDBACK_COMMAND: "1",
       DISABLE_TELEMETRY: "1",
       DISABLE_ERROR_REPORTING: "1",
       CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      DISABLE_AUTOUPDATER: "1",
+      DISABLE_BUG_COMMAND: "1",
+      CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
+      OTEL_SDK_DISABLED: "true",
     });
     expect(
       withProviderPrivacyDefaults("pi", { PATH: "/bin", pi_telemetry: undefined }, "win32"),

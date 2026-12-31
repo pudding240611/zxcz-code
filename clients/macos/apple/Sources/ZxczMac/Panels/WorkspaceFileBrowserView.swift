@@ -46,6 +46,8 @@ struct WorkspaceFileBrowserView: View {
     @State private var searchQuery: String = ""
     @State private var searchHits: [SearchHit] = []
     @State private var isSearching = false
+    @State private var searchGeneration: UInt64 = 0
+    @FocusState private var isSearchFieldFocused: Bool
 
     @State private var selectedFilePath: String?
     @State private var selectedFileLine: Int?
@@ -55,7 +57,11 @@ struct WorkspaceFileBrowserView: View {
     @State private var fileLineStartOffsets: [Int] = [0]
     @State private var fileByteLength: Int = 0
     @State private var fileLineCount: Int = 1
+    @State private var filePreviewTruncated: Bool = false
+    @State private var filePreviewVisibleLineCount: Int = 0
     @State private var fileRevision: UInt64 = 0
+    @State private var fileScrollToken: UInt64 = 0
+    @State private var openFileGeneration: UInt64 = 0
     @State private var highlightedStyleKey: String = ""
     @State private var isLoadingFile = false
     @State private var fileError: String?
@@ -86,16 +92,21 @@ struct WorkspaceFileBrowserView: View {
                 openFile(requestedFile.path, line: requestedFile.line)
             }
         }
+        .onChange(of: leftMode) { _, mode in
+            isSearchFieldFocused = (mode == .search)
+        }
         .onDisappear {
             loadDirTask?.cancel()
             openFileTask?.cancel()
+            openFileGeneration &+= 1
             searchTask?.cancel()
+            searchGeneration &+= 1
         }
         .onChange(of: cwd) { _, _ in
             openFileTask?.cancel()
             openFileTask = nil
-            searchTask?.cancel()
-            searchTask = nil
+            openFileGeneration &+= 1
+            clearCodeSearch()
             currentDir = ""
             selectedFilePath = nil
             selectedFileLine = nil
@@ -104,11 +115,11 @@ struct WorkspaceFileBrowserView: View {
             filePreviewHighlighted = nil
             fileLineStartOffsets = [0]
             fileLineCount = 1
+            filePreviewTruncated = false
+            filePreviewVisibleLineCount = 0
             highlightedStyleKey = ""
             fileError = nil
             isLoadingFile = false
-            searchHits = []
-            isSearching = false
             loadDirectory("")
         }
     }
@@ -209,13 +220,33 @@ struct WorkspaceFileBrowserView: View {
                     TextField("Search code in project…", text: $searchQuery)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12))
+                        .focused($isSearchFieldFocused)
                         .onSubmit { runContentSearch() }
+                        .onExitCommand {
+                            if !searchQuery.isEmpty || isSearching || !searchHits.isEmpty {
+                                clearCodeSearch()
+                            } else {
+                                leftMode = .browse
+                            }
+                        }
+                    if !searchQuery.isEmpty || !searchHits.isEmpty {
+                        Button {
+                            clearCodeSearch()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(theme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear code search")
+                    }
                     Button {
                         runContentSearch()
                     } label: {
                         Image(systemName: "magnifyingglass")
                     }
                     .controlSize(.small)
+                    .accessibilityLabel("Run project search")
                     .disabled(isSearching || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .padding(8)
@@ -231,7 +262,7 @@ struct WorkspaceFileBrowserView: View {
                 } else {
                     List(searchHits) { hit in
                         Button {
-                            openFile(hit.path)
+                            openFile(hit.path, line: hit.line)
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 4) {
@@ -314,12 +345,20 @@ struct WorkspaceFileBrowserView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     if let line = selectedFileLine {
-                        Text("L\(line)")
+                        let beyondPreview = !isLoadingFile
+                            && filePreviewText != nil
+                            && filePreviewTruncated
+                            && line > filePreviewVisibleLineCount
+                        Text(beyondPreview ? "L\(line) · beyond preview" : "L\(line)")
                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(theme.accent)
+                            .foregroundStyle(beyondPreview ? theme.statusWarningText : theme.accentText)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
-                            .background(theme.accent.opacity(0.14), in: Capsule())
+                            .background(
+                                beyondPreview ? theme.statusWarning.opacity(0.15) : theme.accentSoft,
+                                in: Capsule()
+                            )
+                            .help(beyondPreview ? "Line \(line) is beyond the truncated preview; scrolled to end of preview." : "Line \(line)")
                     }
                     if fileByteLength > 0 {
                         Text(ByteCountFormatter.string(fromByteCount: Int64(fileByteLength), countStyle: .file))
@@ -367,10 +406,16 @@ struct WorkspaceFileBrowserView: View {
                             .foregroundColor: NSColor.labelColor,
                         ]
                     )
+                    let isSelectedLineBeyondPreview = selectedFileLine.map {
+                        filePreviewTruncated && $0 > filePreviewVisibleLineCount
+                    } ?? false
+                    let scrollTargetLine = isSelectedLineBeyondPreview ? fileLineCount : selectedFileLine
                     WorkspaceCodeTextView(
                         attributedText: attributed,
                         revision: fileRevision,
                         lineStarts: fileLineStartOffsets,
+                        targetLine: scrollTargetLine,
+                        targetLineToken: fileScrollToken,
                         showLineNumbers: prefs.showCodeLineNumbers && fileLineCount > 1,
                         fontSize: prefs.codeFontSize
                     )
@@ -456,6 +501,9 @@ struct WorkspaceFileBrowserView: View {
 
     private func openFile(_ relativePath: String, line: Int? = nil) {
         openFileTask?.cancel()
+        openFileTask = nil
+        openFileGeneration &+= 1
+        let activeGen = openFileGeneration
         selectedFilePath = relativePath
         selectedFileLine = line
         isLoadingFile = true
@@ -465,6 +513,8 @@ struct WorkspaceFileBrowserView: View {
         filePreviewHighlighted = nil
         fileLineStartOffsets = [0]
         fileLineCount = 1
+        filePreviewTruncated = false
+        filePreviewVisibleLineCount = 0
         highlightedStyleKey = ""
         let envId = store.activeProfile?.environmentId
         let gen = store.connectionGeneration
@@ -478,11 +528,17 @@ struct WorkspaceFileBrowserView: View {
                 let res = try await store.runTypedCore(environmentId: envId, on: gen) { core, env in
                     try core.readProjectFile(environmentId: env, cwd: targetCwd, relativePath: relativePath)
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, openFileGeneration == activeGen else { return }
                 let text = res.contents
                 let byteLen = Int(res.byteLength)
-                let prepared = await Task.detached(priority: .userInitiated) { () -> (preview: String, lineStarts: [Int], highlighted: UncheckedAttributedBox) in
-                    let preview = Self.truncateUTF8Preview(text, maxBytes: 120_000)
+                let serverTruncated = res.truncated
+                let prepared = await Task.detached(priority: .userInitiated) { () -> (slice: WorkspaceFilePreviewSlice, lineStarts: [Int], highlighted: UncheckedAttributedBox) in
+                    let slice = WorkspaceFilePreviewTruncation.truncateUTF8(
+                        text,
+                        maxBytes: 120_000,
+                        serverTruncated: serverTruncated
+                    )
+                    let preview = slice.previewText
                     var lineStarts: [Int] = [0]
                     lineStarts.reserveCapacity(512)
                     var utf16Offset = 0
@@ -500,36 +556,55 @@ struct WorkspaceFileBrowserView: View {
                         lineHeight: ceil(fontSize * 1.4),
                         cacheable: true
                     )
-                    return (preview, lineStarts, UncheckedAttributedBox(value: highlighted))
+                    return (slice, lineStarts, UncheckedAttributedBox(value: highlighted))
                 }.value
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, openFileGeneration == activeGen else { return }
                 fileContents = text
                 fileByteLength = byteLen
-                filePreviewText = prepared.preview
+                filePreviewText = prepared.slice.previewText
                 filePreviewHighlighted = prepared.highlighted.value
                 fileLineStartOffsets = prepared.lineStarts
                 fileLineCount = prepared.lineStarts.count
+                filePreviewTruncated = prepared.slice.truncated
+                filePreviewVisibleLineCount = prepared.slice.visibleSourceLineCount
                 fileRevision &+= 1
+                fileScrollToken &+= 1
                 highlightedStyleKey = "\(fileRevision):\(scheme == .dark ? "d" : "l"):\(Double(fontSize))"
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, openFileGeneration == activeGen else { return }
                 let friendly = ClientStore.friendlyError(error)
                 fileError = Self.isRemoteWorkspaceIndexingDisabled(friendly)
                     ? "Direct file reading is disabled for remote workspaces."
                     : Self.extractReadableRpcMessage(friendly)
             }
-            if !Task.isCancelled {
+            if !Task.isCancelled, openFileGeneration == activeGen {
                 isLoadingFile = false
             }
         }
     }
 
+    private func clearCodeSearch() {
+        searchTask?.cancel()
+        searchTask = nil
+        searchGeneration &+= 1
+        searchQuery = ""
+        searchHits = []
+        isSearching = false
+    }
+
     private func runContentSearch() {
         searchTask?.cancel()
+        searchTask = nil
+        searchGeneration &+= 1
+        let activeGen = searchGeneration
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return }
+        guard !q.isEmpty else {
+            searchHits = []
+            isSearching = false
+            return
+        }
         isSearching = true
         let envId = store.activeProfile?.environmentId
         let gen = store.connectionGeneration
@@ -547,7 +622,7 @@ struct WorkspaceFileBrowserView: View {
                         useRegex: false
                     )
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, searchGeneration == activeGen else { return }
                 searchHits = raw.map { item in
                     SearchHit(
                         path: item.path,
@@ -558,11 +633,11 @@ struct WorkspaceFileBrowserView: View {
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, searchGeneration == activeGen else { return }
                 searchHits = []
                 entriesError = Self.extractReadableRpcMessage(ClientStore.friendlyError(error))
             }
-            if !Task.isCancelled {
+            if !Task.isCancelled, searchGeneration == activeGen {
                 isSearching = false
             }
         }
@@ -597,16 +672,6 @@ struct WorkspaceFileBrowserView: View {
         }
         return raw.count > 200 ? String(raw.prefix(200)) + "…" : raw
     }
-
-    private nonisolated static func truncateUTF8Preview(_ text: String, maxBytes: Int) -> String {
-        let utf8 = text.utf8
-        guard utf8.count > maxBytes else { return text }
-        var end = utf8.index(utf8.startIndex, offsetBy: maxBytes)
-        while end > utf8.startIndex && (utf8[end] & 0xC0) == 0x80 {
-            end = utf8.index(before: end)
-        }
-        return String(decoding: utf8[..<end], as: UTF8.self) + "\n\n… (truncated preview)"
-    }
 }
 
 private struct UncheckedAttributedBox: @unchecked Sendable {
@@ -617,6 +682,8 @@ private struct WorkspaceCodeTextView: NSViewRepresentable {
     let attributedText: NSAttributedString
     let revision: UInt64
     let lineStarts: [Int]
+    let targetLine: Int?
+    let targetLineToken: UInt64
     let showLineNumbers: Bool
     let fontSize: Double
 
@@ -674,6 +741,7 @@ private struct WorkspaceCodeTextView: NSViewRepresentable {
         applyContent(to: textView, ruler: ruler, scrollView: scrollView, coordinator: context.coordinator)
     }
 
+    @MainActor
     private func applyContent(
         to textView: NSTextView,
         ruler: WorkspaceLineNumberRulerView,
@@ -682,6 +750,7 @@ private struct WorkspaceCodeTextView: NSViewRepresentable {
     ) {
         let attributedIdentity = ObjectIdentifier(attributedText)
         let revisionChanged = coordinator.lastRevision != revision
+        let targetChanged = coordinator.lastTargetLineToken != targetLineToken
         let textChanged = coordinator.lastAttributedIdentity != attributedIdentity || revisionChanged
         if textChanged {
             coordinator.lastRevision = revision
@@ -689,11 +758,56 @@ private struct WorkspaceCodeTextView: NSViewRepresentable {
             textView.textStorage?.setAttributedString(attributedText)
         }
         ruler.update(lineStarts: lineStarts, fontSize: CGFloat(fontSize))
-        if revisionChanged {
-            textView.scroll(.zero)
+        if revisionChanged || targetChanged {
+            coordinator.lastTargetLineToken = targetLineToken
+            if let targetLine, targetLine > 0, !lineStarts.isEmpty {
+                Self.scrollToLine(targetLine, in: textView, lineStarts: lineStarts)
+                if textView.window == nil || scrollView.bounds.height <= 0 {
+                    let expectedRevision = revision
+                    let expectedToken = targetLineToken
+                    let capturedStarts = lineStarts
+                    Task { @MainActor [weak textView, weak coordinator, weak ruler] in
+                        await Task.yield()
+                        guard let textView,
+                              let coordinator,
+                              coordinator.lastRevision == expectedRevision,
+                              coordinator.lastTargetLineToken == expectedToken else { return }
+                        Self.scrollToLine(targetLine, in: textView, lineStarts: capturedStarts)
+                        ruler?.needsDisplay = true
+                    }
+                }
+            } else if revisionChanged {
+                textView.scroll(.zero)
+            }
             ruler.needsDisplay = true
         }
         ModernScrollbarsManager.shared.patch(scrollView: scrollView)
+    }
+
+    @MainActor
+    private static func scrollToLine(_ targetLine: Int, in textView: NSTextView, lineStarts: [Int]) {
+        let totalLength = (textView.string as NSString).length
+        guard totalLength > 0, !lineStarts.isEmpty else {
+            textView.scroll(.zero)
+            return
+        }
+        let lineIndex = min(max(targetLine - 1, 0), lineStarts.count - 1)
+        let startOffset = min(max(lineStarts[lineIndex], 0), totalLength)
+        let nextStart = (lineIndex + 1 < lineStarts.count)
+            ? min(max(lineStarts[lineIndex + 1], startOffset), totalLength)
+            : totalLength
+        var length = nextStart - startOffset
+        if length > 0 && lineIndex + 1 < lineStarts.count {
+            length -= 1
+        }
+        let range = NSRange(location: startOffset, length: max(length, 0))
+        if let layoutManager = textView.layoutManager, let textContainer = textView.textContainer {
+            layoutManager.ensureLayout(for: textContainer)
+        }
+        textView.scrollRangeToVisible(range)
+        if range.length > 0, textView.window != nil {
+            textView.showFindIndicator(for: range)
+        }
     }
 
     @MainActor
@@ -701,9 +815,11 @@ private struct WorkspaceCodeTextView: NSViewRepresentable {
         weak var textView: NSTextView?
         weak var rulerView: WorkspaceLineNumberRulerView?
         var lastRevision: UInt64 = .max
+        var lastTargetLineToken: UInt64 = .max
         var lastAttributedIdentity: ObjectIdentifier?
 
         func bind(scrollView: NSScrollView, textView: NSTextView, ruler: WorkspaceLineNumberRulerView) {
+            NotificationCenter.default.removeObserver(self)
             self.textView = textView
             self.rulerView = ruler
             NotificationCenter.default.addObserver(
@@ -712,6 +828,10 @@ private struct WorkspaceCodeTextView: NSViewRepresentable {
                 name: NSView.boundsDidChangeNotification,
                 object: scrollView.contentView
             )
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
         }
 
         @objc private func clipBoundsDidChange(_ note: Notification) {

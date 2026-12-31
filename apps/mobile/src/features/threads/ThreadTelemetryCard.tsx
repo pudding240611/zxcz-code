@@ -253,8 +253,8 @@ function MobileMetricTile({
         <Text
           className={
             highlight
-              ? "text-sm font-t3-medium text-emerald-500"
-              : "text-sm font-t3-medium text-foreground"
+              ? "text-sm font-zxcz-medium text-emerald-500"
+              : "text-sm font-zxcz-medium text-foreground"
           }
           numberOfLines={1}
         >
@@ -333,7 +333,7 @@ export function ThreadTelemetryCard({
                     : "size-2 rounded-full bg-foreground-muted"
                 }
               />
-              <Text className="text-xs font-t3-medium text-foreground-muted">
+              <Text className="text-xs font-zxcz-medium text-foreground-muted">
                 {gt("{count} running", { count: runningCount })}
               </Text>
             </View>
@@ -372,7 +372,7 @@ export function ThreadTelemetryCard({
       {contextWindow !== null ? (
         <View className="gap-1.5 rounded-xl border border-border-subtle bg-subtle/50 px-3 py-2">
           <View className="flex-row items-baseline justify-between gap-2">
-            <Text className="text-xs font-t3-medium text-foreground">{gt("Context window")}</Text>
+            <Text className="text-xs font-zxcz-medium text-foreground">{gt("Context window")}</Text>
             <Text className="text-xs text-foreground-muted">
               {usedPct !== null && maxTokens !== null
                 ? `${usedPct.toFixed(1)}% (${formatTelemetryTokens(usedTokens)} / ${formatTelemetryTokens(maxTokens)})`
@@ -396,7 +396,7 @@ export function ThreadTelemetryCard({
           onPress={onOpenQuotas}
           className="items-center justify-center rounded-xl border border-border-subtle bg-subtle/50 px-3 py-2 active:opacity-75"
         >
-          <Text className="text-xs font-t3-medium text-foreground">{gt("View quotas")}</Text>
+          <Text className="text-xs font-zxcz-medium text-foreground">{gt("View quotas")}</Text>
         </Pressable>
       ) : null}
     </View>
@@ -455,7 +455,7 @@ function MobileThreadTelemetryRowContent(props: {
               type="monochrome"
             />
             {quotaSummary.headline ? (
-              <Text className={`text-xs font-t3-medium ${quotaToneClassName}`} numberOfLines={1}>
+              <Text className={`text-xs font-zxcz-medium ${quotaToneClassName}`} numberOfLines={1}>
                 {quotaSummary.headline}
               </Text>
             ) : null}
@@ -544,7 +544,7 @@ function MobileThreadTelemetryRowContent(props: {
                   <Text
                     className={
                       part.highlight
-                        ? "text-xs font-t3-medium text-emerald-500"
+                        ? "text-xs font-zxcz-medium text-emerald-500"
                         : "text-xs text-foreground"
                     }
                   >
@@ -577,7 +577,7 @@ function MobileThreadTelemetryRowContent(props: {
               tintColorClassName="accent-icon-muted"
               type="monochrome"
             />
-            <Text className={`text-xs font-t3-medium ${quotaToneClassName}`} numberOfLines={1}>
+            <Text className={`text-xs font-zxcz-medium ${quotaToneClassName}`} numberOfLines={1}>
               {quotaSummary.headline}
             </Text>
           </Pressable>

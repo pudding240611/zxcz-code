@@ -1,6 +1,7 @@
 import type {
   ApplicationStoredEvent,
   OrchestrationProjectShell,
+  OrchestrationV2NeedsYouReason,
   OrchestrationV2OlderSettledCount,
   OrchestrationV2OlderSettledThreads,
   OrchestrationV2ShellSnapshot,
@@ -261,6 +262,29 @@ function omitIdleSubagentShellsWith(
   );
 }
 
+export function deriveNeedsYouReasons(
+  thread: Pick<
+    OrchestrationV2ThreadShell,
+    "pendingRuntimeRequest" | "lastErrorCode" | "remoteStopStatus"
+  >,
+): ReadonlyArray<OrchestrationV2NeedsYouReason> {
+  const reasons: Array<OrchestrationV2NeedsYouReason> = [];
+  if (thread.pendingRuntimeRequest !== null) {
+    reasons.push(
+      thread.pendingRuntimeRequest.kind === "user_input"
+        ? "pending_user_input"
+        : "pending_approval",
+    );
+  }
+  if (thread.lastErrorCode === "stalled_terminal") {
+    reasons.push("stalled_escalation");
+  }
+  if (thread.remoteStopStatus?.needsAttention === true) {
+    reasons.push("human_blocked");
+  }
+  return reasons;
+}
+
 function omitOlderSettledShellsWith(
   input: {
     readonly threads: ReadonlyArray<OrchestrationV2ThreadShell>;
@@ -283,6 +307,7 @@ function omitOlderSettledShellsWith(
       !isOlderSettledThreadShell(thread, beforeMs) ||
       thread.pinnedAt != null ||
       (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs) ||
+      deriveNeedsYouReasons(thread).length > 0 ||
       isLiveSubagentShell(thread) ||
       ancestorIds.has(thread.id) ||
       facts.remoteTaskParentIds.has(thread.id),

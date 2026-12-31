@@ -430,8 +430,10 @@ describe("remembered pull request list controls", () => {
   const makeStorage = () => {
     const held = new Map<string, string>();
     return {
+      held,
       getItem: (key: string) => held.get(key) ?? null,
       setItem: (key: string, value: string) => void held.set(key, value),
+      removeItem: (key: string) => void held.delete(key),
     };
   };
 
@@ -440,6 +442,23 @@ describe("remembered pull request list controls", () => {
     const storage = makeStorage();
     storage.setItem("t3.pullRequests.preferences", "{not json");
     expect(readPullRequestListPreferences(storage)).toEqual({ involvement: "all", state: "open" });
+  });
+
+  it("recovers and migrates legacy t3.pullRequests.preferences through readPullRequestListPreferences", () => {
+    const storage = makeStorage();
+    storage.setItem(
+      "t3.pullRequests.preferences",
+      JSON.stringify({ involvement: "reviewing", state: "all", sort: "newest" }),
+    );
+    expect(readPullRequestListPreferences(storage)).toEqual({
+      involvement: "reviewing",
+      state: "all",
+      sort: "newest",
+    });
+    expect(storage.held.get("zxcz.pullRequests.preferences")).toBe(
+      JSON.stringify({ involvement: "reviewing", state: "all", sort: "newest" }),
+    );
+    expect(storage.held.has("t3.pullRequests.preferences")).toBe(false);
   });
 
   it("falls back when browser policy denies storage", () => {

@@ -41,10 +41,13 @@ struct QueuedRunsControlView: View {
                         .controlSize(.mini)
                         .disabled(!canAct)
                 }
-                Spacer()
-                Text("⌥↑ edit · ⌘⇧↩ steer")
+                Spacer(minLength: 6)
+                Text("⌥↑ Edit · ⌘⇧↩ Steer")
                     .font(AppTypography.micro)
-                    .foregroundStyle(theme.textTertiary)
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(-1)
             }
 
             Group {
@@ -138,6 +141,7 @@ struct QueuedRunsControlView: View {
                         .foregroundStyle(theme.accent)
                 }
                 .buttonStyle(QuietIconButtonStyle(size: 22, cornerRadius: AppRadius.xs))
+                .accessibilityLabel(activeRunId != nil ? "Steer queued message now" : "Start queued message now")
                 .help(activeRunId != nil ? "Steer now (⌘⇧↩)" : "Start now")
             }
 
@@ -152,6 +156,7 @@ struct QueuedRunsControlView: View {
                     }
                     .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
                     .disabled(fullIndex == 0)
+                    .accessibilityLabel("Move queued message earlier")
                     .help("Move earlier in queue")
 
                     Button {
@@ -163,6 +168,7 @@ struct QueuedRunsControlView: View {
                     }
                     .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
                     .disabled(fullIndex >= queuedRuns.count - 1)
+                    .accessibilityLabel("Move queued message later")
                     .help("Move later in queue")
                 }
 
@@ -175,6 +181,7 @@ struct QueuedRunsControlView: View {
                             .foregroundStyle(isEditing ? theme.accent : theme.textSecondary)
                     }
                     .buttonStyle(QuietIconButtonStyle(isActive: isEditing, size: 22, cornerRadius: AppRadius.xs))
+                    .accessibilityLabel(isEditing ? "Stop editing queued message" : "Edit queued message")
                     .help(isEditing ? "Stop editing" : "Edit queued message (⌥↑)")
                 }
 
@@ -186,6 +193,7 @@ struct QueuedRunsControlView: View {
                         .foregroundStyle(theme.textSecondary)
                 }
                 .buttonStyle(QuietIconButtonStyle(size: 22, cornerRadius: AppRadius.xs))
+                .accessibilityLabel("Cancel queued message")
                 .help("Cancel queued message")
             }
         }

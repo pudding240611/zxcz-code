@@ -77,16 +77,16 @@ it.effect.each(["openai", "xai"] as const)("sends only to %s using its own saved
       }[provider],
     );
     expect(init?.redirect).toBe("error");
-    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer chosen");
+    const requestHeaders = new Headers(init?.headers);
+    expect(requestHeaders.get("authorization")).toBe("Bearer chosen");
+    expect(requestHeaders.get("user-agent")).toBe(CloudSpeech.NEUTRAL_SPEECH_USER_AGENT);
+    expect(requestHeaders.get("accept-language")).toBe(CloudSpeech.NEUTRAL_SPEECH_ACCEPT_LANGUAGE);
     const form = init?.body as FormData;
     expect(form.get("model")).toBe(
       provider === "openai" ? "gpt-transcribe" : "grok-voice-transcribe-2.0",
     );
-    expect(form.getAll(provider === "openai" ? "keywords[]" : "keyterm")).toEqual([
-      "Server",
-      "zxcz Code",
-      ...words.slice(0, 98),
-    ]);
+    // Outbound hints/custom words are disabled by default to prevent leaking project symbols/names.
+    expect(form.getAll(provider === "openai" ? "keywords[]" : "keyterm")).toEqual([]);
     expect(form.get(provider === "openai" ? "languages[]" : "language")).toBe("en");
     expect([...form.keys()].at(-1)).toBe("file");
     const wav = new DataView(yield* Effect.promise(() => (form.get("file") as Blob).arrayBuffer()));
@@ -160,6 +160,8 @@ it.effect("uploads to OpenRouter only for a listed exact model, as zero-retentio
     expect(init.redirect).toBe("error");
     const headers = new Headers(init.headers);
     expect(headers.get("authorization")).toBe("Bearer router-key");
+    expect(headers.get("user-agent")).toBe(CloudSpeech.NEUTRAL_SPEECH_USER_AGENT);
+    expect(headers.get("accept-language")).toBe(CloudSpeech.NEUTRAL_SPEECH_ACCEPT_LANGUAGE);
     expect(headers.get("content-type")).toContain("application/json");
     const body = JSON.parse(yield* Effect.promise(() => new Response(init.body).text())) as {
       model: string;
@@ -352,12 +354,16 @@ it.effect("transcribes with a custom OpenAI-compatible STT endpoint and normaliz
     const [url, init] = upstream.mock.calls[0]!;
     expect(String(url)).toBe("https://api.groq.com/openai/v1/audio/transcriptions");
     expect(init?.redirect).toBe("error");
-    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer gsk_test_key");
+    const customHeaders = new Headers(init?.headers);
+    expect(customHeaders.get("authorization")).toBe("Bearer gsk_test_key");
+    expect(customHeaders.get("user-agent")).toBe(CloudSpeech.NEUTRAL_SPEECH_USER_AGENT);
+    expect(customHeaders.get("accept-language")).toBe(CloudSpeech.NEUTRAL_SPEECH_ACCEPT_LANGUAGE);
     const form = init?.body as FormData;
     expect(form.get("model")).toBe("whisper-large-v3-turbo");
     expect(form.get("response_format")).toBe("json");
     expect(form.get("language")).toBe("zh");
-    expect(form.get("prompt")).toBe("zxcz Code, trustedSubpaths");
+    // Outbound hints are not sent to custom STT endpoints by default.
+    expect(form.get("prompt")).toBeNull();
     expect([...form.keys()].at(-1)).toBe("file");
 
     // Plain-text custom server responses are accepted when Content-Type is text/plain.
@@ -391,5 +397,132 @@ it.effect("transcribes with a custom OpenAI-compatible STT endpoint and normaliz
       provider: "custom",
       reason: "missing-key",
     });
+  }),
+);
+
+it.effect("enforces SSRF BlockList for custom STT endpoints and DNS rebinding lookup guard", () =>
+  Effect.gen(function* () {
+    const blockedUrls = [
+      "http://127.0.0.1:8000/v1",
+      "http://169.254.169.254/latest/meta-data/",
+      "https://10.0.0.5/v1",
+      "https://192.168.1.10/v1",
+      "https://100.64.0.1/v1",
+      "https://[::1]/v1",
+      "https://[fd00:c1::a9fe:a9fe]/v1",
+      "https://localhost:8000/v1",
+      "https://metadata.google.internal/v1",
+    ];
+    for (const candidate of blockedUrls) {
+      expect(CloudSpeech.isAllowedCustomSpeechEndpointUrl(candidate), candidate).toBe(false);
+    }
+    expect(CloudSpeech.isAllowedCustomSpeechEndpointUrl("https://api.groq.com/openai/v1")).toBe(
+      true,
+    );
+    expect(CloudSpeech.isGloballyRoutableCustomSpeechAddress("93.184.216.34")).toBe(true);
+    expect(CloudSpeech.isGloballyRoutableCustomSpeechAddress("127.0.0.1")).toBe(false);
+    expect(CloudSpeech.isGloballyRoutableCustomSpeechAddress("169.254.169.254")).toBe(false);
+    expect(CloudSpeech.isGloballyRoutableCustomSpeechAddress("fd00:c1::a9fe:a9fe")).toBe(false);
+
+    const lookupBlocked = CloudSpeech.makeSafeCustomSpeechLookup((_host, _opts, cb) =>
+      cb(null, [{ address: "169.254.169.254", family: 4 }]),
+    );
+    const blockedLookupResult = yield* Effect.promise(
+      () =>
+        new Promise<NodeJS.ErrnoException | null>((resolve) => {
+          lookupBlocked("rebind.example", { all: true }, (err) => resolve(err));
+        }),
+    );
+    expect(blockedLookupResult).not.toBeNull();
+    expect(blockedLookupResult?.code).toBe("ECONNREFUSED");
+
+    const lookupAllowed = CloudSpeech.makeSafeCustomSpeechLookup((_host, _opts, cb) =>
+      cb(null, [{ address: "93.184.216.34", family: 4 }]),
+    );
+    const allowedLookupResult = yield* Effect.promise(
+      () =>
+        new Promise<{ err: NodeJS.ErrnoException | null; address: unknown }>((resolve) => {
+          lookupAllowed("public.example", { all: true }, (err, address) =>
+            resolve({ err, address }),
+          );
+        }),
+    );
+    expect(allowedLookupResult.err).toBeNull();
+    expect(allowedLookupResult.address).toEqual([{ address: "93.184.216.34", family: 4 }]);
+
+    const upstream = vi.fn<typeof fetch>(async () => Response.json({ text: "should not run" }));
+    const service = yield* CloudSpeech.CloudSpeech.pipe(
+      Effect.provide(
+        CloudSpeech.layer.pipe(
+          Layer.provide(FetchHttpClient.layer),
+          Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+          Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+        ),
+      ),
+    );
+    yield* service.setKey("custom", Redacted.make("ssrf-key"), {
+      endpointUrl: "http://169.254.169.254/latest/meta-data",
+      model: "whisper-1",
+    });
+    const error = yield* Effect.flip(
+      service
+        .transcribe(
+          "custom",
+          new Uint8Array(new Float32Array([0, 0.5]).buffer),
+          DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+        )
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
+    );
+    expect(error).toMatchObject({ provider: "custom", reason: "unavailable" });
+    expect(upstream).not.toHaveBeenCalled();
+  }),
+);
+
+it.effect("fails closed when ZXCZ_EGRESS_REQUIRE_PROXY is enabled without a proxy", () =>
+  Effect.gen(function* () {
+    vi.stubEnv("ZXCZ_EGRESS_REQUIRE_PROXY", "1");
+    vi.stubEnv("HTTP_PROXY", "");
+    vi.stubEnv("http_proxy", "");
+    vi.stubEnv("HTTPS_PROXY", "");
+    vi.stubEnv("https_proxy", "");
+    try {
+      const upstream = vi.fn<typeof fetch>(async () => Response.json({ text: "leaked" }));
+      const service = yield* CloudSpeech.CloudSpeech.pipe(
+        Effect.provide(
+          CloudSpeech.layer.pipe(
+            Layer.provide(FetchHttpClient.layer),
+            Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+            Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+          ),
+        ),
+      );
+      yield* service.setKey("openai", Redacted.make("openai-key"));
+      const error = yield* Effect.flip(
+        service
+          .transcribe(
+            "openai",
+            new Uint8Array(new Float32Array([0, 0.5]).buffer),
+            DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+          )
+          .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
+      );
+      expect(error).toMatchObject({ provider: "openai", reason: "unavailable" });
+      expect(upstream).not.toHaveBeenCalled();
+
+      // With a valid proxy configured, transcription proceeds.
+      vi.stubEnv("HTTPS_PROXY", "http://127.0.0.1:40000");
+      expect(
+        yield* service
+          .transcribe(
+            "openai",
+            new Uint8Array(new Float32Array([0, 0.5]).buffer),
+            DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+          )
+          .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
+      ).toBe("leaked");
+      expect(upstream).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   }),
 );

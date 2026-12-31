@@ -4,7 +4,9 @@ import { describe, expect, it } from "vite-plus/test";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
 import {
   applyServerProviderDeltas,
+  encodeServerDrainingFrame,
   OtlpEndpointCheckInput,
+  parseServerDrainingFrame,
   resolveEnvironmentMachineKind,
   ServerConfigProviderStatusDeltasPayload,
   ServerObservability,
@@ -201,5 +203,25 @@ describe("OtlpEndpointCheckInput", () => {
     for (const url of ["data:text/plain,ok", "file:///etc/hosts", "collector:4318/v1/traces"]) {
       expect(() => decode({ signal: "traces", url })).toThrow();
     }
+  });
+});
+
+describe("ServerDrainingFrame", () => {
+  it("encodes a backwards-compatible Pong control frame and parses it back", () => {
+    const encoded = encodeServerDrainingFrame({ reason: "upgrade", retryAfterMs: 500 });
+    expect(JSON.parse(encoded)).toEqual({
+      _tag: "Pong",
+      type: "server.draining",
+      reason: "upgrade",
+      retryAfterMs: 500,
+    });
+    expect(parseServerDrainingFrame(encoded)).toEqual({
+      _tag: "Pong",
+      type: "server.draining",
+      reason: "upgrade",
+      retryAfterMs: 500,
+    });
+    expect(parseServerDrainingFrame('{"_tag":"Pong"}')).toBeUndefined();
+    expect(parseServerDrainingFrame("not-json")).toBeUndefined();
   });
 });

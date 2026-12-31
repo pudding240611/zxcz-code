@@ -6,6 +6,13 @@ import {
   type RemoteDiagFenceVerdict,
   type RemoteDiagSink,
 } from "./RemoteDiagnostics.ts";
+import {
+  asZxczJsonRecord,
+  decodeOrthogonalJobState,
+  decodeStopJobState,
+  decodeZxczStructuredContent,
+  TERMINAL_JOB_LIFECYCLES as TERMINAL_LIFECYCLES,
+} from "./zxczV1Schemas.ts";
 
 export interface RemoteStopResult {
   readonly attempted: boolean;
@@ -112,7 +119,9 @@ const LIVE_DEADLINES = new WeakMap<
 
 export function markTransientControlTransportError(error: unknown): Error {
   const wrapped =
-    error instanceof Error ? error : new Error("Remote workspace request denied or unavailable.");
+    error instanceof Error
+      ? error
+      : new Error("Sandboxed workspace request denied or unavailable.");
   if (!isTransientControlTransportError(wrapped)) {
     Object.defineProperty(wrapped, TRANSIENT_CONTROL_TRANSPORT_SYMBOL, { value: true });
   }
@@ -129,7 +138,9 @@ export function isTransientControlTransportError(error: unknown): boolean {
 
 export function markSessionExpiredControlError(error: unknown): Error {
   const wrapped =
-    error instanceof Error ? error : new Error("Remote workspace request denied or unavailable.");
+    error instanceof Error
+      ? error
+      : new Error("Sandboxed workspace request denied or unavailable.");
   if (!isSessionExpiredControlError(wrapped)) {
     Object.defineProperty(wrapped, SESSION_EXPIRED_CONTROL_SYMBOL, { value: true });
   }
@@ -147,23 +158,6 @@ export function isSessionExpiredControlError(error: unknown): boolean {
 const SAFE_JOB_ID_PATTERN = /^wc_job_[A-Za-z0-9_-]{1,128}$/;
 const SAFE_CLIENT_REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
-const ACTIVE_LIFECYCLES = new Set([
-  "queued",
-  "agent_queued",
-  "started",
-  "running",
-  "stop_requested",
-]);
-const TERMINAL_LIFECYCLES = new Set([
-  "completed",
-  "failed",
-  "stopped",
-  "timeout",
-  "timed_out",
-  "lost",
-  "cancelled",
-]);
-
 const SETTLED_FENCE_STATUSES = new Set([
   "fenced_not_admitted",
   "completed_sync",
@@ -171,7 +165,7 @@ const SETTLED_FENCE_STATUSES = new Set([
 ]);
 
 const DEFAULT_STOP_TIMEOUT_MS = 8_000;
-const OBSERVE_BATCH_SIZE = 1;
+const OBSERVE_BATCH_SIZE = 8;
 const MAX_STOP_TARGETS = 64;
 const MAX_FENCE_BATCH_SIZE = 32;
 const MAX_STOP_CONTROL_SESSION_REBUILDS = 2;
@@ -189,33 +183,12 @@ function isValidSentAfterSeq(seq: unknown): seq is number {
   return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0;
 }
 
-function asJsonRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
+const asJsonRecord = asZxczJsonRecord;
 
 export function extractZxczStructuredContent(
   result: Readonly<Record<string, unknown>>,
 ): ZxczStructuredContent | undefined {
-  const sc = asJsonRecord(result.structuredContent);
-  if (!sc || typeof sc.success !== "boolean") return undefined;
-  if (sc.error !== null && sc.error !== undefined && typeof sc.error !== "string") {
-    return undefined;
-  }
-  const output = asJsonRecord(sc.output);
-  if (!output) {
-    return {
-      success: sc.success,
-      output: sc.output === undefined || sc.output === null ? {} : { value: sc.output },
-      error: sc.error ?? null,
-    };
-  }
-  return {
-    success: sc.success,
-    output,
-    error: sc.error ?? null,
-  };
+  return decodeZxczStructuredContent(result);
 }
 
 function isErrorFlag(record: Readonly<Record<string, unknown>>): boolean {
@@ -239,58 +212,8 @@ function isControlMcpResultFailure(record: Readonly<Record<string, unknown>>): b
   return hasExplicitFailureFlag(record) || hasNonEmptyErrorField(record);
 }
 
-function classifyOrthogonalJobState(
-  record: Readonly<Record<string, unknown>>,
-): "active" | "terminal" | "invalid" {
-  const recovery = record.server_recovery_state;
-  const terminal = record.terminal;
-  const lifecycle = record.lifecycle;
-  if (recovery !== "none" && recovery !== "recovering") return "invalid";
-  if (recovery === "recovering") {
-    if (terminal === true) return "invalid";
-    if (
-      lifecycle !== undefined &&
-      lifecycle !== null &&
-      (typeof lifecycle !== "string" ||
-        (!ACTIVE_LIFECYCLES.has(lifecycle) && !TERMINAL_LIFECYCLES.has(lifecycle)))
-    ) {
-      return "invalid";
-    }
-    return "active";
-  }
-  if (typeof terminal !== "boolean") return "invalid";
-  if (terminal) {
-    return typeof lifecycle === "string" && TERMINAL_LIFECYCLES.has(lifecycle)
-      ? "terminal"
-      : "invalid";
-  }
-  if (
-    lifecycle === undefined ||
-    lifecycle === null ||
-    (typeof lifecycle === "string" && ACTIVE_LIFECYCLES.has(lifecycle))
-  ) {
-    return "active";
-  }
-  return "invalid";
-}
-
-function classifyStopJobState(
-  output: Readonly<Record<string, unknown>>,
-): "active" | "terminal" | "invalid" {
-  const statusAfter = output.status_after;
-  const terminal = output.terminal;
-  const recovery = output.server_recovery_state;
-  if (recovery === "recovering" || statusAfter === "recovering") {
-    return terminal === true ? "invalid" : "active";
-  }
-  if (typeof terminal !== "boolean" || typeof statusAfter !== "string") {
-    return "invalid";
-  }
-  if (terminal) {
-    return TERMINAL_LIFECYCLES.has(statusAfter) ? "terminal" : "invalid";
-  }
-  return ACTIVE_LIFECYCLES.has(statusAfter) ? "active" : "invalid";
-}
+const classifyOrthogonalJobState = decodeOrthogonalJobState;
+const classifyStopJobState = decodeStopJobState;
 
 function isContinuationPaged(output: Readonly<Record<string, unknown>>): boolean {
   const continuation = asJsonRecord(output.continuation);
@@ -581,7 +504,7 @@ export function createRemoteJobTracker(input: {
     try {
       return input.redactIrreversible(text);
     } catch {
-      return "Remote runner did not confirm that running jobs stopped.";
+      return "Sandboxed workspace did not confirm that running jobs stopped.";
     }
   };
 
@@ -1292,7 +1215,7 @@ export function createRemoteJobTracker(input: {
         ok: false,
         unresolvedCount: pendingExecutions.size,
         discoveredJobIds: [],
-        detail: "Remote runner does not expose fence_execution_requests.",
+        detail: "Sandboxed workspace does not expose fence_execution_requests.",
       };
     }
     const snapshot = Array.from(pendingExecutions.values());
@@ -1542,7 +1465,7 @@ export function createRemoteJobTracker(input: {
           attempted: true,
           confirmed: false,
           stoppedJobIds: [],
-          detail: "Remote workspace reconciliation was superseded.",
+          detail: "Sandboxed workspace reconciliation was superseded.",
         },
         true,
       );
@@ -1836,11 +1759,32 @@ export function createRemoteJobTracker(input: {
         if (pendingObserveIds.length > 0 && !input.rawToolNames.has("observe_jobs")) {
           observeUnavailable = true;
         } else {
-          for (let offset = 0; offset < pendingObserveIds.length; offset += OBSERVE_BATCH_SIZE) {
+          const OBSERVE_RPC_HEADROOM_MS = 1_500;
+          const observeBatchOnce = async (
+            batch: ReadonlyArray<string>,
+            probeMode: "nonblocking" | "wait",
+          ): Promise<
+            | {
+                readonly kind: "ok";
+                readonly omittedIds: ReadonlyArray<string>;
+                readonly activeIds: ReadonlyArray<string>;
+              }
+            | { readonly kind: "superseded" | "transient" | "failed" }
+          > => {
             const budget = rawRemainingMs();
-            if (budget <= 0) break;
-            const batch = pendingObserveIds.slice(offset, offset + OBSERVE_BATCH_SIZE);
-            const waitSecs = Math.max(1, Math.min(observeOnly ? 2 : 5, Math.ceil(budget / 1_000)));
+            if (budget <= 0) return { kind: "transient" };
+            const rpcTimeoutMs = Math.min(5_000, budget);
+            // Leave at least 1500ms headroom below the client RPC timeout so network/serialization
+            // latency never causes the client to time out before the runner returns terminal peers.
+            const maxSafeWaitSecs = Math.max(
+              0,
+              Math.floor((rpcTimeoutMs - OBSERVE_RPC_HEADROOM_MS) / 1_000),
+            );
+            const waitSecs =
+              probeMode === "nonblocking" ? 0 : Math.min(observeOnly ? 2 : 3, maxSafeWaitSecs);
+            // Runner ObserveJobsWakeOn accepts "change" | "meaningful_change" | "terminal" | "all_terminal";
+            // "terminal" wakes as soon as any observed job reaches a terminal state.
+            const wakeOn = batch.length > 1 ? "terminal" : "all_terminal";
             const observeEpoch = currentExecuteEpoch;
             observePollCount += 1;
             try {
@@ -1855,10 +1799,10 @@ export function createRemoteJobTracker(input: {
                   arguments: {
                     items: batch.map((jobId) => ({ job_id: jobId })),
                     wait_secs: waitSecs,
-                    wake_on: "all_terminal",
+                    wake_on: wakeOn,
                   },
                 },
-                Math.min(5_000, budget),
+                rpcTimeoutMs,
                 stopControlOptions,
               );
               if (isSupersededReconcile()) {
@@ -1868,23 +1812,21 @@ export function createRemoteJobTracker(input: {
                   observeWire,
                   "ok",
                 );
-                return { hasStopTool: true, newlyDiscoveredIds: [] };
+                return { kind: "superseded" };
               }
               const sc = extractZxczStructuredContent(observed);
               const items =
                 sc?.success && Array.isArray(sc.output.items) ? sc.output.items : undefined;
               if (!sc || !sc.success || isControlMcpResultFailure(observed) || !items) {
+                const isTransient = isPureTransientControlFailure(sc, observed);
                 emitControlRpcDiag(
                   "observe_jobs",
                   diag.enabled ? Math.max(0, performance.now() - observeStartedAt) : 0,
                   observeWire,
                   "error",
-                  isPureTransientControlFailure(sc, observed) ? "runner_recovering" : "tool_error",
+                  isTransient ? "runner_recovering" : "tool_error",
                 );
-                if (!isPureTransientControlFailure(sc, observed)) {
-                  for (const jobId of batch) markJobContradicted(jobId, reconcileId);
-                }
-                continue;
+                return { kind: isTransient ? "transient" : "failed" };
               }
               emitControlRpcDiag(
                 "observe_jobs",
@@ -1892,14 +1834,21 @@ export function createRemoteJobTracker(input: {
                 observeWire,
                 "ok",
               );
+              const outputTruncated = sc.output.output_truncated === true;
               const itemByJobId = new Map<string, Record<string, unknown>>();
               for (const rawItem of items) {
                 const rec = asJsonRecord(rawItem);
                 const id = typeof rec?.job_id === "string" ? rec.job_id : undefined;
                 if (rec && id) itemByJobId.set(id, rec);
               }
+              const omittedIds: string[] = [];
+              const activeIds: string[] = [];
               for (const jobId of batch) {
                 const item = itemByJobId.get(jobId);
+                if (!item && outputTruncated) {
+                  omittedIds.push(jobId);
+                  continue;
+                }
                 const out = item?.success === true ? asJsonRecord(item.output) : undefined;
                 if (!out) {
                   markJobContradicted(jobId, reconcileId);
@@ -1920,16 +1869,97 @@ export function createRemoteJobTracker(input: {
                   }
                   setJobActive(jobId, reconcileId);
                   observedActiveIds.add(jobId);
+                  activeIds.push(jobId);
                 } else {
                   markJobContradicted(jobId, reconcileId);
                 }
               }
+              return { kind: "ok", omittedIds, activeIds };
             } catch (err) {
               if (isSupersededReconcile()) {
-                return { hasStopTool: true, newlyDiscoveredIds: [] };
+                return { kind: "superseded" };
               }
-              if (!isSessionExpiredControlError(err) && !isTransientControlTransportError(err)) {
-                for (const jobId of batch) markJobContradicted(jobId, reconcileId);
+              if (isSessionExpiredControlError(err) || isTransientControlTransportError(err)) {
+                return { kind: "transient" };
+              }
+              return { kind: "failed" };
+            }
+          };
+
+          const queue: Array<{
+            readonly ids: ReadonlyArray<string>;
+            readonly mode: "nonblocking" | "wait";
+          }> = [];
+          for (let offset = 0; offset < pendingObserveIds.length; offset += OBSERVE_BATCH_SIZE) {
+            const ids = pendingObserveIds.slice(offset, offset + OBSERVE_BATCH_SIZE);
+            // Multi-item batches harvest already-terminal peers with wait_secs=0 first so one
+            // long-running job never delays or times out sibling confirmations.
+            queue.push({ ids, mode: ids.length > 1 ? "nonblocking" : "wait" });
+          }
+          for (let qIndex = 0; qIndex < queue.length; qIndex += 1) {
+            if (rawRemainingMs() <= 0) break;
+            const { ids: batch, mode } = queue[qIndex]!;
+            const batchOutcome = await observeBatchOnce(batch, mode);
+            if (batchOutcome.kind === "superseded") {
+              return { hasStopTool: true, newlyDiscoveredIds: [] };
+            }
+            if (batchOutcome.kind === "ok") {
+              if (batchOutcome.omittedIds.length > 0) {
+                // Runner truncated batch output due to response byte budget: re-probe omitted jobs
+                // without poisoning healthy peers, leaving them unconfirmed if time budget runs out.
+                if (batchOutcome.omittedIds.length < batch.length) {
+                  queue.push({ ids: batchOutcome.omittedIds, mode });
+                } else {
+                  for (const jobId of batchOutcome.omittedIds) {
+                    if (rawRemainingMs() <= 0) break;
+                    const singleOutcome = await observeBatchOnce([jobId], "wait");
+                    if (singleOutcome.kind === "superseded") {
+                      return { hasStopTool: true, newlyDiscoveredIds: [] };
+                    }
+                    if (singleOutcome.kind === "failed") {
+                      markJobContradicted(jobId, reconcileId);
+                    }
+                  }
+                }
+              }
+              if (
+                mode === "nonblocking" &&
+                batchOutcome.activeIds.length > 0 &&
+                rawRemainingMs() > OBSERVE_RPC_HEADROOM_MS
+              ) {
+                queue.push({ ids: batchOutcome.activeIds, mode: "wait" });
+              }
+              continue;
+            }
+            if (batchOutcome.kind === "failed") {
+              if (batch.length > 1) {
+                // Degrade a failed multi-item observe batch to per-job nonblocking probes first so
+                // already-terminal peers settle immediately before waiting on any remaining active job.
+                const activeAfterDegrade: string[] = [];
+                for (const jobId of batch) {
+                  if (rawRemainingMs() <= 0) break;
+                  const singleOutcome = await observeBatchOnce([jobId], "nonblocking");
+                  if (singleOutcome.kind === "superseded") {
+                    return { hasStopTool: true, newlyDiscoveredIds: [] };
+                  }
+                  if (singleOutcome.kind === "failed") {
+                    markJobContradicted(jobId, reconcileId);
+                  } else if (singleOutcome.kind === "ok" && singleOutcome.activeIds.length > 0) {
+                    activeAfterDegrade.push(jobId);
+                  }
+                }
+                for (const jobId of activeAfterDegrade) {
+                  if (rawRemainingMs() <= OBSERVE_RPC_HEADROOM_MS) break;
+                  const waitOutcome = await observeBatchOnce([jobId], "wait");
+                  if (waitOutcome.kind === "superseded") {
+                    return { hasStopTool: true, newlyDiscoveredIds: [] };
+                  }
+                  if (waitOutcome.kind === "failed") {
+                    markJobContradicted(jobId, reconcileId);
+                  }
+                }
+              } else if (batch[0] !== undefined) {
+                markJobContradicted(batch[0], reconcileId);
               }
             }
           }
@@ -1993,7 +2023,7 @@ export function createRemoteJobTracker(input: {
               confirmed: false,
               stoppedJobIds: Array.from(confirmedIds),
               detail: safeDetail(
-                `Remote runner cannot stop ${nextBatch.length} job(s): stop_job is unavailable.`,
+                `Sandboxed workspace cannot stop ${nextBatch.length} job(s): stop_job is unavailable.`,
               ),
             };
           }
@@ -2097,20 +2127,20 @@ export function createRemoteJobTracker(input: {
             ? "Remote file mutation did not confirm completion; could not confirm workspace is idle."
             : fencingUnresolved
               ? (fencingDetail ??
-                "Remote runner could not fence interrupted execution requests; holding writer lock fail-closed.")
+                "Sandboxed workspace could not fence interrupted execution requests; holding writer lock fail-closed.")
               : recoveringJobIds.size > 0
-                ? `Remote runner is recovering ${recoveringJobIds.size} job(s): ${Array.from(recoveringJobIds).join(", ")}.`
+                ? `Sandboxed workspace is recovering ${recoveringJobIds.size} job(s): ${Array.from(recoveringJobIds).join(", ")}.`
                 : observeOnly && observedActiveIds.size > 0
-                  ? `Remote workspace still has active remote job(s): ${Array.from(observedActiveIds).join(", ")}.`
+                  ? `Sandboxed workspace still has active job(s): ${Array.from(observedActiveIds).join(", ")}.`
                   : hasPendingExecuteGrace()
                     ? "Remote command execution was interrupted before confirmation; waiting for settlement grace window before releasing workspace."
                     : discoveryFailed ||
                         !allUncertainResolved ||
                         (observeOnly && unverifiedActiveIds.size > 0)
-                      ? "Remote runner could not confirm whether the interrupted command left a running job."
+                      ? "Sandboxed workspace could not confirm whether the interrupted command left a running job."
                       : observeUnavailable
-                        ? `Remote runner cannot confirm terminal state for ${unresolvedIds.length} job(s): observe_jobs is unavailable.`
-                        : `Remote runner did not confirm ${observeOnly ? "terminal state" : "stop"} for ${unresolvedIds.length} job(s): ${unresolvedIds.join(", ")}.`;
+                        ? `Sandboxed workspace cannot confirm terminal state for ${unresolvedIds.length} job(s): observe_jobs is unavailable.`
+                        : `Sandboxed workspace did not confirm ${observeOnly ? "terminal state" : "stop"} for ${unresolvedIds.length} job(s): ${unresolvedIds.join(", ")}.`;
       return emitStopSummary({
         attempted: true,
         confirmed: false,

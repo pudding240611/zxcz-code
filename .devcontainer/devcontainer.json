@@ -30,24 +30,24 @@
     // vp keeps the pnpm content-addressable store and metadata cache under
     // ~/.cache/pnpm (verified: the v11 store dir lives there); mounting a
     // volume there lets installs survive container rebuilds.
-    "source=t3code-pnpm-store,target=/home/vscode/.cache/pnpm,type=volume",
+    "source=zxcz-pnpm-store,target=/home/vscode/.cache/pnpm,type=volume",
     // Root node_modules holds the whole pnpm virtual store (.pnpm), so one
     // volume keeps the heavy tree off the slow macOS/Windows bind mount.
     // Scoped by devcontainerId so parallel checkouts do not share it.
     // Codespaces note: prebuild snapshots exclude volumes; drop these mounts
     // if prebuilt codespaces become the primary workflow.
-    "source=t3code-node-modules-${devcontainerId},target=${containerWorkspaceFolder}/node_modules,type=volume"
+    "source=zxcz-node-modules-${devcontainerId},target=${containerWorkspaceFolder}/node_modules,type=volume"
   ],
   "onCreateCommand": "bash .devcontainer/on-create.sh",
   "updateContentCommand": "bash .devcontainer/update-content.sh",
   "forwardPorts": [5733, 13773],
   "portsAttributes": {
     "5733": {
-      "label": "t3 web (open via the pairing URL, not the bare origin)",
+      "label": "zxcz web (open via the pairing URL, not the bare origin)",
       "onAutoForward": "notify"
     },
     "13773": {
-      "label": "t3 server",
+      "label": "zxcz server",
       "onAutoForward": "silent"
     }
   },
@@ -62,7 +62,8 @@
         // burns CPU and file handles.
         "files.watcherExclude": {
           "**/.repos/**": true,
-          "**/.t3/**": true
+          "**/.t3/**": true,
+          "**/.zxcz/**": true
         },
         "search.exclude": {
           "**/.repos": true

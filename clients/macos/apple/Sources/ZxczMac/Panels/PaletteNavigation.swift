@@ -204,3 +204,45 @@ struct PaletteArmedHover: Equatable {
         return true
     }
 }
+
+/// Stable ID-anchored keyboard navigation for Quick Switcher (`⌘P`).
+/// Preserves the user's highlighted thread when asynchronous server search results stream in,
+/// resets to the top match only when the query changes, and wraps around on Up/Down navigation.
+struct QuickSwitcherNavigation: Equatable, Sendable {
+    var selectedThreadId: String?
+    private var lastQuery: String = ""
+
+    mutating func reconcile(query: String, threadIds: [String]) {
+        let queryChanged = query != lastQuery
+        lastQuery = query
+        guard !threadIds.isEmpty else {
+            selectedThreadId = nil
+            return
+        }
+        if !queryChanged, let current = selectedThreadId, threadIds.contains(current) {
+            return
+        }
+        selectedThreadId = threadIds.first
+    }
+
+    mutating func move(down: Bool, in threadIds: [String]) {
+        guard !threadIds.isEmpty else {
+            selectedThreadId = nil
+            return
+        }
+        guard let current = selectedThreadId, let idx = threadIds.firstIndex(of: current) else {
+            selectedThreadId = down ? threadIds.first : threadIds.last
+            return
+        }
+        let nextIndex = (idx + (down ? 1 : -1) + threadIds.count) % threadIds.count
+        selectedThreadId = threadIds[nextIndex]
+    }
+
+    func resolvedSelection(in threadIds: [String]) -> String? {
+        guard !threadIds.isEmpty else { return nil }
+        if let current = selectedThreadId, threadIds.contains(current) {
+            return current
+        }
+        return threadIds.first
+    }
+}

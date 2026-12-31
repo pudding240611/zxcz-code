@@ -2,6 +2,7 @@ import {
   EnvironmentId,
   type ExecutionEnvironmentDescriptor,
   ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2ShellSnapshotJson,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
   ThreadId,
@@ -16,23 +17,34 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as HydrationCache from "../connection/hydrationCache.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
   PrimaryConnectionTarget,
   type PreparedConnection,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { ShellCacheOrigin } from "../platform/orchestrationCache.ts";
 import * as Persistence from "../platform/persistence.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { type EnvironmentShellState, makeEnvironmentShellState } from "./shell.ts";
 import * as ShellSnapshotLoader from "./shellSnapshotHttp.ts";
 import { v2Project, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
+
+const encodeHydratedShell = Schema.encodeEffect(
+  Schema.Struct({
+    snapshot: OrchestrationV2ShellSnapshotJson,
+    origin: Schema.optionalKey(ShellCacheOrigin),
+  }),
+);
+const encodeShellJson = Schema.encodeEffect(OrchestrationV2ShellSnapshotJson);
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("environment-1"),
@@ -1686,5 +1698,131 @@ describe("environment shell cold start", () => {
       yield* Queue.offer(warmReload.events, { kind: "synchronized" });
       yield* h.liveAt(HTTP_SEQUENCE + 1);
     }),
+  );
+
+  it.effect(
+    "hydrates structuredClone-safe snapshots from HydrationCache, guards monotonic deltas, and overwrites on authoritative resets",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const memoryBackend = HydrationCache.makeMemoryHydrationBackend();
+        // Wrap memory backend with structuredClone to faithfully simulate IndexedDB cloning.
+        const clonedBackend: HydrationCache.HydrationCacheBackend = {
+          get: (key) =>
+            memoryBackend
+              .get(key)
+              .pipe(Effect.map((v) => (v === undefined ? undefined : structuredClone(v)))),
+          putIf: (key, value, predicate, maxEntries) =>
+            memoryBackend.putIf(key, structuredClone(value), predicate, maxEntries),
+          deleteIf: (key, predicate) => memoryBackend.deleteIf(key, predicate),
+          delete: (key) => memoryBackend.delete(key),
+          clear: memoryBackend.clear,
+        };
+        const hydrationLayer = HydrationCache.layer({ backend: clonedBackend });
+        const hydration = yield* HydrationCache.HydrationCache.pipe(Effect.provide(hydrationLayer));
+        const fresherSequence = CACHED_SEQUENCE + 5;
+
+        yield* hydration.write({
+          environmentId: TARGET.environmentId,
+          backendId: "shell",
+          snapshotSequence: fresherSequence,
+          payload: yield* encodeHydratedShell({
+            snapshot: { ...v2ShellSnapshot, snapshotSequence: fresherSequence },
+            origin: RECENT_ORIGIN,
+          }),
+        });
+
+        const h = yield* makeColdStart(RECENT_ORIGIN).pipe(Effect.provide(hydrationLayer));
+        const initial = yield* SubscriptionRef.get(h.shellState);
+        expect(Option.getOrUndefined(initial.snapshot)?.snapshotSequence).toBe(fresherSequence);
+        // Decoded snapshot after structuredClone round-trip preserves Effect DateTime.Utc for re-encoding.
+        const reencoded = yield* encodeShellJson(Option.getOrThrow(initial.snapshot));
+        expect(reencoded.snapshotSequence).toBe(fresherSequence);
+
+        const coldResume = yield* Queue.take(h.subscriptions);
+        expect(coldResume.input).toMatchObject({ afterSequence: fresherSequence });
+
+        // Another tab advances HydrationCache to a higher sequence (fresherSequence + 20).
+        const peerSequence = fresherSequence + 20;
+        yield* hydration.write({
+          environmentId: TARGET.environmentId,
+          backendId: "shell",
+          snapshotSequence: peerSequence,
+          payload: yield* encodeHydratedShell({
+            snapshot: { ...v2ShellSnapshot, snapshotSequence: peerSequence },
+            origin: RECENT_ORIGIN,
+          }),
+        });
+
+        // This tab receives a normal delta (fresherSequence + 1): must NOT overwrite peer's higher sequence.
+        yield* Queue.offer(coldResume.events, {
+          kind: "thread.updated",
+          sequence: fresherSequence + 1,
+          location: "active",
+          thread: {
+            ...v2ThreadShell,
+            id: ThreadId.make("thread-delta"),
+            title: "Delta thread",
+          },
+        });
+        yield* Queue.offer(coldResume.events, { kind: "synchronized" });
+        yield* h.liveAt(fresherSequence + 1);
+        yield* TestClock.adjust("500 millis");
+        yield* Queue.take(h.saved);
+        const afterDelta = yield* hydration.read({
+          environmentId: TARGET.environmentId,
+          backendId: "shell",
+        });
+        expect(Option.getOrUndefined(afterDelta)?.snapshotSequence).toBe(peerSequence);
+
+        // Authoritative lower-sequence server snapshot (sequence 5) followed by separate
+        // synchronized + catch-up delta (sequence 6) before debounced persistence runs must
+        // still overwrite peerSequence rather than losing the authoritative latch.
+        const resetSequence = 5;
+        yield* Queue.offer(coldResume.events, {
+          kind: "snapshot",
+          snapshot: { ...v2ShellSnapshot, snapshotSequence: resetSequence },
+        });
+        yield* h.liveAt(resetSequence);
+        yield* Queue.offer(coldResume.events, { kind: "synchronized" });
+        yield* Queue.offer(coldResume.events, {
+          kind: "thread.updated",
+          sequence: resetSequence + 1,
+          location: "active",
+          thread: {
+            ...v2ThreadShell,
+            id: ThreadId.make("thread-post-reset-delta"),
+            title: "Post-reset delta",
+          },
+        });
+        yield* h.liveAt(resetSequence + 1);
+        yield* TestClock.adjust("10 seconds");
+        yield* Queue.take(h.saved);
+        const afterReset = yield* hydration.read({
+          environmentId: TARGET.environmentId,
+          backendId: "shell",
+        });
+        expect(Option.getOrUndefined(afterReset)?.snapshotSequence).toBe(resetSequence + 1);
+
+        // Even if HydrationCache still held an older higher sequence while EnvironmentCacheStore
+        // had a newer authoritative origin, cold start selects the newer authoritative snapshot.
+        yield* hydration.write({
+          environmentId: TARGET.environmentId,
+          backendId: "shell",
+          snapshotSequence: CACHED_SEQUENCE + 50,
+          payload: yield* encodeHydratedShell({
+            snapshot: { ...v2ShellSnapshot, snapshotSequence: CACHED_SEQUENCE + 50 },
+            origin: { ...RECENT_ORIGIN, snapshotAt: RECENT_ORIGIN.snapshotAt - 60_000 },
+          }),
+          authoritative: true,
+        });
+        const coldAfterReset = yield* makeColdStart(RECENT_ORIGIN).pipe(
+          Effect.provide(hydrationLayer),
+        );
+        const coldAfterResetInitial = yield* SubscriptionRef.get(coldAfterReset.shellState);
+        expect(Option.getOrUndefined(coldAfterResetInitial.snapshot)?.snapshotSequence).toBe(
+          CACHED_SEQUENCE,
+        );
+      }),
   );
 });

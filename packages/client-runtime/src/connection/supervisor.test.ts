@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   type ServerConfig,
   type ServerConfigStreamEvent,
+  type ServerDrainingFrame,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import { RelayClientTracer } from "@t3tools/shared/relayTracing";
@@ -202,6 +203,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
   readonly inboundFrames?: Effect.Effect<number>;
   readonly awaitingReply?: (attempt: number) => Effect.Effect<boolean>;
   readonly appState?: ConnectionWakeups.AppStateSource;
+  readonly randomDouble?: number;
 }) {
   const networkStatus = yield* SubscriptionRef.make<NetworkStatus>(
     options?.networkStatus ?? "online",
@@ -219,6 +221,9 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
   const closedSessions = yield* Ref.make<
     ReadonlyArray<Deferred.Deferred<never, ConnectionTransientError>>
   >([]);
+  const drainingSessions = yield* Ref.make<ReadonlyArray<Deferred.Deferred<ServerDrainingFrame>>>(
+    [],
+  );
 
   const connectivity = Connectivity.Connectivity.of({
     status: SubscriptionRef.get(networkStatus),
@@ -246,7 +251,9 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
 
     const attempt = yield* Ref.updateAndGet(sessionCount, (count) => count + 1);
     const closed = yield* Deferred.make<never, ConnectionTransientError>();
+    const draining = yield* Deferred.make<ServerDrainingFrame>();
     yield* Ref.update(closedSessions, (sessions) => [...sessions, closed]);
+    yield* Ref.update(drainingSessions, (sessions) => [...sessions, draining]);
 
     const session = yield* Effect.acquireRelease(
       Effect.succeed({
@@ -266,6 +273,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
         inboundFrames: options?.inboundFrames ?? Effect.succeed(0),
         awaitingReply: options?.awaitingReply?.(attempt) ?? Effect.succeed(false),
         closed: Deferred.await(closed),
+        draining: Deferred.await(draining),
       } satisfies RpcSession.RpcSession),
       () =>
         Ref.update(releaseCount, (count) => count + 1).pipe(
@@ -290,7 +298,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
 
   const layerDependencies = Layer.mergeAll(
     Layer.succeed(Random.Random, {
-      nextDoubleUnsafe: () => 1 - Number.EPSILON,
+      nextDoubleUnsafe: () => options?.randomDouble ?? 1 - Number.EPSILON,
       nextIntUnsafe: () => 0,
     }),
     Layer.succeed(Connectivity.Connectivity, connectivity),
@@ -340,6 +348,20 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
       const latest = sessions.at(-1);
       if (latest) {
         yield* Deferred.done(latest, exit);
+      }
+    }),
+    drainLatestSession: Effect.fn("TestConnectionHarness.drainLatestSession")(function* (
+      frame: ServerDrainingFrame = {
+        _tag: "Pong",
+        type: "server.draining",
+        reason: "upgrade",
+        retryAfterMs: 400,
+      },
+    ) {
+      const sessions = yield* Ref.get(drainingSessions);
+      const latest = sessions.at(-1);
+      if (latest) {
+        yield* Deferred.succeed(latest, frame);
       }
     }),
   };
@@ -1995,6 +2017,7 @@ describe("EnvironmentSupervisor", () => {
         const pathname = new URL(request.url).pathname;
         httpPaths.push(pathname);
         switch (pathname) {
+          case "/.well-known/zxcz/environment":
           case "/.well-known/t3/environment":
             return Promise.resolve(
               Response.json({
@@ -2363,7 +2386,7 @@ describe("EnvironmentSupervisor routes", () => {
         prepare: (_attempt, target) => {
           attempted.push(target._tag);
           return target._tag === "RelayConnectionTarget"
-            ? Effect.fail(blocked("Sign in to T3 Connect."))
+            ? Effect.fail(blocked("Sign in to zxcz Connect."))
             : Effect.succeed(preparedFor(target));
         },
       });
@@ -2408,7 +2431,7 @@ describe("EnvironmentSupervisor routes", () => {
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
-  it.effect("skips a silent LAN route and connects over T3 Connect", () =>
+  it.effect("skips a silent LAN route and connects over zxcz Connect", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
         checkRoute: (route) =>
@@ -2450,7 +2473,7 @@ describe("EnvironmentSupervisor routes", () => {
       const failures = [
         new ConnectionBlockedError({
           reason: "permission",
-          detail: "T3 Connect is not enabled on this machine.",
+          detail: "zxcz Connect is not enabled on this machine.",
           hop: "tunnel",
           failureCause: "tunnel_not_enabled",
         }),
@@ -2635,7 +2658,7 @@ describe("EnvironmentSupervisor routes", () => {
         checkRoute: () => Effect.succeed("answered"),
         prepare: (_attempt, target) =>
           target._tag === "RelayConnectionTarget"
-            ? Effect.fail(blocked("Sign in to T3 Connect."))
+            ? Effect.fail(blocked("Sign in to zxcz Connect."))
             : Effect.fail(transient("LAN socket refused.")),
       });
       const supervisor = yield* EnvironmentSupervisor.make(LAN_THEN_RELAY_ENTRY, {
@@ -2856,7 +2879,7 @@ describe("EnvironmentSupervisor routes", () => {
   );
 
   it.effect.each(["initial", "late", "withdrawn", "withdrawn-upgrade", "omitted"] as const)(
-    "learns the %s direct endpoint over T3 Connect",
+    "learns the %s direct endpoint over zxcz Connect",
     (discovery) =>
       Effect.gen(function* () {
         const relayEntry: ConnectionCatalogEntry =
@@ -3227,6 +3250,126 @@ describe("EnvironmentSupervisor background fibers", () => {
           generation: 1,
         });
         expect(yield* Ref.get(harness.sessionCount)).toBe(1);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "enters backoff reconnect immediately on server.draining without waiting for silent-socket probes",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" && state.generation === 1,
+        );
+
+        yield* harness.drainLatestSession({
+          _tag: "Pong",
+          type: "server.draining",
+          reason: "upgrade",
+          retryAfterMs: 350,
+        });
+
+        const backoff = yield* awaitState(supervisor.state, (state) => state.phase === "backoff");
+        expect(backoff.lastFailure).toBeNull();
+        const firstDelayMs = backoff.retryAt! - (yield* Clock.currentTimeMillis);
+        expect(firstDelayMs).toBeGreaterThanOrEqual(350);
+        expect(firstDelayMs).toBeLessThanOrEqual(300_000);
+
+        yield* TestClock.adjust(`${firstDelayMs} millis`);
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" && state.generation === 2,
+        );
+        expect(yield* Ref.get(harness.sessionCount)).toBe(2);
+
+        // A second client with a different random draw gets a distinct jittered delay >= 350ms (no lockstep spike).
+        const lowSeedHarness = yield* makeHarness({ randomDouble: 0.1 });
+        const lowSeedSupervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(lowSeedHarness.dependencies));
+        yield* awaitState(
+          lowSeedSupervisor.state,
+          (state) => state.phase === "connected" && state.generation === 1,
+        );
+        yield* lowSeedHarness.drainLatestSession({
+          _tag: "Pong",
+          type: "server.draining",
+          reason: "upgrade",
+          retryAfterMs: 350,
+        });
+        const lowSeedBackoff = yield* awaitState(
+          lowSeedSupervisor.state,
+          (state) => state.phase === "backoff",
+        );
+        const lowSeedDelayMs = lowSeedBackoff.retryAt! - (yield* Clock.currentTimeMillis);
+        expect(lowSeedDelayMs).toBeGreaterThanOrEqual(350);
+        expect(lowSeedDelayMs).toBeLessThanOrEqual(300_000);
+        expect(lowSeedDelayMs).not.toBe(firstDelayMs);
+
+        // retryAfterMs near RETRY_MAX_DELAY_MS must spread jitter uniformly across the remaining
+        // headroom [floor, 300_000] instead of clamping most random draws to 300_000ms.
+        const nearCapLowHarness = yield* makeHarness({ randomDouble: 0.2 });
+        const nearCapLowSupervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(nearCapLowHarness.dependencies));
+        yield* awaitState(
+          nearCapLowSupervisor.state,
+          (state) => state.phase === "connected" && state.generation === 1,
+        );
+        yield* nearCapLowHarness.drainLatestSession({
+          _tag: "Pong",
+          type: "server.draining",
+          reason: "upgrade",
+          retryAfterMs: 290_000,
+        });
+        const nearCapLowBackoff = yield* awaitState(
+          nearCapLowSupervisor.state,
+          (state) => state.phase === "backoff",
+        );
+        const nearCapLowDelayMs = nearCapLowBackoff.retryAt! - (yield* Clock.currentTimeMillis);
+        expect(nearCapLowDelayMs).toBe(292_000);
+
+        const nearCapHighHarness = yield* makeHarness({ randomDouble: 0.7 });
+        const nearCapHighSupervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(nearCapHighHarness.dependencies));
+        yield* awaitState(
+          nearCapHighSupervisor.state,
+          (state) => state.phase === "connected" && state.generation === 1,
+        );
+        yield* nearCapHighHarness.drainLatestSession({
+          _tag: "Pong",
+          type: "server.draining",
+          reason: "upgrade",
+          retryAfterMs: 290_000,
+        });
+        const nearCapHighBackoff = yield* awaitState(
+          nearCapHighSupervisor.state,
+          (state) => state.phase === "backoff",
+        );
+        const nearCapHighDelayMs = nearCapHighBackoff.retryAt! - (yield* Clock.currentTimeMillis);
+        expect(nearCapHighDelayMs).toBe(297_000);
+        expect(nearCapHighDelayMs).toBeGreaterThan(nearCapLowDelayMs);
+        expect(nearCapHighDelayMs).toBeLessThan(300_000);
+
+        // retryAfterMs: 0 must still respect normal jittered exponential backoff rather than reconnecting at 0ms.
+        yield* harness.drainLatestSession({
+          _tag: "Pong",
+          type: "server.draining",
+          reason: "shutdown",
+          retryAfterMs: 0,
+        });
+        const secondBackoff = yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "backoff",
+        );
+        expect(secondBackoff.retryAt).not.toBeNull();
+        expect(secondBackoff.retryAt! - (yield* Clock.currentTimeMillis)).toBeGreaterThan(0);
       }).pipe(Effect.provide(TestClock.layer())),
   );
 });

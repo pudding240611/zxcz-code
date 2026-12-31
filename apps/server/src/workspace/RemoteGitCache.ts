@@ -3,6 +3,8 @@ const DEFAULT_ERROR_BACKOFF_BASE_MS = 2_000;
 const DEFAULT_ERROR_BACKOFF_MAX_MS = 15_000;
 const DEFAULT_ERROR_BACKOFF_RESET_MS = 60_000;
 const MAX_CACHE_ENTRIES = 64;
+const MAX_REVIEW_SNAPSHOT_ENTRIES = 128;
+const DEFAULT_REVIEW_SNAPSHOT_TTL_MS = 60_000;
 const MAX_SCOPE_ENTRIES = 256;
 const MAX_BACKOFF_ENTRIES_PER_SCOPE = 16;
 const MAX_STALE_READ_RETRIES = 4;
@@ -27,12 +29,21 @@ interface CacheEntry {
   readonly expiresAt: number;
 }
 
+interface ReviewSnapshotEntry {
+  readonly scopeKey: string;
+  readonly generation: number;
+  readonly snapshotId: string;
+  readonly expiresAt: number;
+}
+
 interface RemoteGitCacheBucket {
   nextGeneration: number;
   nextRequestSeq: number;
   evictedGenerationFloor: number;
   readonly scopes: Map<string, ScopeState>;
   readonly entries: Map<string, CacheEntry>;
+  readonly reviewSnapshots: Map<string, ReviewSnapshotEntry>;
+  readonly staleReviewSnapshotKeys: Set<string>;
   readonly inFlight: Map<string, Promise<unknown>>;
 }
 
@@ -43,6 +54,8 @@ function createBucket(): RemoteGitCacheBucket {
     evictedGenerationFloor: 0,
     scopes: new Map(),
     entries: new Map(),
+    reviewSnapshots: new Map(),
+    staleReviewSnapshotKeys: new Set(),
     inFlight: new Map(),
   };
 }
@@ -116,6 +129,80 @@ function purgeScopeEntries(bucket: RemoteGitCacheBucket, scopeKey: string): void
       bucket.entries.delete(key);
     }
   }
+  // Keep reviewSnapshots entries so getRememberedRemoteReviewSnapshot can detect write-induced
+  // generation mismatch and fail closed instead of silently bypassing stage-2 drift checks.
+}
+
+type RememberedReviewSnapshotLookup =
+  | { readonly kind: "never_recorded" }
+  | { readonly kind: "valid"; readonly fingerprint: string }
+  | { readonly kind: "expired" }
+  | { readonly kind: "invalidated_by_write" };
+
+const MAX_STALE_REVIEW_SNAPSHOT_KEYS = 512;
+
+function markReviewSnapshotStale(bucket: RemoteGitCacheBucket, fullKey: string): void {
+  bucket.staleReviewSnapshotKeys.delete(fullKey);
+  bucket.staleReviewSnapshotKeys.add(fullKey);
+  while (bucket.staleReviewSnapshotKeys.size > MAX_STALE_REVIEW_SNAPSHOT_KEYS) {
+    const oldest = bucket.staleReviewSnapshotKeys.values().next().value;
+    if (oldest === undefined) break;
+    bucket.staleReviewSnapshotKeys.delete(oldest);
+  }
+}
+
+export function rememberRemoteReviewSnapshot(input: {
+  readonly transport?: typeof fetch | undefined;
+  readonly mcpEndpoint: string;
+  readonly remoteProject: string;
+  readonly targetKey: string;
+  readonly fingerprint: string;
+  readonly ttlMs?: number | undefined;
+}): void {
+  const bucket = getCacheBucket(input.transport);
+  const scopeKey = makeScopeKey(input.mcpEndpoint, input.remoteProject);
+  const fullKey = `${scopeKey}\0${input.targetKey}`;
+  const generation = getScopeGeneration(bucket, scopeKey);
+  bucket.staleReviewSnapshotKeys.delete(fullKey);
+  bucket.reviewSnapshots.delete(fullKey);
+  bucket.reviewSnapshots.set(fullKey, {
+    scopeKey,
+    generation,
+    snapshotId: input.fingerprint,
+    expiresAt: performance.now() + (input.ttlMs ?? DEFAULT_REVIEW_SNAPSHOT_TTL_MS),
+  });
+  while (bucket.reviewSnapshots.size > MAX_REVIEW_SNAPSHOT_ENTRIES) {
+    const oldest = bucket.reviewSnapshots.keys().next().value;
+    if (oldest === undefined) break;
+    bucket.reviewSnapshots.delete(oldest);
+    markReviewSnapshotStale(bucket, oldest);
+  }
+}
+
+export function getRememberedRemoteReviewSnapshot(input: {
+  readonly transport?: typeof fetch | undefined;
+  readonly mcpEndpoint: string;
+  readonly remoteProject: string;
+  readonly targetKey: string;
+}): RememberedReviewSnapshotLookup {
+  const bucket = getCacheBucket(input.transport);
+  const scopeKey = makeScopeKey(input.mcpEndpoint, input.remoteProject);
+  const fullKey = `${scopeKey}\0${input.targetKey}`;
+  const entry = bucket.reviewSnapshots.get(fullKey);
+  if (!entry) {
+    return bucket.staleReviewSnapshotKeys.has(fullKey)
+      ? { kind: "expired" }
+      : { kind: "never_recorded" };
+  }
+  if (entry.generation !== getScopeGeneration(bucket, scopeKey)) {
+    return { kind: "invalidated_by_write" };
+  }
+  if (entry.expiresAt <= performance.now()) {
+    bucket.reviewSnapshots.delete(fullKey);
+    markReviewSnapshotStale(bucket, fullKey);
+    return { kind: "expired" };
+  }
+  return { kind: "valid", fingerprint: entry.snapshotId };
 }
 
 function bumpScopeGeneration(bucket: RemoteGitCacheBucket, scopeKey: string): ScopeState {

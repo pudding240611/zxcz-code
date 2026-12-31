@@ -42,7 +42,7 @@ export function RemoteStopNoticeCard(props: {
         />
       </View>
       <View className="min-w-0 flex-1 gap-1">
-        <Text className="text-sm font-t3-medium text-foreground">{presentation.title}</Text>
+        <Text className="text-sm font-zxcz-medium text-foreground">{presentation.title}</Text>
         <Text className="text-sm text-foreground-muted">{presentation.summary}</Text>
         {presentation.detail !== null ? (
           <Text className="text-xs text-foreground-muted">{presentation.detail}</Text>
@@ -60,8 +60,8 @@ export function RemoteStopNoticeCard(props: {
               <Text
                 className={
                   props.retrying
-                    ? "text-sm font-t3-medium text-foreground-muted"
-                    : "text-sm font-t3-medium text-primary"
+                    ? "text-sm font-zxcz-medium text-foreground-muted"
+                    : "text-sm font-zxcz-medium text-primary"
                 }
               >
                 {props.retrying ? presentation.retryingLabel : presentation.retryLabel}

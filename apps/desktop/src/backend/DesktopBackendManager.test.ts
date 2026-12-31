@@ -1044,4 +1044,95 @@ describe("DesktopBackendManager", () => {
       assert.isTrue(yield* Deferred.isDone(teardownFinished));
     }).pipe(Effect.provide(TestClock.layer())),
   );
+
+  it.effect(
+    "default HTTP readiness prefers /.well-known/zxcz/environment, falls back on 404/200-HTML, and does not fall back on 500",
+    () =>
+      Effect.gen(function* () {
+        const runScenario = (respond: (pathname: string, attempt: number) => Response) =>
+          Effect.gen(function* () {
+            const paths: string[] = [];
+            let attempts = 0;
+            const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+            const instance = yield* makeTestInstance({
+              config: pollingConfig,
+              spawnerLayer: Layer.succeed(
+                ChildProcessSpawner.ChildProcessSpawner,
+                ChildProcessSpawner.make(() =>
+                  Effect.acquireRelease(
+                    Effect.succeed(
+                      makeProcess({
+                        exitCode: Deferred.await(exit),
+                        kill: () =>
+                          Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)).pipe(
+                            Effect.asVoid,
+                          ),
+                      }),
+                    ),
+                    () => Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)),
+                  ),
+                ),
+              ),
+              httpClientLayer: layerHttpClient((request) => {
+                const pathname = new URL(request.url).pathname;
+                paths.push(pathname);
+                attempts += 1;
+                return Effect.succeed(
+                  HttpClientResponse.fromWeb(request, respond(pathname, attempts)),
+                );
+              }),
+            });
+            yield* instance.start;
+            const readyFiber = yield* instance
+              .waitForReady(Duration.seconds(15))
+              .pipe(Effect.forkChild);
+            yield* TestClock.adjust(Duration.millis(200));
+            assert.isTrue(yield* Fiber.join(readyFiber));
+            yield* instance.stop();
+            return paths;
+          });
+
+        const zxczOnly = yield* runScenario((pathname) =>
+          pathname === "/.well-known/zxcz/environment"
+            ? new Response("{}", { status: 200, headers: { "content-type": "application/json" } })
+            : new Response("Not Found", { status: 404 }),
+        );
+        assert.deepEqual(zxczOnly, ["/.well-known/zxcz/environment"]);
+
+        const fallback404 = yield* runScenario((pathname) =>
+          pathname === "/.well-known/zxcz/environment"
+            ? new Response("Not Found", { status: 404 })
+            : new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+        );
+        assert.deepEqual(fallback404, [
+          "/.well-known/zxcz/environment",
+          "/.well-known/t3/environment",
+        ]);
+
+        const fallbackHtml = yield* runScenario((pathname) =>
+          pathname === "/.well-known/zxcz/environment"
+            ? new Response("<!doctype html><html></html>", {
+                status: 200,
+                headers: { "content-type": "text/html; charset=utf-8" },
+              })
+            : new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+        );
+        assert.deepEqual(fallbackHtml, [
+          "/.well-known/zxcz/environment",
+          "/.well-known/t3/environment",
+        ]);
+
+        const noFallbackOn500 = yield* runScenario((pathname, attempt) =>
+          attempt === 1
+            ? new Response("Internal Error", { status: 500 })
+            : pathname === "/.well-known/zxcz/environment"
+              ? new Response("{}", { status: 200, headers: { "content-type": "application/json" } })
+              : new Response("Not Found", { status: 404 }),
+        );
+        assert.deepEqual(noFallbackOn500, [
+          "/.well-known/zxcz/environment",
+          "/.well-known/zxcz/environment",
+        ]);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
 });

@@ -359,7 +359,9 @@ impl AuthClient {
         let parsed = Url::parse(base_url.as_ref().trim_end_matches('/'))
             .map_err(|e| AuthError::InvalidUrl(e.to_string()))?;
         // Policy::none() is mandatory so CF Access secrets are never leaked across 3xx redirects.
+        // Neutral User-Agent avoids leaking OS/locale/device details; no Accept-Language is attached.
         let http = reqwest::Client::builder()
+            .user_agent("zxcz-client")
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .tcp_keepalive(Duration::from_secs(20))
@@ -503,19 +505,34 @@ impl AuthClient {
         }
     }
 
-    /// Fetches `GET /.well-known/t3/environment` and validates `orchestrationProtocolVersion == 2`.
+    /// Fetches `GET /.well-known/zxcz/environment` (falling back to legacy `/.well-known/t3/environment`
+    /// on 404) and validates `orchestrationProtocolVersion == 2`.
     pub async fn fetch_descriptor(&self) -> Result<EnvironmentDescriptor, AuthError> {
-        let url = self.endpoint("/.well-known/t3/environment")?;
+        let primary_url = self.endpoint("/.well-known/zxcz/environment")?;
         let resp = self
             .send_with_transient_retry(true, || {
                 Ok(self
-                    .apply_gateway_headers(self.http.get(url.clone()), &url)
+                    .apply_gateway_headers(self.http.get(primary_url.clone()), &primary_url)
                     .header(
                         ORCHESTRATION_PROTOCOL_HEADER,
                         ORCHESTRATION_PROTOCOL_VERSION.to_string(),
                     ))
             })
             .await?;
+        let resp = if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            let legacy_url = self.endpoint("/.well-known/t3/environment")?;
+            self.send_with_transient_retry(true, || {
+                Ok(self
+                    .apply_gateway_headers(self.http.get(legacy_url.clone()), &legacy_url)
+                    .header(
+                        ORCHESTRATION_PROTOCOL_HEADER,
+                        ORCHESTRATION_PROTOCOL_VERSION.to_string(),
+                    ))
+            })
+            .await?
+        } else {
+            resp
+        };
         let desc: EnvironmentDescriptor = Self::check_json_response(resp).await?;
         if desc.orchestration_protocol_version != Some(ORCHESTRATION_PROTOCOL_VERSION) {
             return Err(AuthError::ProtocolIncompatible {
@@ -1270,6 +1287,78 @@ mod tests {
             )
             .await
             .expect("upload_attachment should succeed on 204");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn outgoing_http_requests_use_neutral_headers_without_accept_language() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(!req.contains("accept-language:"), "unexpected Accept-Language header: {req}");
+            assert!(req.contains("user-agent: zxcz-client"), "expected neutral User-Agent: {req}");
+            let body = r#"{"environmentId":"env-1","label":"hub","capabilities":{}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let _ = client.fetch_descriptor().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_descriptor_prefers_zxcz_endpoint_and_falls_back_to_legacy_t3_on_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 1. Primary request hits /.well-known/zxcz/environment -> 404
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let mut buf1 = [0u8; 4096];
+            let n1 = sock1.read(&mut buf1).await.unwrap();
+            let req1 = String::from_utf8_lossy(&buf1[..n1]);
+            assert!(
+                req1.starts_with("GET /.well-known/zxcz/environment "),
+                "expected primary /.well-known/zxcz/environment, got: {req1}"
+            );
+            sock1
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+
+            // 2. Fallback request hits /.well-known/t3/environment -> 200
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let mut buf2 = [0u8; 4096];
+            let n2 = sock2.read(&mut buf2).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf2[..n2]);
+            assert!(
+                req2.starts_with("GET /.well-known/t3/environment "),
+                "expected legacy fallback /.well-known/t3/environment, got: {req2}"
+            );
+            let body = r#"{"environmentId":"env-legacy","label":"legacy-hub","platform":{"os":"linux","arch":"arm64"},"serverVersion":"0.1.33","orchestrationProtocolVersion":2}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let client = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let desc = client.fetch_descriptor().await.expect("fallback should succeed");
+        assert_eq!(desc.environment_id, "env-legacy");
         server.await.unwrap();
     }
 }

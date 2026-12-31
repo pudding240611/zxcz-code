@@ -182,7 +182,7 @@ export function ConnectionEnvironmentRow(props: {
               tintColorClassName="accent-foreground-muted"
             />
             <Text
-              className="min-w-0 flex-shrink text-base font-t3-bold leading-snug text-foreground"
+              className="min-w-0 flex-shrink text-base font-zxcz-bold leading-snug text-foreground"
               numberOfLines={1}
             >
               {props.environment.environmentLabel}
@@ -310,7 +310,7 @@ export function ConnectionEnvironmentRow(props: {
                   className="flex-row items-center justify-between gap-2 px-3.5 py-3 active:opacity-70"
                 >
                   <View className="min-w-0 flex-1 gap-0.5">
-                    <Text className="text-xs font-t3-bold tracking-[0.4px] uppercase text-foreground-muted">
+                    <Text className="text-xs font-zxcz-bold tracking-[0.4px] uppercase text-foreground-muted">
                       <T>Cloudflare Access</T>
                     </Text>
                     <Text className="text-xs text-foreground" numberOfLines={1}>
@@ -357,7 +357,7 @@ export function ConnectionEnvironmentRow(props: {
                         />
                         <View className="gap-1.5">
                           <View className="flex-row items-center justify-between">
-                            <Text className="text-2xs font-t3-bold tracking-[0.8px] uppercase text-foreground-muted">
+                            <Text className="text-2xs font-zxcz-bold tracking-[0.8px] uppercase text-foreground-muted">
                               {CF_ACCESS_CLIENT_SECRET_HEADER}
                             </Text>
                             <Pressable
@@ -401,7 +401,7 @@ export function ConnectionEnvironmentRow(props: {
                             }}
                             className="self-start py-1 active:opacity-60"
                           >
-                            <Text className="text-xs font-t3-medium text-danger-foreground">
+                            <Text className="text-xs font-zxcz-medium text-danger-foreground">
                               <T>Clear Service Token</T>
                             </Text>
                           </Pressable>
@@ -461,7 +461,7 @@ export function ConnectionEnvironmentRow(props: {
                     tintColorClassName="accent-primary-foreground"
                     type="monochrome"
                   />
-                  <Text className="text-xs font-t3-bold tracking-[0.8px] uppercase text-primary-foreground">
+                  <Text className="text-xs font-zxcz-bold tracking-[0.8px] uppercase text-primary-foreground">
                     <T>Save</T>
                   </Text>
                 </Pressable>

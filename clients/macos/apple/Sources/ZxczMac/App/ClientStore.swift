@@ -50,6 +50,37 @@ final class PairingAttempt: @unchecked Sendable {
     fileprivate func invalidate() { lock.withLock { mayStart = false } }
 }
 
+struct ThreadProviderErrorFingerprint: Hashable, Sendable {
+    let environmentId: String
+    let threadId: String
+    let eventKey: String
+}
+
+/// Process-wide registry of projected provider errors that have already been recovered or
+/// dismissed, shared across the main window and detached thread windows so closing and
+/// reopening a detached window does not re-pop a historical error. Tests can inject an
+/// isolated instance to avoid cross-test interference.
+@MainActor
+final class ConsumedProviderErrorRegistry {
+    static let shared = ConsumedProviderErrorRegistry()
+    private var consumed: Set<ThreadProviderErrorFingerprint> = []
+    private var insertionOrder: [ThreadProviderErrorFingerprint] = []
+    private let maxEntries = 512
+
+    func contains(_ fingerprint: ThreadProviderErrorFingerprint) -> Bool {
+        consumed.contains(fingerprint)
+    }
+
+    func record(_ fingerprint: ThreadProviderErrorFingerprint) {
+        guard consumed.insert(fingerprint).inserted else { return }
+        insertionOrder.append(fingerprint)
+        if insertionOrder.count > maxEntries {
+            let evicted = insertionOrder.removeFirst()
+            consumed.remove(evicted)
+        }
+    }
+}
+
 private final class NotificationToken: @unchecked Sendable {
     private let observer: NSObjectProtocol
     init(_ observer: NSObjectProtocol) { self.observer = observer }
@@ -290,15 +321,50 @@ final class ClientStore {
     var secondaryThreadRowIndexCount: Int { secondaryThreadRows.indexCount }
     private(set) var secondaryComposer = ComposerDraftState()
     private(set) var secondaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
-    private(set) var primaryError: String?
-    private(set) var secondaryError: String?
+    private(set) var primaryError: String? {
+        didSet {
+            if primaryError == nil {
+                primaryAuthErrorState = nil
+                primaryActiveProjectedProviderError = nil
+            }
+        }
+    }
+    private(set) var secondaryError: String? {
+        didSet {
+            if secondaryError == nil {
+                secondaryAuthErrorState = nil
+                secondaryActiveProjectedProviderError = nil
+            }
+        }
+    }
+    private(set) var primaryAuthErrorState: BoundPaneAuthErrorState?
+    private(set) var secondaryAuthErrorState: BoundPaneAuthErrorState?
+    private struct ObservedProjectedError: Equatable {
+        let visitId: UInt64
+        let fingerprint: ThreadProviderErrorFingerprint
+    }
+    private struct ActiveProjectedProviderError: Equatable {
+        let fingerprint: ThreadProviderErrorFingerprint
+        let originProviderInstanceId: String
+        let message: String
+        let isAuthExpiry: Bool
+    }
+    @ObservationIgnored private var primaryObservedProjectedError: ObservedProjectedError?
+    @ObservationIgnored private var secondaryObservedProjectedError: ObservedProjectedError?
+    @ObservationIgnored private var primaryActiveProjectedProviderError: ActiveProjectedProviderError?
+    @ObservationIgnored private var secondaryActiveProjectedProviderError: ActiveProjectedProviderError?
+    @ObservationIgnored private let consumedProviderErrors: ConsumedProviderErrorRegistry
     private(set) var isLoadingOlderHistory = false
     private(set) var isLoadingOlderSecondaryHistory = false
     private(set) var olderHistoryError: String?
     private(set) var olderSecondaryHistoryError: String?
     private var inFlightOlderHistoryKey: String?
     private var inFlightSecondaryOlderHistoryKey: String?
-    private var pendingThreadErrors: [ComposerDraftState.Origin: String] = [:]
+    private struct PendingThreadError: Equatable {
+        let message: String
+        let originProviderInstanceId: String?
+    }
+    private var pendingThreadErrors: [ComposerDraftState.Origin: PendingThreadError] = [:]
     private struct PendingModelSwitch: Equatable {
         let id: UUID
         let providerInstanceId: String
@@ -427,6 +493,9 @@ final class ClientStore {
     }
 
     var pendingSettingsSection: String?
+    var pendingProviderAuthInstanceId: String?
+    var pendingProviderAuthOpenSheet: Bool = false
+    var pendingProviderAuthAutoStart: Bool = false
 
     var canEditServerSettings: Bool {
         isLiveConnection && hasLoadedServerSettingsForActiveProfile && !isLoadingServerSettings && canWriteServerSettings
@@ -434,6 +503,55 @@ final class ClientStore {
 
     var canManageServerProviders: Bool {
         isLiveConnection && hasLoadedServerSettingsForActiveProfile && !isLoadingServerSettings && (sessionPermissions?.contains("providers:manage") == true)
+    }
+
+    /// Direct provider auth/install RPCs only require a live connection and `providers:manage`,
+    /// so thread-level re-authentication works even before opening Settings.
+    var canOperateServerProviders: Bool {
+        isLiveConnection && (sessionPermissions?.contains("providers:manage") == true)
+    }
+
+    var providerOperateDisabledReason: String? {
+        if activeProfile == nil {
+            return "Connect to a paired server to manage provider authentication."
+        }
+        if !isLiveConnection {
+            return "Waiting for a live connection before authenticating providers."
+        }
+        if sessionPermissions == nil {
+            return "Checking session permissions…"
+        }
+        if sessionPermissions?.contains("providers:manage") != true {
+            return "Read-only session: authenticating providers requires the providers:manage permission."
+        }
+        return nil
+    }
+
+    var providersRequiringReauth: [FfiProviderEntry] {
+        providers.filter(\.isReauthRequired)
+    }
+
+    func resolvedProviderInstanceId(forThread thread: FfiThreadDetailViewModel?) -> String? {
+        guard let thread else { return nil }
+        let candidateId = thread.modelSelection?.instanceId ?? thread.providerInstanceId
+        guard let candidateId, !candidateId.isEmpty else { return nil }
+        return candidateId
+    }
+
+    func provider(forThread thread: FfiThreadDetailViewModel?) -> FfiProviderEntry? {
+        guard let candidateId = resolvedProviderInstanceId(forThread: thread) else { return nil }
+        return providers.first(where: { $0.instanceId == candidateId })
+    }
+
+    func requestProviderSettings(
+        focusInstanceId: String? = nil,
+        openAuthSheet: Bool = false,
+        autoStartAuth: Bool = false
+    ) {
+        pendingSettingsSection = "serverProviders"
+        pendingProviderAuthInstanceId = focusInstanceId
+        pendingProviderAuthOpenSheet = focusInstanceId != nil && (openAuthSheet || autoStartAuth)
+        pendingProviderAuthAutoStart = focusInstanceId != nil && autoStartAuth
     }
 
     var serverSettingsWriteDisabledReason: String? {
@@ -467,8 +585,17 @@ final class ClientStore {
     }
 
     #if canImport(Security)
-    convenience init(core: ZxczClientCore, autoConnectFirstProfile: Bool = true) throws {
-        try self.init(core: core, credentials: .system, autoConnectFirstProfile: autoConnectFirstProfile)
+    convenience init(
+        core: ZxczClientCore,
+        autoConnectFirstProfile: Bool = true,
+        consumedProviderErrors: ConsumedProviderErrorRegistry? = nil
+    ) throws {
+        try self.init(
+            core: core,
+            credentials: .system,
+            autoConnectFirstProfile: autoConnectFirstProfile,
+            consumedProviderErrors: consumedProviderErrors
+        )
     }
     #endif
 
@@ -477,10 +604,12 @@ final class ClientStore {
         credentials: LoginKeychainStore,
         autoConnectFirstProfile: Bool = true,
         draftDebounceNanoseconds: UInt64 = DraftSaveDebouncer.defaultDebounceNanoseconds,
-        draftMaxWaitNanoseconds: UInt64 = DraftSaveDebouncer.defaultMaxWaitNanoseconds
+        draftMaxWaitNanoseconds: UInt64 = DraftSaveDebouncer.defaultMaxWaitNanoseconds,
+        consumedProviderErrors: ConsumedProviderErrorRegistry? = nil
     ) throws {
         self.core = core
         self.credentials = credentials
+        self.consumedProviderErrors = consumedProviderErrors ?? .shared
         let queue = DispatchQueue(label: "dev.zxcz.code.draft-save", qos: .utility)
         self.draftWriterQueue = queue
         let persisted = PersistedDraftVersions()
@@ -662,6 +791,13 @@ final class ClientStore {
         }
         providers = []
         quotaAccounts = []
+        pendingProviderAuthInstanceId = nil
+        pendingProviderAuthOpenSheet = false
+        pendingProviderAuthAutoStart = false
+        primaryObservedProjectedError = nil
+        secondaryObservedProjectedError = nil
+        primaryActiveProjectedProviderError = nil
+        secondaryActiveProjectedProviderError = nil
         serverKeybindings = []
         let defaultBindings = MenuShortcutResolver.resolve(serverRules: [])
         resolvedMenuBindings = defaultBindings
@@ -962,7 +1098,12 @@ final class ClientStore {
                 self.isLoadingOlderHistory = false
                 self.olderHistoryError = nil
                 self.inFlightOlderHistoryKey = nil
-                self.primaryError = origin.flatMap { self.pendingThreadErrors.removeValue(forKey: $0) }
+                let pending = origin.flatMap { self.pendingThreadErrors.removeValue(forKey: $0) }
+                self.setPaneError(
+                    pending?.message,
+                    secondary: false,
+                    originProviderInstanceId: pending?.originProviderInstanceId
+                )
                 let core = self.core
                 let result = await Self.background {
                     try core.openPreparedThread(open: open)
@@ -1082,7 +1223,12 @@ final class ClientStore {
                 self.isLoadingOlderSecondaryHistory = false
                 self.olderSecondaryHistoryError = nil
                 self.inFlightSecondaryOlderHistoryKey = nil
-                self.secondaryError = origin.flatMap { self.pendingThreadErrors.removeValue(forKey: $0) }
+                let pending = origin.flatMap { self.pendingThreadErrors.removeValue(forKey: $0) }
+                self.setPaneError(
+                    pending?.message,
+                    secondary: true,
+                    originProviderInstanceId: pending?.originProviderInstanceId
+                )
                 let core = self.core
                 let result = await Self.background { try core.openPreparedThread(open: open) }
                 guard self.connectionGeneration == generation else { return }
@@ -2092,10 +2238,6 @@ final class ClientStore {
         }
     }
 
-    func showPaneError(_ message: String, secondary: Bool) {
-        if secondary { secondaryError = message } else { primaryError = message }
-    }
-
     func isSubscriptionAccount(instanceId: String?, driver: String?) -> Bool {
         guard !quotaAccounts.isEmpty else { return false }
         let targetDriver = (driver ?? "").lowercased()
@@ -2184,9 +2326,104 @@ final class ClientStore {
                         self.reportThreadError(
                             Self.friendlyError(error),
                             for: ComposerDraftState.Origin(environment: envId, thread: threadId),
-                            secondary: secondary
+                            secondary: secondary,
+                            originProviderInstanceId: nil
                         )
                     }
+                }
+            }
+        }
+    }
+
+    private func setPaneError(
+        _ message: String?,
+        secondary: Bool,
+        originProviderInstanceId: String? = nil,
+        projectedProviderError: ActiveProjectedProviderError? = nil
+    ) {
+        guard let message else {
+            if secondary {
+                secondaryAuthErrorState = nil
+                secondaryActiveProjectedProviderError = nil
+                secondaryError = nil
+            } else {
+                primaryAuthErrorState = nil
+                primaryActiveProjectedProviderError = nil
+                primaryError = nil
+            }
+            return
+        }
+        let targetThread = secondary ? secondaryThread : activeThread
+        let currentVisitId = targetThread?.visitId
+        let captured: BoundPaneAuthErrorState? = {
+            guard let originId = originProviderInstanceId, !originId.isEmpty else {
+                return nil
+            }
+            let origin = providers.first(where: { $0.instanceId == originId })
+            return BoundPaneAuthErrorState.capture(
+                paneError: message,
+                visitId: currentVisitId,
+                originProviderInstanceId: originId,
+                originIsExplicitAuthFailure: origin?.isExplicitAuthFailureState ?? false
+            )
+        }()
+        if secondary {
+            secondaryAuthErrorState = captured
+            secondaryActiveProjectedProviderError = projectedProviderError
+            secondaryError = message
+        } else {
+            primaryAuthErrorState = captured
+            primaryActiveProjectedProviderError = projectedProviderError
+            primaryError = message
+        }
+    }
+
+    private func evaluateBoundAuthErrorRecovery(against nextProviders: [FfiProviderEntry]) {
+        if var state = primaryAuthErrorState {
+            if primaryError != state.errorText {
+                primaryAuthErrorState = nil
+            } else if let origin = nextProviders.first(where: { $0.instanceId == state.originProviderInstanceId }) {
+                if state.evaluateOriginUpdate(
+                    originProviderId: origin.instanceId,
+                    isEnabled: origin.enabled,
+                    isInstalled: origin.installed,
+                    isExplicitAuthFailure: origin.isExplicitAuthFailureState,
+                    isHealthyAuthenticated: origin.isHealthyAuthenticated
+                ) {
+                    if let active = primaryActiveProjectedProviderError,
+                       active.originProviderInstanceId == state.originProviderInstanceId
+                    {
+                        consumedProviderErrors.record(active.fingerprint)
+                    }
+                    primaryActiveProjectedProviderError = nil
+                    primaryAuthErrorState = nil
+                    primaryError = nil
+                } else {
+                    primaryAuthErrorState = state
+                }
+            }
+        }
+        if var state = secondaryAuthErrorState {
+            if secondaryError != state.errorText {
+                secondaryAuthErrorState = nil
+            } else if let origin = nextProviders.first(where: { $0.instanceId == state.originProviderInstanceId }) {
+                if state.evaluateOriginUpdate(
+                    originProviderId: origin.instanceId,
+                    isEnabled: origin.enabled,
+                    isInstalled: origin.installed,
+                    isExplicitAuthFailure: origin.isExplicitAuthFailureState,
+                    isHealthyAuthenticated: origin.isHealthyAuthenticated
+                ) {
+                    if let active = secondaryActiveProjectedProviderError,
+                       active.originProviderInstanceId == state.originProviderInstanceId
+                    {
+                        consumedProviderErrors.record(active.fingerprint)
+                    }
+                    secondaryActiveProjectedProviderError = nil
+                    secondaryAuthErrorState = nil
+                    secondaryError = nil
+                } else {
+                    secondaryAuthErrorState = state
                 }
             }
         }
@@ -2205,7 +2442,16 @@ final class ClientStore {
         quotaWaitByThread.removeAll()
     }
 
-    func reportThreadError(_ message: String, for origin: ComposerDraftState.Origin, secondary: Bool) {
+    func showPaneError(_ message: String, secondary: Bool, originProviderInstanceId: String? = nil) {
+        setPaneError(message, secondary: secondary, originProviderInstanceId: originProviderInstanceId)
+    }
+
+    func reportThreadError(
+        _ message: String,
+        for origin: ComposerDraftState.Origin,
+        secondary: Bool,
+        originProviderInstanceId: String? = nil
+    ) {
         guard activeProfile?.environmentId == origin.environment else { return }
         if let parsed = QuotaWaitParser.parseRateLimit(errorMessage: message) {
             let thread = secondary ? secondaryThread : activeThread
@@ -2227,20 +2473,31 @@ final class ClientStore {
         }
         if composer.visit?.origin == origin {
             pendingThreadErrors.removeValue(forKey: origin)
-            showPaneError(message, secondary: false)
+            showPaneError(message, secondary: false, originProviderInstanceId: originProviderInstanceId)
         } else if secondaryComposer.visit?.origin == origin {
             pendingThreadErrors.removeValue(forKey: origin)
-            showPaneError(message, secondary: true)
+            showPaneError(message, secondary: true, originProviderInstanceId: originProviderInstanceId)
         } else {
-            pendingThreadErrors[origin] = message
+            pendingThreadErrors[origin] = PendingThreadError(
+                message: message,
+                originProviderInstanceId: originProviderInstanceId
+            )
         }
     }
 
     func clearPrimaryError() {
+        if let active = primaryActiveProjectedProviderError {
+            consumedProviderErrors.record(active.fingerprint)
+            primaryActiveProjectedProviderError = nil
+        }
         primaryError = nil
     }
 
     func clearSecondaryError() {
+        if let active = secondaryActiveProjectedProviderError {
+            consumedProviderErrors.record(active.fingerprint)
+            secondaryActiveProjectedProviderError = nil
+        }
         secondaryError = nil
     }
 
@@ -2347,7 +2604,12 @@ final class ClientStore {
                             failureReason: friendly
                         )
                     }
-                    self.reportThreadError(friendly, for: visit.origin, secondary: secondary)
+                    self.reportThreadError(
+                        friendly,
+                        for: visit.origin,
+                        secondary: secondary,
+                        originProviderInstanceId: nil
+                    )
                 }
                 return
             }
@@ -2397,7 +2659,12 @@ final class ClientStore {
                             failureReason: friendly
                         )
                     }
-                    self.reportThreadError(friendly, for: visit.origin, secondary: secondary)
+                    self.reportThreadError(
+                        friendly,
+                        for: visit.origin,
+                        secondary: secondary,
+                        originProviderInstanceId: nil
+                    )
                 }
             }
         }
@@ -2530,9 +2797,18 @@ final class ClientStore {
             if sidebarAction, let threadId {
                 self.reportSidebarThreadError(friendly, threadId: threadId)
             } else if let origin {
-                self.reportThreadError(friendly, for: origin, secondary: secondary)
+                self.reportThreadError(
+                    friendly,
+                    for: origin,
+                    secondary: secondary,
+                    originProviderInstanceId: nil
+                )
             } else if !secondary || self.secondaryVisitId == capturedSecondaryVisit {
-                self.showPaneError(friendly, secondary: secondary)
+                self.showPaneError(
+                    friendly,
+                    secondary: secondary,
+                    originProviderInstanceId: nil
+                )
             }
         }
         do {
@@ -2710,8 +2986,8 @@ final class ClientStore {
             if Self.isTransientTransportMessage(diffError) { diffError = nil }
             if Self.isTransientTransportMessage(secondaryDiffError) { secondaryDiffError = nil }
             if Self.isTransientTransportMessage(serverSettingsError) { serverSettingsError = nil }
-            pendingThreadErrors = pendingThreadErrors.filter { origin, message in
-                !(origin.environment == environment && Self.isTransientTransportMessage(message))
+            pendingThreadErrors = pendingThreadErrors.filter { origin, pending in
+                !(origin.environment == environment && Self.isTransientTransportMessage(pending.message))
             }
             if activeProfile?.environmentId == environment {
                 if !hasLoadedServerSettingsForActiveProfile, !isLoadingServerSettings {
@@ -2838,6 +3114,80 @@ final class ClientStore {
         }
     }
 
+    private func syncAuthoritativeProviderError(
+        for thread: FfiThreadDetailViewModel,
+        environmentId: String,
+        secondary: Bool
+    ) {
+        guard thread.status == .live else { return }
+        guard let next = thread.providerError else {
+            // When projection drops to nil (e.g. retry succeeded), clear ONLY a currently
+            // displayed non-auth projected error. Never clear unrecovered auth-expiry errors
+            // (which wait for confirmed origin provider recovery) or unbound environment errors.
+            if secondary {
+                secondaryObservedProjectedError = nil
+                if let active = secondaryActiveProjectedProviderError,
+                   !active.isAuthExpiry,
+                   secondaryAuthErrorState == nil,
+                   secondaryError == active.message
+                {
+                    setPaneError(nil, secondary: true)
+                }
+            } else {
+                primaryObservedProjectedError = nil
+                if let active = primaryActiveProjectedProviderError,
+                   !active.isAuthExpiry,
+                   primaryAuthErrorState == nil,
+                   primaryError == active.message
+                {
+                    setPaneError(nil, secondary: false)
+                }
+            }
+            return
+        }
+        let resolvedEventKey = next.eventKey.isEmpty
+            ? "\(next.providerInstanceId)|\(next.updatedAt)|\(next.message)"
+            : next.eventKey
+        let fingerprint = ThreadProviderErrorFingerprint(
+            environmentId: environmentId,
+            threadId: thread.threadId,
+            eventKey: resolvedEventKey
+        )
+        guard !consumedProviderErrors.contains(fingerprint) else { return }
+        let observed = ObservedProjectedError(visitId: thread.visitId, fingerprint: fingerprint)
+        let previousObserved = secondary ? secondaryObservedProjectedError : primaryObservedProjectedError
+        if previousObserved == observed { return }
+        if secondary {
+            secondaryObservedProjectedError = observed
+        } else {
+            primaryObservedProjectedError = observed
+        }
+        let origin = ComposerDraftState.Origin(environment: environmentId, thread: thread.threadId)
+        let activeProjected = ActiveProjectedProviderError(
+            fingerprint: fingerprint,
+            originProviderInstanceId: next.providerInstanceId,
+            message: next.message,
+            isAuthExpiry: ProviderAuthHealth.isAuthExpiredMessage(next.message)
+        )
+        if composer.visit?.origin == origin {
+            pendingThreadErrors.removeValue(forKey: origin)
+            setPaneError(
+                next.message,
+                secondary: false,
+                originProviderInstanceId: next.providerInstanceId,
+                projectedProviderError: activeProjected
+            )
+        } else if secondaryComposer.visit?.origin == origin {
+            pendingThreadErrors.removeValue(forKey: origin)
+            setPaneError(
+                next.message,
+                secondary: true,
+                originProviderInstanceId: next.providerInstanceId,
+                projectedProviderError: activeProjected
+            )
+        }
+    }
+
     fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel, environmentId: String) {
         guard activeProfile?.environmentId == environmentId else { return }
         var metadataOnly = view
@@ -2856,6 +3206,7 @@ final class ClientStore {
             if view.status == .live, Self.isTransientTransportMessage(primaryError) {
                 primaryError = nil
             }
+            syncAuthoritativeProviderError(for: metadataOnly, environmentId: environmentId, secondary: false)
         } else if view.threadId == secondaryThreadId, view.visitId == secondaryVisitId {
             let origin = ComposerDraftState.Origin(environment: environmentId, thread: view.threadId)
             reconcilePendingModelSwitch(
@@ -2870,6 +3221,7 @@ final class ClientStore {
             if view.status == .live, Self.isTransientTransportMessage(secondaryError) {
                 secondaryError = nil
             }
+            syncAuthoritativeProviderError(for: metadataOnly, environmentId: environmentId, secondary: true)
         }
     }
 
@@ -2890,6 +3242,7 @@ final class ClientStore {
                 if Self.structuralMetadataChanged(from: structuralActiveThread, to: current) {
                     structuralActiveThread = current
                 }
+                syncAuthoritativeProviderError(for: current, environmentId: environmentId, secondary: false)
             }
             activeThreadRows.apply(
                 removedItemIds: delta.removedItemIds,
@@ -2909,6 +3262,7 @@ final class ClientStore {
                 if Self.structuralMetadataChanged(from: structuralSecondaryThread, to: current) {
                     structuralSecondaryThread = current
                 }
+                syncAuthoritativeProviderError(for: current, environmentId: environmentId, secondary: true)
             }
             secondaryThreadRows.apply(
                 removedItemIds: delta.removedItemIds,
@@ -2942,6 +3296,7 @@ final class ClientStore {
             || previous.remoteStopStatus != next.remoteStopStatus
             || previous.parentThreadId != next.parentThreadId
             || previous.relationshipToParent != next.relationshipToParent
+            || previous.providerError != next.providerError
             || previous.hasMoreHistory != next.hasMoreHistory
             || previous.historyCursor != next.historyCursor
     }
@@ -2967,6 +3322,7 @@ final class ClientStore {
         thread.remoteStopStatus = meta.remoteStopStatus
         thread.parentThreadId = meta.parentThreadId
         thread.relationshipToParent = meta.relationshipToParent
+        thread.providerError = meta.providerError
         thread.hasMoreHistory = meta.hasMoreHistory
         thread.historyCursor = meta.historyCursor
     }
@@ -2974,6 +3330,7 @@ final class ClientStore {
     fileprivate func handleConfigUpdated(providers: [FfiProviderEntry], quotaAccounts: [FfiQuotaAccount]) {
         self.providers = providers
         self.quotaAccounts = quotaAccounts
+        evaluateBoundAuthErrorRecovery(against: providers)
     }
 
     fileprivate func handleKeybindingsUpdated(_ keybindings: [FfiResolvedKeybinding]) {

@@ -11,10 +11,10 @@ Open the command palette (`Cmd/Ctrl+K`) and run **Triage an issue**. A no-projec
 If the app won't start or in-app triage fails, run:
 
 ```sh
-t3 triage
+zxcz triage
 # Or choose a specific CLI agent and model:
-t3 triage --agent codex --model <model-id>
-t3 triage --agent antigravity
+zxcz triage --agent codex --model <model-id>
+zxcz triage --agent antigravity
 ```
 
 Supports Claude Code, Codex, and standalone Antigravity (`agy` on `PATH` with its own sign-in; the managed ACP runtime does not include the standalone terminal CLI).

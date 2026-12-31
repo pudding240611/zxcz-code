@@ -158,3 +158,38 @@ it("serializes competing maintenance processes after reclaiming a stale lock", a
     await NodeFSP.rm(root, { recursive: true, force: true });
   }
 });
+
+it("keeps an older version whose running process still references a legacy alias root", async () => {
+  const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "zxcz-tool-alias-"));
+  try {
+    const canonicalTools = NodePath.join(home, ".zxcz/device/tools");
+    const legacyTools = NodePath.join(home, ".t3/device/tools");
+    for (const version of ["1.0.0", "2.0.0", "3.0.0"]) {
+      const dir = NodePath.join(canonicalTools, `expo-device-hub@${version}`);
+      await NodeFSP.mkdir(dir, { recursive: true });
+      await NodeFSP.writeFile(NodePath.join(dir, ".install-complete"), version);
+    }
+    const legacyInUseCmd = `${NodePath.join(legacyTools, "expo-device-hub@1.0.0", "node_modules/expo-device-hub/dist/server/cli.mjs")} --port 1234\n`;
+    const script =
+      `
+const __cp = require('node:child_process');
+const __origSpawnSync = __cp.spawnSync;
+__cp.spawnSync = (cmd, args, opts) => {
+  if (cmd === 'ps' || String(cmd).endsWith('powershell.exe')) return { status: 0, stdout: ${JSON.stringify(legacyInUseCmd)}, stderr: '' };
+  return __origSpawnSync.call(__cp, cmd, args, opts);
+};
+` +
+      deviceToolMaintenanceScript +
+      `
+pruneTools(${JSON.stringify(canonicalTools)}, [['expo-device-hub', '3.0.0']], true, [${JSON.stringify(legacyTools)}])
+  .catch(error => { console.error(error); process.exitCode = 1; });`;
+    await exec(process.execPath, ["-e", script]);
+    expect((await NodeFSP.readdir(canonicalTools)).sort()).toEqual([
+      "expo-device-hub@1.0.0",
+      "expo-device-hub@2.0.0",
+      "expo-device-hub@3.0.0",
+    ]);
+  } finally {
+    await NodeFSP.rm(home, { recursive: true, force: true });
+  }
+});

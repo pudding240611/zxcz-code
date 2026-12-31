@@ -329,7 +329,7 @@ describe("prepareTurnAttachments", () => {
       expect(prepared.attachments).toEqual([
         {
           type: "image",
-          name: "photo.png",
+          name: "image-01.png",
           mimeType: "image/png",
           sizeBytes: 3,
           dataUrl: "data:image/png;base64,YWJj",
@@ -417,7 +417,13 @@ describe("prepareTurnAttachments", () => {
       expect(mocks.upload).toHaveBeenCalledWith(
         fileBackedImage.fileUri,
         "https://environment.example/api/attachments/upload/signed",
-        expect.objectContaining({ headers: { "Content-Type": "image/png" } }),
+        expect.objectContaining({
+          headers: {
+            "Content-Type": "image/png",
+            "User-Agent": "zxcz-client",
+            "Accept-Language": "en-US",
+          },
+        }),
       );
       expect(mocks.readBase64).not.toHaveBeenCalled();
       expect(mocks.writeFile).not.toHaveBeenCalled();
@@ -428,7 +434,7 @@ describe("prepareTurnAttachments", () => {
         {
           type: "image",
           id: MINTED_ID,
-          name: "photo.png",
+          name: "image-01.png",
           mimeType: "image/png",
           sizeBytes: 3,
         },
@@ -446,14 +452,20 @@ describe("prepareTurnAttachments", () => {
       expect(mocks.upload).toHaveBeenCalledWith(
         "file:///documents/photo.png",
         "https://environment.example/api/attachments/upload/signed",
-        expect.objectContaining({ headers: { "Content-Type": "image/png" } }),
+        expect.objectContaining({
+          headers: {
+            "Content-Type": "image/png",
+            "User-Agent": "zxcz-client",
+            "Accept-Language": "en-US",
+          },
+        }),
       );
       expect(prepared.status).toBe("ready");
       if (prepared.status !== "ready") return;
       expect(prepared.attachments[0]).toEqual({
         type: "image",
         id: MINTED_ID,
-        name: "photo.png",
+        name: "image-01.png",
         mimeType: "image/png",
         sizeBytes: 3,
       });
@@ -475,7 +487,7 @@ describe("prepareTurnAttachments", () => {
         expect.objectContaining({
           input: {
             type: "file",
-            name: largeImage.name,
+            name: "file-01.png",
             mimeType: "image/png",
             sizeBytes: largeImage.sizeBytes,
           },
@@ -487,7 +499,7 @@ describe("prepareTurnAttachments", () => {
         {
           type: "file",
           id: MINTED_ID,
-          name: largeImage.name,
+          name: "file-01.png",
           mimeType: "image/png",
           sizeBytes: largeImage.sizeBytes,
         },
@@ -513,7 +525,11 @@ describe("prepareTurnAttachments", () => {
         expect.objectContaining({
           httpMethod: "POST",
           uploadType: 0,
-          headers: { "Content-Type": "application/pdf" },
+          headers: {
+            "Content-Type": "application/pdf",
+            "User-Agent": "zxcz-client",
+            "Accept-Language": "en-US",
+          },
         }),
       );
       expect(prepared.status).toBe("ready");
@@ -521,7 +537,7 @@ describe("prepareTurnAttachments", () => {
       expect(prepared.attachments[0]).toEqual({
         type: "file",
         id: MINTED_ID,
-        name: "report.pdf",
+        name: "file-01.pdf",
         mimeType: "application/pdf",
         sizeBytes: 42,
         source: { _tag: "pasted-text" },
@@ -634,13 +650,13 @@ describe("prepareTurnAttachments", () => {
         {
           type: "file",
           id: "pending-existing-pdf",
-          name: "report.pdf",
+          name: "file-01.pdf",
           mimeType: "application/pdf",
           sizeBytes: 42,
         },
         {
           type: "image",
-          name: "screenshot.png",
+          name: "image-01.png",
           mimeType: "image/png",
           sizeBytes: 3,
           dataUrl: "data:image/png;base64,YWJj",
@@ -685,22 +701,28 @@ describe("prepareTurnAttachments", () => {
         supportsImageUploads: true,
         persistUploadedReferences: persisted,
       });
-      expect(mocks.writeFile).toHaveBeenCalledWith("file:///cache/t3-upload-uuid", "YWJj", {
+      expect(mocks.writeFile).toHaveBeenCalledWith("file:///cache/zxcz-upload-uuid", "YWJj", {
         encoding: "base64",
       });
       expect(mocks.upload).toHaveBeenCalledWith(
-        "file:///cache/t3-upload-uuid",
+        "file:///cache/zxcz-upload-uuid",
         "https://environment.example/api/attachments/upload/signed",
-        expect.objectContaining({ headers: { "Content-Type": "image/png" } }),
+        expect.objectContaining({
+          headers: {
+            "Content-Type": "image/png",
+            "User-Agent": "zxcz-client",
+            "Accept-Language": "en-US",
+          },
+        }),
       );
-      expect(mocks.deleteFile).toHaveBeenCalledExactlyOnceWith("file:///cache/t3-upload-uuid");
+      expect(mocks.deleteFile).toHaveBeenCalledExactlyOnceWith("file:///cache/zxcz-upload-uuid");
       expect(prepared.status).toBe("ready");
       if (prepared.status !== "ready") return;
       expect(prepared.attachments).toEqual([
         {
           type: "image",
           id: MINTED_ID,
-          name: image.name,
+          name: "image-01.png",
           mimeType: image.mimeType,
           sizeBytes: image.sizeBytes,
         },
@@ -727,7 +749,7 @@ describe("prepareTurnAttachments", () => {
       expect(reused.status === "ready" && reused.attachments[0]).toEqual({
         type: "image",
         id: "saved-image",
-        name: image.name,
+        name: "image-01.png",
         mimeType: image.mimeType,
         sizeBytes: image.sizeBytes,
       });
@@ -745,7 +767,7 @@ describe("prepareTurnAttachments", () => {
         ...saved,
         uploadedAttachmentId: MINTED_ID,
       });
-      expect(mocks.writeFile).toHaveBeenCalledWith("file:///cache/t3-upload-uuid", "YWJj", {
+      expect(mocks.writeFile).toHaveBeenCalledWith("file:///cache/zxcz-upload-uuid", "YWJj", {
         encoding: "base64",
       });
     }),

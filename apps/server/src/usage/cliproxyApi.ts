@@ -47,9 +47,10 @@ export interface CliproxyHub {
   readonly isCurrent?: Effect.Effect<boolean>;
 }
 
+const QuotaSignalValue = Schema.Union([Schema.String, Schema.Number, Schema.Boolean]);
 const QuotaObservation = Schema.Struct({
   observed_at: ForwardCompatibleOptional(Schema.String),
-  signals: ForwardCompatibleOptional(Schema.Record(Schema.String, Schema.String)),
+  signals: ForwardCompatibleOptional(Schema.Record(Schema.String, QuotaSignalValue)),
 });
 const AuthFileQuota = {
   quota: ForwardCompatibleOptional(QuotaObservation),
@@ -62,6 +63,11 @@ const AuthFile = Schema.Struct({
   name: ForwardCompatibleOptional(Schema.String),
   supports_quota: ForwardCompatibleOptional(Schema.Boolean),
   quota_provider: ForwardCompatibleOptional(Schema.String),
+  unavailable: ForwardCompatibleOptional(Schema.Boolean),
+  status: ForwardCompatibleOptional(Schema.String),
+  next_retry_after: ForwardCompatibleOptional(Schema.Union([Schema.String, Schema.Number])),
+  weight: ForwardCompatibleOptional(Schema.Number),
+  recent_requests: ForwardCompatibleOptional(Schema.Number),
   ...AuthFileQuota,
   email: Schema.optional(Schema.String),
   disabled: Schema.optional(Schema.Boolean),
@@ -324,7 +330,87 @@ function quotaWindowKind(name: string): ServerProviderUsageWindow["kind"] {
   return "other";
 }
 
-function signalWindows(signals: Readonly<Record<string, string>>, devin: boolean) {
+const MAX_JS_DATE_MS = 8_640_000_000_000_000;
+
+function parseCpaNextRetryAfterIso(value: string | number | undefined): string | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    // CPA may report Unix seconds (< 1e12) or epoch milliseconds.
+    const ms = value < 1_000_000_000_000 ? value * 1_000 : value;
+    if (Math.abs(ms) > MAX_JS_DATE_MS) return undefined;
+    return Option.match(DateTime.make(ms), {
+      onNone: () => undefined,
+      onSome: (dt) => DateTime.formatIso(dt),
+    });
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    const ms = Date.parse(trimmed);
+    if (!Number.isFinite(ms) || Math.abs(ms) > MAX_JS_DATE_MS) return undefined;
+    return Option.match(DateTime.make(ms), {
+      onNone: () => undefined,
+      onSome: (dt) => DateTime.formatIso(dt),
+    });
+  }
+  return undefined;
+}
+
+const CPA_UNAVAILABLE_STATUSES = new Set([
+  "unavailable",
+  "cooldown",
+  "rate_limited",
+  "exhausted",
+  "disabled",
+  "error",
+]);
+
+export interface CpaAuthFileHealth {
+  readonly unavailable: boolean;
+  readonly status?: string | undefined;
+  readonly nextRetryAfter?: string | undefined;
+  readonly weight?: number | undefined;
+  readonly recentRequests?: number | undefined;
+}
+
+export function extractCpaAuthFileHealth(
+  account: Pick<
+    AuthFile,
+    "unavailable" | "status" | "next_retry_after" | "weight" | "recent_requests"
+  >,
+): CpaAuthFileHealth {
+  const status = account.status?.trim().toLowerCase() || undefined;
+  const nextRetryAfter = parseCpaNextRetryAfterIso(account.next_retry_after);
+  const unavailable =
+    account.unavailable === true || (status !== undefined && CPA_UNAVAILABLE_STATUSES.has(status));
+  return {
+    unavailable,
+    ...(status === undefined ? {} : { status }),
+    ...(nextRetryAfter === undefined ? {} : { nextRetryAfter }),
+    ...(typeof account.weight === "number" && Number.isFinite(account.weight)
+      ? { weight: account.weight }
+      : {}),
+    ...(typeof account.recent_requests === "number" && Number.isFinite(account.recent_requests)
+      ? { recentRequests: account.recent_requests }
+      : {}),
+  };
+}
+
+function normalizeQuotaSignals(
+  signals: Readonly<Record<string, string | number | boolean>> | undefined,
+): Record<string, string> {
+  if (!signals) return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(signals)) {
+    out[key] = String(value);
+  }
+  return out;
+}
+
+function signalWindows(
+  rawSignals: Readonly<Record<string, string | number | boolean>>,
+  devin: boolean,
+) {
+  const signals = normalizeQuotaSignals(rawSignals);
   const windows: ServerProviderUsageWindow[] = [];
   if (devin) {
     for (const window of DEVIN_WINDOWS) {
@@ -400,8 +486,9 @@ function signalWindows(signals: Readonly<Record<string, string>>, devin: boolean
 }
 
 function observedQuota(account: Pick<AuthFile, "quota" | "model_quotas">, devin: boolean) {
-  const plan = account.quota?.signals?.plan?.trim() || undefined;
-  const windows = signalWindows(account.quota?.signals ?? {}, devin);
+  const topSignals = normalizeQuotaSignals(account.quota?.signals);
+  const plan = topSignals.plan?.trim() || undefined;
+  const windows = signalWindows(topSignals, devin);
   if (windows.length > 0) {
     return {
       plan,
@@ -414,6 +501,7 @@ function observedQuota(account: Pick<AuthFile, "quota" | "model_quotas">, devin:
   const parsedModels = Object.entries(account.model_quotas ?? {}).map(([modelName, quota]) => ({
     modelName,
     quota,
+    signals: normalizeQuotaSignals(quota.signals),
     observedMs: Date.parse(quota.observed_at ?? "") || 0,
     windows: signalWindows(quota.signals ?? {}, devin),
   }));
@@ -422,7 +510,7 @@ function observedQuota(account: Pick<AuthFile, "quota" | "model_quotas">, devin:
   const newest = withWindows[0];
   if (newest) {
     return {
-      plan: plan ?? withWindows.map((entry) => entry.quota.signals?.plan?.trim()).find(Boolean),
+      plan: plan ?? withWindows.map((entry) => entry.signals.plan?.trim()).find(Boolean),
       windows: withWindows.flatMap((entry) =>
         entry.windows.map((window) => ({
           ...window,
@@ -921,12 +1009,51 @@ export const makeCliproxyApi = Effect.gen(function* () {
       },
       { concurrency: 4 },
     );
-    const readings = active.map((_, index) => {
+    const readings = active.map((account, index) => {
       const builtInReading = builtIn[index];
-      if (builtInReading && builtInReading.usageLimits.unavailable === undefined) {
-        return builtInReading;
+      const base =
+        builtInReading && builtInReading.usageLimits.unavailable === undefined
+          ? builtInReading
+          : (hubQuota[index] ?? builtInReading);
+      const health = extractCpaAuthFileHealth(account);
+      if (health.unavailable && health.nextRetryAfter !== undefined) {
+        const retryMs = Date.parse(health.nextRetryAfter);
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(deadline - CPA_QUOTA_BATCH_MS));
+        if (Number.isFinite(retryMs) && retryMs > deadline - CPA_QUOTA_BATCH_MS) {
+          const cooldownWindow: ServerProviderUsageWindow = {
+            id: "cpa_cooldown",
+            kind: "session",
+            label: "Hub Cooldown",
+            usedPercent: 100,
+            resetsAt: health.nextRetryAfter,
+          };
+          if (base !== undefined) {
+            return {
+              ...base,
+              usageLimits: {
+                ...base.usageLimits,
+                windows: [
+                  ...base.usageLimits.windows.filter((w) => w.id !== "cpa_cooldown"),
+                  cooldownWindow,
+                ],
+              },
+            };
+          }
+          const inferredDriver = inferQuotaDriver(account, models.get(account) ?? undefined);
+          if (inferredDriver !== undefined) {
+            return {
+              id: account.id,
+              driver: inferredDriver,
+              ...listedIdentity(account),
+              usageLimits: {
+                checkedAt: nowIso,
+                windows: [cooldownWindow],
+              },
+            };
+          }
+        }
       }
-      return hubQuota[index] ?? builtInReading;
+      return base;
     });
     const unread = active.filter((_, index) => readings[index] === undefined);
     const unreadProviders = [

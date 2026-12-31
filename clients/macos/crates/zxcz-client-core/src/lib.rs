@@ -841,6 +841,25 @@ impl From<QueuedRunSummary> for FfiQueuedRunSummary {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiThreadProviderError {
+    pub event_key: String,
+    pub provider_instance_id: String,
+    pub message: String,
+    pub updated_at: String,
+}
+
+impl From<zxcz_sync::ThreadProviderError> for FfiThreadProviderError {
+    fn from(e: zxcz_sync::ThreadProviderError) -> Self {
+        Self {
+            event_key: e.event_key,
+            provider_instance_id: e.provider_instance_id,
+            message: e.message,
+            updated_at: e.updated_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiThreadDetailViewModel {
     pub visit_id: u64,
@@ -871,6 +890,8 @@ pub struct FfiThreadDetailViewModel {
     pub parent_thread_id: Option<String>,
     #[uniffi(default = None)]
     pub relationship_to_parent: Option<String>,
+    #[uniffi(default = None)]
+    pub provider_error: Option<FfiThreadProviderError>,
 }
 
 impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
@@ -899,6 +920,7 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
             remote_stop_status: vm.remote_stop_status.map(Into::into),
             parent_thread_id: vm.parent_thread_id,
             relationship_to_parent: vm.relationship_to_parent,
+            provider_error: vm.provider_error.map(Into::into),
             has_more_history: vm.has_more_history,
             history_cursor: vm.history_cursor,
         }
@@ -932,6 +954,8 @@ pub struct FfiThreadMetadata {
     pub parent_thread_id: Option<String>,
     #[uniffi(default = None)]
     pub relationship_to_parent: Option<String>,
+    #[uniffi(default = None)]
+    pub provider_error: Option<FfiThreadProviderError>,
 }
 
 impl From<ThreadMetadata> for FfiThreadMetadata {
@@ -957,6 +981,7 @@ impl From<ThreadMetadata> for FfiThreadMetadata {
             remote_stop_status: meta.remote_stop_status.map(Into::into),
             parent_thread_id: meta.parent_thread_id,
             relationship_to_parent: meta.relationship_to_parent,
+            provider_error: meta.provider_error.map(Into::into),
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
         }
@@ -1942,6 +1967,12 @@ impl ZxczClientCore {
                 message: "attachment data must not be empty".into(),
             });
         }
+        // Defense-in-depth Rust-side metadata stripping before any attachment bytes leave the client.
+        let data = zxcz_media_strip::strip_image_metadata(&data, &mime_type).map_err(|err| {
+            CoreError::InvalidArgument {
+                message: format!("failed to sanitize image attachment: {err}"),
+            }
+        })?;
         let (active_env, handle, auth) = {
             let guard = self.session.lock().map_err(lock_err)?;
             let sess = guard.as_ref().ok_or(CoreError::NotConnected)?;
@@ -3362,6 +3393,7 @@ mod tests {
             latest_run_output_chars: 0, telemetry: zxcz_sync::TurnTelemetry::default(),
             rows: vec![], pending_requests: vec![], subagents: vec![], queued_runs: vec![],
             remote_stop_status: None, parent_thread_id: None, relationship_to_parent: None,
+            provider_error: None,
             has_more_history: false, history_cursor: None,
         };
         ev_tx.blocking_send(SupervisorEvent::ConnectionChanged(ConnectionState::Live {
@@ -3533,6 +3565,7 @@ mod tests {
                 telemetry: zxcz_sync::TurnTelemetry::default(),
                 pending_requests: Vec::new(), subagents: Vec::new(), queued_runs: Vec::new(),
                 remote_stop_status: None, parent_thread_id: None, relationship_to_parent: None,
+                provider_error: None,
                 has_more_history: false, history_cursor: None,
             }),
             removed_item_ids: vec!["old-row".into()],

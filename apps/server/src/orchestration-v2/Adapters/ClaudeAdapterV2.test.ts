@@ -409,9 +409,14 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
       environment: withProviderPrivacyDefaults("claudeAgent", { HOME: "/Users/fixture" }),
       sdkSettings: { env: { DISABLE_TELEMETRY: "" } },
     });
-    assert.include(options.env, { DISABLE_TELEMETRY: "1", HOME: "/Users/fixture" });
+    assert.include(options.env, {
+      DISABLE_TELEMETRY: "1",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      DISABLE_AUTOUPDATER: "1",
+      DISABLE_BUG_COMMAND: "1",
+      HOME: "/Users/fixture",
+    });
     assert.deepInclude(options.settings, { fastMode: true, env: { DISABLE_TELEMETRY: "" } });
-    assert.isUndefined(options.env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC);
   });
 
   it.each([
@@ -912,12 +917,25 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
       ...Object.values(HtmlToolkit.tools),
       ...Object.values(MessageToolkit.tools),
     ]
-      .filter((tool) => Context.get(tool.annotations, Tool.Readonly))
+      .filter(
+        (tool) =>
+          Context.get(tool.annotations, Tool.Readonly) &&
+          tool.name !== "environment_read" &&
+          tool.name !== "environment_links",
+      )
       .map((tool) => `mcp__workspace__${tool.name}`)
       .sort();
 
     // regression: #32022 Claude Plan mode asks before every non-read-only MCP call
     assert.include(readOnlyToolNames, "mcp__workspace__background_wait");
+    assert.notInclude(
+      ClaudeAdapterV2.CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS,
+      "mcp__workspace__environment_read",
+    );
+    assert.notInclude(
+      ClaudeAdapterV2.CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS,
+      "mcp__workspace__environment_links",
+    );
     assert.deepEqual(
       [...ClaudeAdapterV2.CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS].sort(),
       readOnlyToolNames,
@@ -1155,6 +1173,42 @@ describe("ClaudeAdapterV2 zxcz Code tool instructions", () => {
     });
     assert.equal((remoteOptions.systemPrompt as { readonly append?: string }).append, undefined);
     assert.notInclude(remoteOptions.additionalDirectories ?? [], profileConfig.skillsDir);
+
+    // Verified Hub immutable snapshot with empty mcpServers IS admitted for A+ remote workspaces.
+    const verifiedRemoteSnapshotDir =
+      "/tmp/state/profiles/roaming-skill-snapshots/work-all-0123456789abcdef/skills";
+    const verifiedRemoteProfile = {
+      profile: "work" as const,
+      revision: 3,
+      personalInstructions: "- Follow work compliance rules.",
+      skillsDir: verifiedRemoteSnapshotDir,
+      skills: [
+        {
+          slug: "work-audit",
+          title: "Work Audit",
+          description: "Verified remote skill",
+          skillPath: `${verifiedRemoteSnapshotDir}/work-audit/SKILL.md`,
+        },
+      ],
+      mcpServers: [],
+    };
+    const verifiedRemoteOptions = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-thread-profile-remote-verified",
+      resume: false,
+      cwd: "/tmp/.zxcz-remote/demo",
+      remoteWorkspace: true,
+      profileConfig: verifiedRemoteProfile,
+      mcpServers: remoteOverrides.mcpServers,
+      builtinMcpServerName: "workspace",
+    });
+    const verifiedRemoteAppend =
+      (verifiedRemoteOptions.systemPrompt as { readonly append?: string }).append ?? "";
+    assert.include(verifiedRemoteAppend, "<personal_instructions>");
+    assert.include(verifiedRemoteAppend, "Follow work compliance rules.");
+    assert.include(verifiedRemoteAppend, "<profile_skills>");
+    assert.include(verifiedRemoteAppend, "work-audit");
+    assert.include(verifiedRemoteOptions.additionalDirectories ?? [], verifiedRemoteSnapshotDir);
   });
 
   it("gives native subagents the device block only in a session with device access", async () => {
@@ -3694,8 +3748,10 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
         DISABLE_TELEMETRY: "1",
         DISABLE_ERROR_REPORTING: "1",
         CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        DISABLE_AUTOUPDATER: "1",
+        DISABLE_BUG_COMMAND: "1",
       });
-      assert.isUndefined(cli.spawns[0]?.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC);
       const spawned = JSON.stringify(cli.spawns);
       assert.notInclude(spawned, "--title");
       assert.notInclude(spawned, "--mcp-config");

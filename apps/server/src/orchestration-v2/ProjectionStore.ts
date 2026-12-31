@@ -28,6 +28,8 @@ import {
 } from "./modelSwitch.ts";
 import type {
   OrchestrationV2AppThread,
+  OrchestrationV2NeedsYouEntry,
+  OrchestrationV2NeedsYouReason,
   OrchestrationV2Checkpoint,
   OrchestrationV2CheckpointScope,
   OrchestrationV2ExecutionNode,
@@ -54,9 +56,6 @@ import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
   GuestShareId,
-  ProviderThreadId,
-  ProviderTurnId,
-  RunAttemptId,
 } from "@t3tools/contracts";
 import {
   IDLE_COMPACTION_TEXT,
@@ -90,6 +89,10 @@ import {
   NodeId,
   ProjectId,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
 } from "@t3tools/contracts";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import {
@@ -170,6 +173,29 @@ export class ProjectionStoreThreadNotFoundError extends Schema.TaggedError<Proje
   override get message(): string {
     return `No orchestration projection exists for thread ${this.threadId}.`;
   }
+}
+
+const liveHumanWaitsByThread = new Map<ThreadId, Set<string>>();
+
+export function markLiveHumanWaitSync(threadId: ThreadId, waitKey: string): void {
+  let set = liveHumanWaitsByThread.get(threadId);
+  if (set === undefined) {
+    set = new Set();
+    liveHumanWaitsByThread.set(threadId, set);
+  }
+  set.add(waitKey);
+}
+
+export function clearLiveHumanWaitSync(threadId: ThreadId, waitKey: string): void {
+  const set = liveHumanWaitsByThread.get(threadId);
+  if (set === undefined) return;
+  set.delete(waitKey);
+  if (set.size === 0) liveHumanWaitsByThread.delete(threadId);
+}
+
+export function hasLiveHumanWaitSync(threadId: ThreadId): boolean {
+  const set = liveHumanWaitsByThread.get(threadId);
+  return set !== undefined && set.size > 0;
 }
 
 export class ProjectionStoreReadError extends Schema.TaggedError<ProjectionStoreReadError>()(
@@ -651,6 +677,23 @@ export interface OlderSettledThreadsListing {
   readonly counts: ReadonlyArray<OrchestrationV2OlderSettledCount>;
 }
 
+export interface ProjectionLiveRunWatchdogCandidate {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly runStatus: "preparing" | "starting" | "running";
+  readonly rootNodeId: NodeId | null;
+  readonly providerInstanceId: ProviderInstanceId | null;
+  readonly activeAttemptId: RunAttemptId | null;
+  readonly providerSessionId: ProviderSessionId | null;
+  readonly providerThreadId: ProviderThreadId | null;
+  readonly providerTurnId: ProviderTurnId | null;
+  readonly startedAtMs: number;
+  readonly attemptStartedAtMs: number | null;
+  readonly hasFirstProgressEvent: boolean;
+  readonly lastProgressAtMs: number;
+  readonly awaitingHuman: boolean;
+}
+
 export interface ProjectionStoreV2Shape {
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -974,6 +1017,14 @@ export interface ProjectionStoreV2Shape {
   readonly getCheckpointContext: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionCheckpointContext, ProjectionStoreV2Error>;
+  readonly listLiveRunWatchdogCandidates?: () => Effect.Effect<
+    ReadonlyArray<ProjectionLiveRunWatchdogCandidate>,
+    ProjectionStoreV2Error
+  >;
+  readonly listNeedsYouQueue?: (options?: {
+    readonly includeSnoozed?: boolean;
+    readonly now?: DateTime.Utc;
+  }) => Effect.Effect<ReadonlyArray<OrchestrationV2NeedsYouEntry>, ProjectionStoreV2Error>;
   /**
    * Every nondeleted thread for restore checks, active first in shell order, plus full shells
    * of the other threads whose stored worktree path equals `worktreePath` exactly.
@@ -2932,6 +2983,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   ),
                 )}
             `;
+              const runWaitKey = `run:${event.payload.id}`;
+              if (event.payload.status === "waiting") {
+                markLiveHumanWaitSync(event.threadId, runWaitKey);
+              } else {
+                clearLiveHumanWaitSync(event.threadId, runWaitKey);
+              }
               break;
             }
             case "run.background-work-cancelled": {
@@ -3375,6 +3432,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 resolved_at = excluded.resolved_at,
                 payload_json = excluded.payload_json
             `;
+              const reqKey = `rr:${event.payload.id}`;
+              if (event.payload.status === "pending") {
+                markLiveHumanWaitSync(event.threadId, reqKey);
+              } else {
+                clearLiveHumanWaitSync(event.threadId, reqKey);
+              }
               break;
             }
             case "message.updated": {
@@ -10645,6 +10708,417 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
 
+    const listLiveRunWatchdogCandidates = Effect.fn(
+      "ProjectionStore.listLiveRunWatchdogCandidates",
+    )(function* () {
+      const rows = yield* sql<{
+        readonly thread_id: string;
+        readonly run_id: string;
+        readonly run_status: string;
+        readonly requested_at: string;
+        readonly run_provider_thread_id: string | null;
+        readonly root_node_id: string | null;
+        readonly provider_instance_id: string | null;
+        readonly active_attempt_id: string | null;
+        readonly started_at: string | null;
+        readonly attempt_provider_thread_id: string | null;
+        readonly attempt_provider_turn_id: string | null;
+        readonly attempt_started_at: string | null;
+        readonly provider_session_id: string | null;
+        readonly latest_item_updated_at: string | null;
+        readonly latest_assistant_message_updated_at: string | null;
+        readonly has_provider_turn: number;
+        readonly has_pending_runtime_request: number;
+        readonly has_pending_secret_request: number;
+      }>`
+          SELECT
+            r.thread_id,
+            r.run_id,
+            r.status AS run_status,
+            r.requested_at,
+            r.provider_thread_id AS run_provider_thread_id,
+            json_extract(r.payload_json, '$.rootNodeId') AS root_node_id,
+            json_extract(r.payload_json, '$.providerInstanceId') AS provider_instance_id,
+            json_extract(r.payload_json, '$.activeAttemptId') AS active_attempt_id,
+            json_extract(r.payload_json, '$.startedAt') AS started_at,
+            a.provider_thread_id AS attempt_provider_thread_id,
+            COALESCE(
+              a.provider_turn_id,
+              (
+                SELECT turn.provider_turn_id
+                FROM orchestration_v2_projection_provider_turns turn
+                WHERE turn.thread_id = r.thread_id
+                  AND turn.run_attempt_id = a.attempt_id
+                ORDER BY CASE WHEN turn.status = 'running' THEN 0 ELSE 1 END,
+                         turn.ordinal DESC,
+                         turn.started_at DESC
+                LIMIT 1
+              )
+            ) AS attempt_provider_turn_id,
+            CASE WHEN json_valid(a.payload_json)
+              THEN json_extract(a.payload_json, '$.startedAt')
+              ELSE NULL END AS attempt_started_at,
+            pt.provider_session_id AS provider_session_id,
+            (
+              SELECT MAX(ti.updated_at)
+              FROM orchestration_v2_projection_turn_items ti
+              WHERE ti.run_id = r.run_id
+                AND ti.type != 'user_message'
+                AND (
+                  (a.provider_turn_id IS NOT NULL AND ti.provider_turn_id = a.provider_turn_id)
+                  OR (
+                    a.attempt_id IS NOT NULL
+                    AND ti.provider_turn_id IS NOT NULL
+                    AND EXISTS (
+                      SELECT 1
+                      FROM orchestration_v2_projection_provider_turns turn
+                      WHERE turn.thread_id = r.thread_id
+                        AND turn.run_attempt_id = a.attempt_id
+                        AND turn.provider_turn_id = ti.provider_turn_id
+                    )
+                  )
+                  OR (
+                    a.attempt_id IS NULL
+                    AND ti.provider_turn_id IS NULL
+                  )
+                  OR (
+                    a.attempt_id IS NOT NULL
+                    AND ti.provider_turn_id IS NULL
+                    AND CASE WHEN json_valid(a.payload_json)
+                      THEN json_extract(a.payload_json, '$.startedAt')
+                      ELSE NULL END IS NOT NULL
+                    AND ti.updated_at >= json_extract(a.payload_json, '$.startedAt')
+                  )
+                )
+            ) AS latest_item_updated_at,
+            (
+              SELECT MAX(m.updated_at)
+              FROM orchestration_v2_projection_messages m
+              WHERE m.run_id = r.run_id
+                AND m.role = 'assistant'
+                AND (
+                  a.attempt_id IS NULL
+                  OR (
+                    CASE WHEN json_valid(a.payload_json)
+                      THEN json_extract(a.payload_json, '$.startedAt')
+                      ELSE NULL END IS NOT NULL
+                    AND m.updated_at >= json_extract(a.payload_json, '$.startedAt')
+                  )
+                )
+            ) AS latest_assistant_message_updated_at,
+            EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_provider_turns turn
+              WHERE turn.thread_id = r.thread_id
+                AND turn.run_attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
+            ) AS has_provider_turn,
+            EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_runtime_requests rr
+              LEFT JOIN orchestration_v2_projection_nodes n
+                ON n.node_id = rr.node_id
+              WHERE rr.thread_id = r.thread_id
+                AND rr.status = 'pending'
+                AND (
+                  (a.provider_turn_id IS NOT NULL AND rr.provider_turn_id = a.provider_turn_id)
+                  OR (
+                    a.attempt_id IS NOT NULL
+                    AND rr.provider_turn_id IS NOT NULL
+                    AND EXISTS (
+                      SELECT 1
+                      FROM orchestration_v2_projection_provider_turns turn
+                      WHERE turn.thread_id = r.thread_id
+                        AND turn.run_attempt_id = a.attempt_id
+                        AND turn.provider_turn_id = rr.provider_turn_id
+                    )
+                  )
+                  OR (rr.provider_turn_id IS NULL AND n.run_id = r.run_id)
+                )
+            ) AS has_pending_runtime_request,
+            EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_turn_items secret_ti
+              WHERE secret_ti.run_id = r.run_id
+                AND secret_ti.type = 'secret_request'
+                AND secret_ti.status IN ('pending', 'waiting')
+                AND (
+                  NOT json_valid(secret_ti.payload_json)
+                  OR json_extract(secret_ti.payload_json, '$.secretStatus') IS NULL
+                  OR json_extract(secret_ti.payload_json, '$.secretStatus') = 'pending'
+                )
+                AND (
+                  secret_ti.provider_turn_id IS NULL
+                  OR (a.provider_turn_id IS NOT NULL AND secret_ti.provider_turn_id = a.provider_turn_id)
+                  OR (
+                    a.attempt_id IS NOT NULL
+                    AND EXISTS (
+                      SELECT 1
+                      FROM orchestration_v2_projection_provider_turns turn
+                      WHERE turn.thread_id = r.thread_id
+                        AND turn.run_attempt_id = a.attempt_id
+                        AND turn.provider_turn_id = secret_ti.provider_turn_id
+                    )
+                  )
+                  OR (
+                    a.provider_turn_id IS NULL
+                    AND (
+                      a.attempt_id IS NULL
+                      OR NOT EXISTS (
+                        SELECT 1
+                        FROM orchestration_v2_projection_provider_turns turn
+                        WHERE turn.thread_id = r.thread_id
+                          AND turn.run_attempt_id = a.attempt_id
+                      )
+                    )
+                  )
+                )
+            ) AS has_pending_secret_request
+          FROM orchestration_v2_projection_runs r
+          INNER JOIN orchestration_v2_projection_threads t
+            ON t.thread_id = r.thread_id AND t.deleted_at IS NULL
+          LEFT JOIN orchestration_v2_projection_run_attempts a
+            ON a.attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
+          LEFT JOIN orchestration_v2_projection_provider_threads pt
+            ON pt.provider_thread_id = COALESCE(a.provider_thread_id, r.provider_thread_id)
+          WHERE r.status IN ('preparing', 'starting', 'running')
+          ORDER BY r.requested_at ASC, r.run_id ASC
+        `;
+      const parseEpochMs = (iso: string | null): number | null => {
+        if (iso === null) return null;
+        const parsed = Date.parse(iso);
+        return Number.isFinite(parsed) ? parsed : null;
+      };
+      return rows.flatMap((row): ReadonlyArray<ProjectionLiveRunWatchdogCandidate> => {
+        if (
+          row.run_status !== "preparing" &&
+          row.run_status !== "starting" &&
+          row.run_status !== "running"
+        ) {
+          return [];
+        }
+        const startedAtMs = parseEpochMs(row.started_at) ?? parseEpochMs(row.requested_at) ?? 0;
+        const attemptStartedAtMs =
+          row.active_attempt_id === null ? startedAtMs : parseEpochMs(row.attempt_started_at);
+        const latestItemMs = parseEpochMs(row.latest_item_updated_at);
+        const latestAssistantMs = parseEpochMs(row.latest_assistant_message_updated_at);
+        const lastProgressAtMs = Math.max(
+          attemptStartedAtMs ?? 0,
+          latestItemMs ?? 0,
+          latestAssistantMs ?? 0,
+        );
+        const providerThreadIdRaw = row.attempt_provider_thread_id ?? row.run_provider_thread_id;
+        return [
+          {
+            threadId: ThreadId.make(row.thread_id),
+            runId: RunId.make(row.run_id),
+            runStatus: row.run_status,
+            rootNodeId: row.root_node_id === null ? null : NodeId.make(row.root_node_id),
+            providerInstanceId:
+              row.provider_instance_id === null
+                ? null
+                : ProviderInstanceId.make(row.provider_instance_id),
+            activeAttemptId:
+              row.active_attempt_id === null ? null : RunAttemptId.make(row.active_attempt_id),
+            providerSessionId:
+              row.provider_session_id === null
+                ? null
+                : ProviderSessionId.make(row.provider_session_id),
+            providerThreadId:
+              providerThreadIdRaw === null ? null : ProviderThreadId.make(providerThreadIdRaw),
+            providerTurnId:
+              row.attempt_provider_turn_id === null
+                ? null
+                : ProviderTurnId.make(row.attempt_provider_turn_id),
+            startedAtMs,
+            attemptStartedAtMs,
+            hasFirstProgressEvent:
+              row.has_provider_turn === 1 || latestItemMs !== null || latestAssistantMs !== null,
+            lastProgressAtMs,
+            awaitingHuman:
+              row.has_pending_runtime_request === 1 || row.has_pending_secret_request === 1,
+          },
+        ];
+      });
+    }, Effect.mapError(shellSnapshotReadError));
+
+    const listNeedsYouQueue = Effect.fn("ProjectionStore.listNeedsYouQueue")(function* (options?: {
+      readonly includeSnoozed?: boolean;
+      readonly now?: DateTime.Utc;
+    }) {
+      const audience = yield* PrivateThreadAudience;
+      const now = options?.now ?? (yield* DateTime.now);
+      const nowMs = DateTime.toEpochMillis(now);
+      const rows = yield* sql<{
+        readonly thread_id: string;
+        readonly project_id: string;
+        readonly title: string;
+        readonly updated_at: string;
+        readonly snoozed_until: string | null;
+        readonly pending_request_id: string | null;
+        readonly pending_request_kind: string | null;
+        readonly pending_request_capability: string | null;
+        readonly has_pending_approval: number;
+        readonly has_pending_user_input: number;
+        readonly has_stalled_escalation: number;
+        readonly has_human_blocked: number;
+      }>`
+          SELECT
+            t.thread_id,
+            t.project_id,
+            t.title,
+            t.updated_at,
+            CASE WHEN json_valid(t.payload_json)
+              THEN json_extract(t.payload_json, '$.snoozedUntil')
+              ELSE NULL END AS snoozed_until,
+            (
+              SELECT rr.runtime_request_id
+              FROM orchestration_v2_projection_runtime_requests rr
+              WHERE rr.thread_id = t.thread_id AND rr.status = 'pending'
+              ORDER BY rr.created_at DESC, rr.runtime_request_id DESC
+              LIMIT 1
+            ) AS pending_request_id,
+            (
+              SELECT rr.kind
+              FROM orchestration_v2_projection_runtime_requests rr
+              WHERE rr.thread_id = t.thread_id AND rr.status = 'pending'
+              ORDER BY rr.created_at DESC, rr.runtime_request_id DESC
+              LIMIT 1
+            ) AS pending_request_kind,
+            (
+              SELECT CASE WHEN json_valid(rr.payload_json)
+                THEN json_extract(rr.payload_json, '$.responseCapability.type')
+                ELSE NULL END
+              FROM orchestration_v2_projection_runtime_requests rr
+              WHERE rr.thread_id = t.thread_id AND rr.status = 'pending'
+              ORDER BY rr.created_at DESC, rr.runtime_request_id DESC
+              LIMIT 1
+            ) AS pending_request_capability,
+            EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_runtime_requests rr
+              WHERE rr.thread_id = t.thread_id
+                AND rr.status = 'pending'
+                AND rr.kind != 'user_input'
+            ) AS has_pending_approval,
+            EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_runtime_requests rr
+              WHERE rr.thread_id = t.thread_id
+                AND rr.status = 'pending'
+                AND rr.kind = 'user_input'
+            ) AS has_pending_user_input,
+            EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_turn_items ti
+              WHERE ti.thread_id = t.thread_id
+                AND ti.type = 'error'
+                AND ti.status = 'failed'
+                AND json_valid(ti.payload_json)
+                AND json_extract(ti.payload_json, '$.failure.code') = 'stalled_terminal'
+                AND ti.run_id = (
+                  SELECT latest.run_id
+                  FROM orchestration_v2_projection_runs latest
+                  WHERE latest.thread_id = t.thread_id
+                  ORDER BY latest.ordinal DESC
+                  LIMIT 1
+                )
+            ) AS has_stalled_escalation,
+            (
+              EXISTS (
+                SELECT 1
+                FROM orchestration_v2_projection_turn_items secret_ti
+                WHERE secret_ti.thread_id = t.thread_id
+                  AND secret_ti.type = 'secret_request'
+                  AND secret_ti.status IN ('pending', 'waiting')
+                  AND (
+                    NOT json_valid(secret_ti.payload_json)
+                    OR json_extract(secret_ti.payload_json, '$.secretStatus') IS NULL
+                    OR json_extract(secret_ti.payload_json, '$.secretStatus') = 'pending'
+                  )
+              )
+              OR (
+                json_valid(t.payload_json)
+                AND json_extract(t.payload_json, '$.remoteStopStatus.needsAttention') = 1
+              )
+            ) AS has_human_blocked
+          FROM orchestration_v2_projection_threads t
+          WHERE t.deleted_at IS NULL
+            AND t.archived_at IS NULL
+            AND ${visibleThread(sql, "t.thread_id", audience)}
+            AND (
+              EXISTS (
+                SELECT 1
+                FROM orchestration_v2_projection_runtime_requests rr
+                WHERE rr.thread_id = t.thread_id AND rr.status = 'pending'
+              )
+              OR EXISTS (
+                SELECT 1
+                FROM orchestration_v2_projection_turn_items secret_ti
+                WHERE secret_ti.thread_id = t.thread_id
+                  AND secret_ti.type = 'secret_request'
+                  AND secret_ti.status IN ('pending', 'waiting')
+              )
+              OR EXISTS (
+                SELECT 1
+                FROM orchestration_v2_projection_turn_items stall_ti
+                WHERE stall_ti.thread_id = t.thread_id
+                  AND stall_ti.type = 'error'
+                  AND stall_ti.status = 'failed'
+                  AND json_valid(stall_ti.payload_json)
+                  AND json_extract(stall_ti.payload_json, '$.failure.code') = 'stalled_terminal'
+              )
+              OR (
+                json_valid(t.payload_json)
+                AND json_extract(t.payload_json, '$.remoteStopStatus.needsAttention') = 1
+              )
+            )
+          ORDER BY t.updated_at DESC, t.thread_id ASC
+        `;
+      const validCapability = (
+        value: string | null,
+        isApproval: boolean,
+      ): OrchestrationV2NeedsYouEntry["pendingRequestCapability"] => {
+        if (value === "message" && isApproval) return "replay_resume";
+        return value === "live" ||
+          value === "message" ||
+          value === "hub_deferred" ||
+          value === "replay_resume" ||
+          value === "not_resumable"
+          ? value
+          : null;
+      };
+      return rows.flatMap((row): ReadonlyArray<OrchestrationV2NeedsYouEntry> => {
+        const reasons: Array<OrchestrationV2NeedsYouReason> = [];
+        if (row.has_pending_approval === 1) reasons.push("pending_approval");
+        if (row.has_pending_user_input === 1) reasons.push("pending_user_input");
+        if (row.has_stalled_escalation === 1) reasons.push("stalled_escalation");
+        if (row.has_human_blocked === 1) reasons.push("human_blocked");
+        if (reasons.length === 0) return [];
+        const snoozedUntil =
+          row.snoozed_until === null ? null : DateTime.makeUnsafe(Date.parse(row.snoozed_until));
+        const isSnoozed = snoozedUntil !== null && DateTime.toEpochMillis(snoozedUntil) > nowMs;
+        if (!options?.includeSnoozed && isSnoozed) return [];
+        return [
+          {
+            threadId: ThreadId.make(row.thread_id),
+            projectId: ProjectId.make(row.project_id),
+            title: row.title,
+            reasons,
+            pendingRequestId:
+              row.pending_request_id === null
+                ? null
+                : RuntimeRequestId.make(row.pending_request_id),
+            pendingRequestCapability: validCapability(
+              row.pending_request_capability,
+              row.pending_request_kind !== null && row.pending_request_kind !== "user_input",
+            ),
+            snoozedUntil,
+            updatedAt: DateTime.makeUnsafe(Date.parse(row.updated_at)),
+          },
+        ];
+      });
+    }, Effect.mapError(shellSnapshotReadError));
+
     const getRestoreIsolationThreads = Effect.fn("ProjectionStore.getRestoreIsolationThreads")(
       function* (threadId: ThreadId, worktreePath: string) {
         const audience = yield* PrivateThreadAudience;
@@ -10730,6 +11204,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getThreadProviderContext: readOnReader(getThreadProviderContext),
       getRuntimeResponseContext: readOnReader(getRuntimeResponseContext),
       getCheckpointContext: readOnReader(getCheckpointContext),
+      listLiveRunWatchdogCandidates: readOnReader(listLiveRunWatchdogCandidates),
+      listNeedsYouQueue: readOnReader(listNeedsYouQueue),
       getRestoreIsolationThreads: readOnReader(getRestoreIsolationThreads),
       getCheckpointCaptureContext: readOnReader(getCheckpointCaptureContext),
       getCheckpointRollbackContext: readOnReader(getCheckpointRollbackContext),

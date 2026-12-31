@@ -557,7 +557,7 @@ final class MacPreferences {
         self.sidebarWidth = storedSidebarWidth > 0 ? Self.clampSidebarWidth(storedSidebarWidth) : Self.sidebarDefaultWidth
         self.showEmptyProjects = defaults.bool(forKey: "mac.showEmptyProjects")
 
-        self.autoCheckAppUpdates = defaults.object(forKey: "mac.autoCheckAppUpdates") as? Bool ?? true
+        self.autoCheckAppUpdates = defaults.object(forKey: "mac.autoCheckAppUpdates") as? Bool ?? false
         let storedRepo = defaults.string(forKey: "mac.updateGitHubRepo")?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.updateGitHubRepo = (storedRepo?.isEmpty == false ? storedRepo! : "pudding240611/zxcz-code")
         self.favoriteModelKeys = defaults.stringArray(forKey: "mac.favoriteModelKeys") ?? []
@@ -586,7 +586,7 @@ final class MacPreferences {
         timestampFormat = .relative
         sidebarWidth = Self.sidebarDefaultWidth
         showEmptyProjects = false
-        autoCheckAppUpdates = true
+        autoCheckAppUpdates = false
         updateGitHubRepo = "pudding240611/zxcz-code"
     }
 }

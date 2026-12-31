@@ -218,6 +218,7 @@ interface AntigravityProviderOptions {
     EffectAcpErrors.AcpError | ProviderSetupError | AntigravityProbeIncompatibility
   >;
   readonly supportsTextGeneration: Effect.Effect<boolean>;
+  readonly readAccountEmail?: Effect.Effect<string | undefined>;
   readonly usage?: AntigravityUsageLimits;
   readonly onAccountReset?: Effect.Effect<void>;
   readonly maintenanceCapabilities?: ProviderMaintenanceCapabilities;
@@ -376,7 +377,12 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
               : `Antigravity did not respond to its local health check within ${timeoutMs / 1_000} seconds.`;
     const supportsTextGeneration =
       initialized !== undefined ? yield* options.supportsTextGeneration : false;
-    const updatedAt = DateTime.formatIso(yield* DateTime.now);
+    const accountEmail =
+      initialized !== undefined && options.readAccountEmail !== undefined
+        ? (yield* options.readAccountEmail)?.trim() || undefined
+        : undefined;
+    const now = yield* DateTime.now;
+    const updatedAt = DateTime.formatIso(now);
     const applyCheck = (state: AntigravityProviderState) => {
       const unavailableRuntime = missingInstallation || incompatible !== undefined;
       if (
@@ -397,6 +403,27 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const authExpiredMessage =
         authenticated || runtimeUnavailable ? null : state.authExpiredMessage;
       const authExpired = authExpiredMessage !== null;
+      const nextAuth =
+        initialized !== undefined &&
+        options.readAccountEmail !== undefined &&
+        !(draft.auth.status === "unauthenticated" && !authExpired)
+          ? (() => {
+              const { email: previousEmail, ...authWithoutEmail } = draft.auth;
+              const emailChanged =
+                accountEmail !== undefined &&
+                previousEmail !== undefined &&
+                accountEmail.toLowerCase() !== previousEmail.toLowerCase();
+              return {
+                ...authWithoutEmail,
+                ...(accountEmail ? { email: accountEmail } : {}),
+                ...(authenticated && emailChanged
+                  ? {
+                      profileId: `agy-${DateTime.toEpochMillis(now)}-${++nextAntigravityProfileNonce}`,
+                    }
+                  : {}),
+              };
+            })()
+          : draft.auth;
       const message = runtimeUnavailable
         ? errorMessage
         : authExpired
@@ -414,6 +441,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
         runtimeUnavailable,
         draft: {
           ...draft,
+          auth: nextAuth,
           installed: !missingInstallation,
           // Lightweight custom-launcher probes lack versions; preserve the real handshake's version.
           version: version === "unknown" ? previousVersion : version || previousVersion,
@@ -514,6 +542,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     observeThinkingLevels(started.sessionSetupResult.configOptions, authoritative);
     const before = yield* SubscriptionRef.get(metadata);
     const supportsTextGeneration = yield* options.supportsTextGeneration;
+    const accountEmail = options.readAccountEmail
+      ? (yield* options.readAccountEmail)?.trim() || undefined
+      : undefined;
     const now = yield* DateTime.now;
     const updatedAt = DateTime.formatIso(now);
     const supportedRuntimeModes = antigravityRuntimeModes(started.sessionSetupResult);
@@ -529,8 +560,13 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const workspaces = draft.workspaceSnapshots ?? [];
       const workspace = cwd ? workspaces.find((entry) => entry.cwd === cwd) : undefined;
       const skills = cwd ? discoveredSkills.get(cwd) : undefined;
+      const emailChanged =
+        accountEmail !== undefined &&
+        draft.auth.email !== undefined &&
+        accountEmail.toLowerCase() !== draft.auth.email.toLowerCase();
       const keepProfileId =
         session?.reauthenticated !== true &&
+        !emailChanged &&
         draft.auth.status === "authenticated" &&
         typeof draft.auth.profileId === "string" &&
         draft.auth.profileId.length > 0;
@@ -548,6 +584,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
             type: options.auth?.type ?? "oauth-personal",
             label: options.auth?.label ?? "Google account",
             profileId: keepProfileId ? draft.auth.profileId! : nextProfileId,
+            ...(accountEmail ? { email: accountEmail } : {}),
           },
           checkedAt: updatedAt,
           models: buildAntigravityModelsFromSession(started.sessionSetupResult, thinkingLevels, {

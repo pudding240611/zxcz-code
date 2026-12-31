@@ -777,7 +777,8 @@ private struct DedicatedThreadWindowView: View {
             if let windowStore {
                 RemoteWorkbenchView(
                     compactSession: $compactSession,
-                    commandBridge: commandBridge
+                    commandBridge: commandBridge,
+                    isDedicatedWindow: true
                 )
                     .environment(windowStore)
             } else if let loadError {

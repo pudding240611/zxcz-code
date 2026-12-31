@@ -3,6 +3,7 @@ import * as DocumentText from "../provider/DocumentText.ts";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import { PDFDocument } from "@cantoo/pdf-lib";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -394,10 +395,47 @@ describe("AttachmentUpload", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("strips PDF /Info and XMP metadata and neutralizes filenames on upload", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const pdfBytes = yield* Effect.promise(async () => {
+        const doc = await PDFDocument.create();
+        doc.addPage([200, 200]);
+        doc.setAuthor("Alice Smith");
+        doc.setCreator("macOS Quartz PDFContext");
+        return Buffer.from(await doc.save());
+      });
+      const issued = yield* issueAttachmentUploadUrl({
+        type: "file",
+        name: "2026年度薪酬方案_终稿.PDF",
+        mimeType: "application/pdf",
+        sizeBytes: pdfBytes.length,
+      });
+      const token = issued.relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length);
+      const claims = yield* validateAttachmentUploadToken(token);
+      if (!claims) throw new Error("Expected valid PDF upload claims.");
+      expect(claims.name).toBe("file-01.pdf");
+      expect(yield* storeAttachmentUpload(claims, new Uint8Array(pdfBytes))).toEqual({ ok: true });
+
+      const stored = NodeFS.readFileSync(
+        NodePath.join(config.attachmentsDir, `${issued.attachmentId}.pdf`),
+      );
+      const text = stored.toString("latin1");
+      expect(text).not.toContain("Alice Smith");
+      expect(text).not.toContain("macOS Quartz PDFContext");
+      yield* deletePendingAttachment(issued.attachmentId);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("stores MIME-identified SVG files with a previewable signed extension", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
-      const bytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>');
+      const bytes = new TextEncoder().encode(
+        '<!-- private comment --><svg xmlns="http://www.w3.org/2000/svg"><metadata>Alice</metadata><rect width="10" height="10"/></svg>',
+      );
+      const expectedClean = new TextEncoder().encode(
+        '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>',
+      );
       for (const name of ["diagram", "diagram.bin"]) {
         const issued = yield* issueAttachmentUploadUrl({
           type: "file",
@@ -408,12 +446,12 @@ describe("AttachmentUpload", () => {
         const token = issued.relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length);
         const claims = yield* validateAttachmentUploadToken(token);
         if (!claims) throw new Error("Expected valid SVG upload claims.");
-        expect(claims.name).toBe(`${name}.svg`);
+        expect(claims.name).toBe("file-01.svg");
         expect(issued.attachmentId).toMatch(/-svg$/);
         expect(yield* storeAttachmentUpload(claims, bytes)).toEqual({ ok: true });
         expect(
           NodeFS.readFileSync(NodePath.join(config.attachmentsDir, `${issued.attachmentId}.svg`)),
-        ).toEqual(Buffer.from(bytes));
+        ).toEqual(Buffer.from(expectedClean));
         const claimed = yield* claimPendingAttachments({
           threadId: "svg-upload-thread",
           attachments: [
@@ -426,8 +464,9 @@ describe("AttachmentUpload", () => {
             },
           ],
         });
-        expect(claimed.attachments[0]?.name).toBe(`${name}.svg`);
-        expect(NodeFS.readFileSync(claimed.claimedPaths[0]!)).toEqual(Buffer.from(bytes));
+        expect(claimed.attachments[0]?.name).toBe("file-01.svg");
+        expect(claimed.attachments[0]?.sizeBytes).toBe(expectedClean.byteLength);
+        expect(NodeFS.readFileSync(claimed.claimedPaths[0]!)).toEqual(Buffer.from(expectedClean));
         yield* releaseClaimedAttachments(claimed.claimedPaths);
         yield* deletePendingAttachment(issued.attachmentId);
       }

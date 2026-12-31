@@ -9,6 +9,7 @@ const repoEnv = loadRepoEnv();
 Object.assign(process.env, repoEnv);
 // Expo's TypeScript setup otherwise installs `typescript` on every start; we typecheck with tsrs.
 process.env.EXPO_NO_TYPESCRIPT_SETUP = "1";
+process.env.EXPO_NO_TELEMETRY = "1";
 
 const readEnvName = (
   env: Readonly<Record<string, string | undefined>>,
@@ -250,7 +251,9 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
 
 const iosBuildNumber = readEnv(repoEnv, "MOBILE_IOS_BUILD_NUMBER")?.trim();
 const appDisplayName = readEnv(repoEnv, "MOBILE_APP_NAME")?.trim() || variant.appName;
-const mobileUpdatesEnabled = readEnv(repoEnv, "MOBILE_UPDATES_ENABLED") !== "0";
+// Default OFF so cold launches never phone home to u.expo.dev unless explicitly opted in.
+const mobileUpdatesEnabled = readEnv(repoEnv, "MOBILE_UPDATES_ENABLED") === "1";
+const updatesEnabled = Boolean(easProjectId) && mobileUpdatesEnabled;
 const androidGoogleServicesFile = readEnv(repoEnv, "ANDROID_GOOGLE_SERVICES_FILE");
 const relayUrl = readEnvName(repoEnv, "ZXCZ_RELAY_URL", "EXPO_PUBLIC_ZXCZ_RELAY_URL") ?? null;
 const clerkPublishableKey = repoEnv.EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY?.trim() || null;
@@ -275,20 +278,44 @@ const config: ExpoConfig = {
   icon: variant.assets.appIcon,
   userInterfaceStyle: "automatic",
   updates: {
-    enabled: Boolean(easProjectId) && mobileUpdatesEnabled,
-    ...(easProjectId ? { url: `https://u.expo.dev/${easProjectId}` } : {}),
-    checkAutomatically: "ON_LOAD",
+    enabled: updatesEnabled,
+    ...(updatesEnabled && easProjectId ? { url: `https://u.expo.dev/${easProjectId}` } : {}),
+    checkAutomatically: updatesEnabled ? "ON_LOAD" : "NEVER",
     fallbackToCacheTimeout: 0,
   },
   ios: {
     icon: variant.assets.iosIcon,
     supportsTablet: true,
-    requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
+    requireFullScreen:
+      (process.env.ZXCZ_SHOWCASE_CAPTURE_BUILD ?? process.env.T3_SHOWCASE_CAPTURE_BUILD) === "1",
     bundleIdentifier: iosBundleIdentifier,
     ...(iosBuildNumber ? { buildNumber: iosBuildNumber } : {}),
     ...(repoEnv.ZXCZ_CODE_APPLE_TEAM_ID ? { appleTeamId: repoEnv.ZXCZ_CODE_APPLE_TEAM_ID } : {}),
     entitlements: {
       "keychain-access-groups": [`$(AppIdentifierPrefix)${iosBundleIdentifier}`],
+    },
+    privacyManifests: {
+      NSPrivacyTracking: false,
+      NSPrivacyTrackingDomains: [],
+      NSPrivacyCollectedDataTypes: [],
+      NSPrivacyAccessedAPITypes: [
+        {
+          NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategoryUserDefaults",
+          NSPrivacyAccessedAPITypeReasons: ["CA92.1"],
+        },
+        {
+          NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategoryFileTimestamp",
+          NSPrivacyAccessedAPITypeReasons: ["C617.1"],
+        },
+        {
+          NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategorySystemBootTime",
+          NSPrivacyAccessedAPITypeReasons: ["35F9.1"],
+        },
+        {
+          NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategoryDiskSpace",
+          NSPrivacyAccessedAPITypeReasons: ["E174.1"],
+        },
+      ],
     },
     infoPlist: {
       UISupportedInterfaceOrientations: [
@@ -297,7 +324,7 @@ const config: ExpoConfig = {
         "UIInterfaceOrientationLandscapeRight",
       ],
       NSAppTransportSecurity: {
-        NSAllowsArbitraryLoads: true,
+        NSAllowsLocalNetworking: true,
       },
       NSLocalNetworkUsageDescription:
         "Allow zxcz Code to connect to zxcz Code servers on your local network or tailnet.",
@@ -310,7 +337,7 @@ const config: ExpoConfig = {
       UIBackgroundModes: ["audio"],
       ITSAppUsesNonExemptEncryption: false,
       // Capture builds disable multitasking because iPadOS otherwise ignores orientation requests.
-      ...(process.env.T3_SHOWCASE_CAPTURE_BUILD === "1"
+      ...((process.env.ZXCZ_SHOWCASE_CAPTURE_BUILD ?? process.env.T3_SHOWCASE_CAPTURE_BUILD) === "1"
         ? {
             "UISupportedInterfaceOrientations~ipad": [
               "UIInterfaceOrientationPortrait",
@@ -392,6 +419,7 @@ const config: ExpoConfig = {
     ...(isIosPersonalTeamBuild
       ? [sharingPlugin]
       : ["./plugins/withShareExtensionDisplayName.cjs", sharingPlugin]),
+    ["./plugins/withLegacyUrlSchemes.cjs", { schemes: ["t3code"] }],
     [
       "expo-notifications",
       {

@@ -178,7 +178,6 @@ struct SidebarView: View {
                     sidebarIconButton("sidebar.left", help: "Hide Sidebar (⌘B)", action: onToggleSidebar)
                 }
                 Spacer(minLength: 0)
-
                 Button {
                     store.showCommandPalette = true
                 } label: {
@@ -195,6 +194,7 @@ struct SidebarView: View {
                     .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(theme.hairlineBorder, lineWidth: 0.75))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Command Palette and Search")
                 .help("Command Palette & Search (⌘K)")
 
                 Button {
@@ -208,6 +208,7 @@ struct SidebarView: View {
                         .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(theme.hairlineBorder, lineWidth: 0.75))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("New Agent Thread")
                 .help("New Agent Thread (⌘N)")
                 .contextMenu {
                     Button("New Thread (Instant)") { store.quickCreateThread() }
@@ -1016,6 +1017,7 @@ struct SidebarView: View {
     private func sidebarIconButton(
         _ systemImage: String,
         isActive: Bool = false,
+        accessibilityLabel: String? = nil,
         help: String,
         action: @escaping () -> Void
     ) -> some View {
@@ -1025,6 +1027,7 @@ struct SidebarView: View {
                 .foregroundStyle(isActive ? theme.accent : theme.textSecondary)
         }
         .buttonStyle(QuietIconButtonStyle(isActive: isActive, size: 24, cornerRadius: AppRadius.sm))
+        .accessibilityLabel(accessibilityLabel ?? help)
         .help(help)
     }
 
@@ -1653,7 +1656,8 @@ private struct ProjectSectionHeaderRow: View {
                     .foregroundStyle(isHovered ? theme.textPrimary : theme.textSecondary)
             }
             .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
-            .opacity(isHovered ? 1.0 : 0.45)
+            .opacity(isHovered ? 1.0 : 0.75)
+            .accessibilityLabel("New thread in \(title)")
             .help("New thread in \(title) (instant)")
         }
         .padding(.horizontal, 7)
@@ -2030,7 +2034,7 @@ struct ConnectionDotView: View {
 /// Debounced hold-⌘ monitor (150ms) so fast ⌘K / ⌘B shortcuts never flash sidebar jump keycaps.
 @MainActor
 private final class SidebarCommandHintMonitor {
-    private var monitor: Any?
+    nonisolated(unsafe) private var monitor: Any?
     private var debounceWork: DispatchWorkItem?
 
     func start(onChange: @escaping @MainActor (Bool) -> Void) {

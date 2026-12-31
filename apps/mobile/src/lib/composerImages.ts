@@ -14,6 +14,7 @@ import {
 } from "@t3tools/contracts";
 import type { AttachmentUploadStatus } from "@t3tools/client-runtime/state/attachment-uploads";
 import type { DocumentPickerResult } from "expo-document-picker";
+import type * as ImagePicker from "expo-image-picker";
 import { msg } from "gt-react-native";
 import { m } from "../i18n/messages";
 import { estimateBase64ByteSize } from "./base64";
@@ -399,6 +400,7 @@ export async function pickComposerFiles(input: {
       }
       const { File } = await import("expo-file-system");
       let fileUri = attachment.fileUri;
+      let finalMimeType = mimeType;
       let fittedUri: string | null = null;
       try {
         const original = await new File(fileUri).base64();
@@ -410,6 +412,7 @@ export async function pickComposerFiles(input: {
             ? candidate
             : null;
         if (fitted !== null) {
+          finalMimeType = fitted.mimeType;
           fileUri = await persistComposerAttachmentFile(
             fitted.uri,
             name,
@@ -425,7 +428,9 @@ export async function pickComposerFiles(input: {
           await removeRenderedPhoto(fittedUri);
         }
       }
-      attachments.push(await ownedComposerImageAttachment({ fileUri, name, mimeType }));
+      attachments.push(
+        await ownedComposerImageAttachment({ fileUri, name, mimeType: finalMimeType }),
+      );
     } catch (cause) {
       error = errorDisplayMessage(cause, m) ?? m(msg("Could not read ''{name}''.", { name }));
     }
@@ -501,6 +506,16 @@ export async function pickComposerMedia(input: {
       base64: false,
       quality: 1,
       shouldDownloadFromNetwork: true,
+      // Avoid raw PHAsset copies on iOS and disable video passthrough so AVAssetExportSession strips QuickTime GPS.
+      preferredAssetRepresentationMode:
+        "UIImagePickerPreferredAssetRepresentationMode" in imagePicker &&
+        imagePicker.UIImagePickerPreferredAssetRepresentationMode
+          ? imagePicker.UIImagePickerPreferredAssetRepresentationMode.Automatic
+          : ("automatic" as ImagePicker.UIImagePickerPreferredAssetRepresentationMode),
+      videoExportPreset:
+        "VideoExportPreset" in imagePicker && imagePicker.VideoExportPreset
+          ? imagePicker.VideoExportPreset.MediumQuality
+          : (2 as ImagePicker.VideoExportPreset),
     });
   } catch (error) {
     return {
@@ -596,7 +611,7 @@ export async function pickComposerMedia(input: {
           }
           image = {
             base64: fitted?.base64 ?? base64,
-            mimeType: originalMimeType,
+            mimeType: fitted?.mimeType ?? originalMimeType,
             name,
             uri: fitted?.uri ?? asset.uri,
           };
@@ -725,6 +740,9 @@ export async function convertPastedImagesToAttachments(input: {
       const fitted = rendered ?? (await fitComposerImage({ uri, mimeType, base64: pastedBase64 }));
       if (fitted !== null) {
         temporaryUris.push(fitted.uri);
+        if ("mimeType" in fitted && typeof fitted.mimeType === "string") {
+          mimeType = fitted.mimeType;
+        }
       }
       let base64 = fitted?.base64 ?? pastedBase64;
       let sourceUri = fitted?.uri ?? uri;

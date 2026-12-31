@@ -608,6 +608,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           }),
         );
         expect((yield* instance.snapshot.resolveMaintenance()).update?.env).toEqual({
+          DO_NOT_TRACK: "1",
           PATH: "/custom/bin",
           HOME: "/custom/home",
           TMPDIR: "/custom/tmp",
@@ -734,7 +735,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           environment: [{ name: "CODEX_HOME", value: codexHome, sensitive: false }],
           config: { ...CodexDriver.defaultConfig(), shadowHomePath: shadowHome },
         }).pipe(Effect.provideService(HostProcess.HomeDirectory, NodePath.join(tempDir, "user")));
-        expect(instance.continuationIdentity.continuationKey).toBe(`codex:home:${codexHome}`);
+        expect(instance.continuationIdentity.continuationKey).toBe(`codex:shadow:${shadowHome}`);
         expect(yield* fs.readLink(NodePath.join(shadowHome, "config.toml"))).toBe(
           NodePath.join(codexHome, "config.toml"),
         );

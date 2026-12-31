@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import { readMigratedStorageValue } from "../../lib/zxczStorage";
 
 import {
   EnvironmentId,
@@ -32,7 +33,7 @@ const DEFAULT_ISSUE_LIST_PREFERENCES = {
   status: "open",
 } as const satisfies IssueListPreferences;
 
-const STORAGE_KEY = "t3.issues.preferences";
+const STORAGE_KEY = "zxcz.issues.preferences";
 
 const BoundedPreference = Schema.String.check(Schema.isMaxLength(200));
 export const IssueListPreferencesSchema = Schema.Struct({
@@ -84,7 +85,8 @@ export function issueListPreferences(search: {
 
 export function readIssueListPreferences(): IssueListPreferences {
   try {
-    const raw = storage()?.getItem(STORAGE_KEY);
+    const store = storage();
+    const raw = store ? readMigratedStorageValue(store, STORAGE_KEY) : null;
     if (!raw) return DEFAULT_ISSUE_LIST_PREFERENCES;
     const decoded = decodePreferences(JSON.parse(raw));
     return decoded._tag === "Some"

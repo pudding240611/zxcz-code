@@ -155,6 +155,9 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerThreadId: ProviderThreadId;
     readonly providerTurnId: ProviderTurnId;
     readonly interruptedAttemptId: RunAttemptId;
+    readonly routeOwnerRunId?: RunId | undefined;
+    readonly shouldAbort?: Effect.Effect<boolean> | undefined;
+    readonly onAborted?: (() => void) | undefined;
   }) => Effect.Effect<void, ProviderTurnControlError>;
   readonly stopRemoteWorkspace?: (input: {
     readonly threadId: ThreadId;
@@ -162,6 +165,10 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly routeOwnerRunId?: RunId | undefined;
     readonly warnRunId?: RunId | undefined;
     readonly willRetry?: boolean | undefined;
+    readonly strictOwnerMatch?: boolean | undefined;
+    readonly shouldAbort?: Effect.Effect<boolean> | undefined;
+    readonly onAborted?: (() => void) | undefined;
+    readonly onOutcome?: ((outcome: { readonly matchedOwner: boolean }) => void) | undefined;
   }) => Effect.Effect<void, RemoteWorkspaceStopError>;
 }
 
@@ -257,6 +264,9 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
   readonly routeOwnerRunId?: RunId | undefined;
   readonly warnRunId?: RunId | undefined;
   readonly willRetry?: boolean | undefined;
+  readonly strictOwnerMatch?: boolean | undefined;
+  readonly shouldAbort?: Effect.Effect<boolean> | undefined;
+  readonly onAborted?: (() => void) | undefined;
 }): Effect.fn.Return<CommittedRemoteWorkspaceStopOutcome, RemoteWorkspaceStopError> {
   const mapPersistenceError = (cause: unknown) =>
     new RemoteWorkspaceStopError({
@@ -321,23 +331,55 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
         ).pipe(Effect.mapError(mapPersistenceError), Effect.asVoid);
 
   const unownedRouteAllowed =
-    allowedRunIds.size === 0
-      ? true
-      : Option.isSome(recordsOpt)
-        ? !hasNewerRunAfterAllowed(recordsOpt.value.runs)
-        : false;
+    input.strictOwnerMatch === true
+      ? false
+      : allowedRunIds.size === 0
+        ? true
+        : Option.isSome(recordsOpt)
+          ? !hasNewerRunAfterAllowed(recordsOpt.value.runs)
+          : false;
   const ownerMatches = (actualOwner: RunId | undefined) =>
-    allowedRunIds.size === 0
-      ? true
-      : actualOwner !== undefined
-        ? allowedRunIds.has(actualOwner)
-        : unownedRouteAllowed;
+    input.strictOwnerMatch === true
+      ? actualOwner !== undefined && allowedRunIds.has(actualOwner)
+      : allowedRunIds.size === 0
+        ? true
+        : actualOwner !== undefined
+          ? allowedRunIds.has(actualOwner)
+          : unownedRouteAllowed;
+
+  if (input.shouldAbort !== undefined) {
+    // Warm up RemoteRoutes before the async abort check so ensureReady() completes with no disk I/O gap.
+    yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
+      input.remoteRoutes,
+      input.threadId,
+      () => false,
+    );
+    if (yield* input.shouldAbort) {
+      input.onAborted?.();
+      return { state: "remote_terminal_confirmed", matchedOwner: false };
+    }
+  }
+
+  let abortedByGuard = false;
+  const checkLiveHumanWaitSync = (): boolean => {
+    if (input.shouldAbort === undefined) return false;
+    if (ProjectionStore.hasLiveHumanWaitSync(input.threadId)) {
+      abortedByGuard = true;
+      input.onAborted?.();
+      return true;
+    }
+    return false;
+  };
 
   const remoteStop = yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
     input.remoteRoutes,
     input.threadId,
-    ownerMatches,
+    (actualOwner) => ownerMatches(actualOwner) && !checkLiveHumanWaitSync(),
   );
+  if (abortedByGuard || (input.shouldAbort !== undefined && (yield* input.shouldAbort))) {
+    if (!abortedByGuard) input.onAborted?.();
+    return { state: "remote_terminal_confirmed", matchedOwner: false };
+  }
   if (!remoteStop.matchedOwner) {
     if (Option.isNone(recordsOpt)) {
       return { state: "remote_terminal_confirmed", matchedOwner: false };
@@ -1010,18 +1052,68 @@ export const layer: Layer.Layer<
       interruptAndAwaitTerminal: Effect.fn("ProviderTurnControlService.interruptAndAwaitTerminal")(
         function* (input) {
           const loaded = yield* load({ ...input, operation: "restart" });
+          if (
+            input.shouldAbort !== undefined &&
+            sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+          ) {
+            // Warm up RemoteRoutes before the async abort check so ensureReady() has no disk I/O gap.
+            yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
+              sessions.remoteRoutes,
+              input.threadId,
+              () => false,
+            );
+          }
+          if (input.shouldAbort !== undefined && (yield* input.shouldAbort)) {
+            input.onAborted?.();
+            return;
+          }
+          let abortedByGuard = false;
+          const checkLiveHumanWaitSync = (): boolean => {
+            if (input.shouldAbort === undefined) return false;
+            if (ProjectionStore.hasLiveHumanWaitSync(input.threadId)) {
+              abortedByGuard = true;
+              input.onAborted?.();
+              return true;
+            }
+            return false;
+          };
           const remoteStop =
             sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
-              ? yield* RemoteBinding.prepareRemoteStopEffect(sessions.remoteRoutes, input.threadId)
+              ? input.routeOwnerRunId !== undefined
+                ? yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
+                    sessions.remoteRoutes,
+                    input.threadId,
+                    (ownerRunId) =>
+                      ownerRunId === input.routeOwnerRunId && !checkLiveHumanWaitSync(),
+                  )
+                : input.shouldAbort !== undefined
+                  ? yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
+                      sessions.remoteRoutes,
+                      input.threadId,
+                      () => !checkLiveHumanWaitSync(),
+                    )
+                  : yield* RemoteBinding.prepareRemoteStopEffect(
+                      sessions.remoteRoutes,
+                      input.threadId,
+                    )
               : undefined;
+          if (abortedByGuard || (input.shouldAbort !== undefined && (yield* input.shouldAbort))) {
+            if (!abortedByGuard) input.onAborted?.();
+            return;
+          }
           if (remoteStop && !remoteStop.confirmed) {
             if (Option.isSome(loaded.session)) {
-              yield* Effect.ignoreCause(
-                loaded.session.value.interruptTurn({
-                  providerThread: loaded.providerThread,
-                  providerTurnId: loaded.providerTurn.id,
-                }),
-              );
+              if (input.shouldAbort === undefined || !(yield* input.shouldAbort)) {
+                yield* Effect.ignoreCause(
+                  loaded.session.value.interruptTurn({
+                    providerThread: loaded.providerThread,
+                    providerTurnId: loaded.providerTurn.id,
+                  }),
+                );
+              } else {
+                input.onAborted?.();
+                return;
+              }
             }
             return yield* new ProviderTurnControlError({
               threadId: input.threadId,
@@ -1045,6 +1137,11 @@ export const layer: Layer.Layer<
                 },
               );
             }
+            return;
+          }
+
+          if (input.shouldAbort !== undefined && (yield* input.shouldAbort)) {
+            input.onAborted?.();
             return;
           }
 
@@ -1217,7 +1314,11 @@ export const layer: Layer.Layer<
             routeOwnerRunId: input.routeOwnerRunId,
             warnRunId: input.warnRunId,
             willRetry: input.willRetry,
+            strictOwnerMatch: input.strictOwnerMatch,
+            shouldAbort: input.shouldAbort,
+            onAborted: input.onAborted,
           });
+          input.onOutcome?.({ matchedOwner: outcome.matchedOwner });
           if (outcome.state === "remote_state_unknown") {
             return yield* new RemoteWorkspaceStopError({
               threadId: input.threadId,

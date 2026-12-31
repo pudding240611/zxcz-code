@@ -135,8 +135,8 @@ export default mergeConfig(
               // Node SEA useCodeCache breaks import(), which the server needs.
               seaConfig: {
                 useCodeCache: false,
-                // The bootstrap loads the embedded CLI with require(esm).
-                execArgv: ["--require-module"],
+                // The bootstrap loads the embedded CLI with require(esm); --use-env-proxy enables EnvHttpProxyAgent by default.
+                execArgv: ["--require-module", "--use-env-proxy"],
                 assets: { "binMain.mjs": NodePath.join(cliAssetDir, "binMain.mjs") },
               },
             },

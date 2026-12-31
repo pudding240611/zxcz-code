@@ -352,12 +352,12 @@ describe("remote-diag-report", () => {
           yield* fs.writeFileString(
             metricsPath,
             [
-              "# HELP webcodex_runner_jobs_total Total jobs",
-              'webcodex_runner_jobs_total{client_id="client-seattle"} 42',
+              "# HELP zxcz_runner_jobs_total Total jobs",
+              'zxcz_runner_jobs_total{client_id="client-seattle"} 42',
               'zxcz_runner_reconnects_total{client_id="client-seattle"} 3',
               // Disallowed metric prefix, NaN, and arbitrary labels must be ignored
               'process_secret_token{token="leak"} 1',
-              'webcodex_runner_bad_value{client_id="client-seattle"} NaN',
+              'zxcz_runner_bad_value{client_id="client-seattle"} NaN',
             ].join("\n"),
           );
 
@@ -398,7 +398,7 @@ describe("remote-diag-report", () => {
           });
 
           expect(digest.runnerMetrics?.series).toEqual([
-            { metric: "webcodex_runner_jobs_total", clientId: "client-seattle", value: 42 },
+            { metric: "zxcz_runner_jobs_total", clientId: "client-seattle", value: 42 },
             { metric: "zxcz_runner_reconnects_total", clientId: "client-seattle", value: 3 },
           ]);
 
@@ -438,8 +438,13 @@ describe("remote-diag-report", () => {
       });
       expect(okOpts).toEqual({ sinceDays: 7, payloadBloatThresholdBytes: 32_768 });
 
-      const metrics = parseRunnerMetricsSnapshot("not-valid\nwebcodex_runner_ok 1\n");
-      expect(metrics.series).toEqual([{ metric: "webcodex_runner_ok", clientId: null, value: 1 }]);
+      const metrics = parseRunnerMetricsSnapshot(
+        "not-valid\nzxcz_runner_ok 1\nwebcodex_runner_legacy_ok 2\n",
+      );
+      expect(metrics.series).toEqual([
+        { metric: "webcodex_runner_legacy_ok", clientId: null, value: 2 },
+        { metric: "zxcz_runner_ok", clientId: null, value: 1 },
+      ]);
       expect(metrics.skippedLines).toBe(1);
     }),
   );

@@ -189,6 +189,7 @@ import {
   sanitizeRemoteProcessEnv,
   wrapRemoteSandboxCommand,
 } from "../../workspace/RemoteProcessSandbox.ts";
+import { sanitizeRemoteProfileConfig } from "../../workspace/RemoteProfileSkills.ts";
 import {
   buildPersonalInstructionsBlock,
   buildProfileSkillsBlock,
@@ -1039,12 +1040,11 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
       workspaceInstructions === ""
         ? undefined
         : { workspace_folders: { kind: "application" as const, value: workspaceInstructions } };
-    const personalInstructions = remoteWorkspace
-      ? ""
-      : buildPersonalInstructionsBlock(input.runtimePolicy.profileConfig);
-    const profileSkills = remoteWorkspace
-      ? ""
-      : buildProfileSkillsBlock(input.runtimePolicy.profileConfig);
+    const effectiveProfileConfig = remoteWorkspace
+      ? sanitizeRemoteProfileConfig(input.runtimePolicy.profileConfig)
+      : input.runtimePolicy.profileConfig;
+    const personalInstructions = buildPersonalInstructionsBlock(effectiveProfileConfig);
+    const profileSkills = buildProfileSkillsBlock(effectiveProfileConfig);
     const profileContext = {
       ...(personalInstructions === ""
         ? {}
@@ -1781,6 +1781,22 @@ type CodexSubAgentActivityItem = Extract<
   { readonly type: "subAgentActivity" }
 >;
 
+export function remapCodexSandboxRequest<A>(payload: A, hostCwd: string, virtualCwd: string): A {
+  if (
+    typeof payload !== "object" ||
+    payload === null ||
+    !("cwd" in payload) ||
+    typeof payload.cwd !== "string"
+  ) {
+    return payload;
+  }
+  if (payload.cwd === hostCwd) return { ...payload, cwd: virtualCwd };
+  if (payload.cwd.startsWith(`${hostCwd}/`)) {
+    return { ...payload, cwd: virtualCwd + payload.cwd.slice(hostCwd.length) };
+  }
+  return payload;
+}
+
 export type CodexAppServerClientWithWatch = CodexClient.CodexAppServerClient["Service"] & {
   readonly watchProgram?: Effect.Effect<Effect.Effect<boolean>>;
 };
@@ -1902,12 +1918,14 @@ export function codexThreadRuntimeParams(input: {
   const remoteWorkspace = input.runtimePolicy?.remoteWorkspace === true;
   if (remoteWorkspace) {
     if (mcpSession === undefined) {
-      throw new Error("Remote workspace requires an active workspace MCP session.");
+      throw new Error("Sandboxed workspace requires an active workspace MCP session.");
     }
     for (const name of input.configuredMcpServers ?? []) {
       // Codex splits dotted config keys, so dotted external MCP server names cannot be disabled safely.
       if (name.includes(".")) {
-        throw new Error(`Cannot isolate Codex external MCP server '${name}' for remote workspace.`);
+        throw new Error(
+          `Cannot isolate Codex external MCP server '${name}' for sandboxed workspace.`,
+        );
       }
     }
   }
@@ -2356,12 +2374,18 @@ export const layerAppServerClientFactory: Layer.Layer<
           cwd: yield* HostProcess.WorkingDirectory,
           environment,
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+        const remoteProfileSkillsDir = remoteWorkspace
+          ? sanitizeRemoteProfileConfig(input.runtimePolicy.profileConfig)?.skillsDir
+          : undefined;
         const sandboxed = remoteWorkspace
           ? yield* wrapRemoteSandboxCommand({
               command: binaryPath,
               args,
               cwd: input.runtimePolicy.cwd ?? undefined,
               env: environment,
+              ...(remoteProfileSkillsDir === undefined
+                ? {}
+                : { readOnlyPaths: [remoteProfileSkillsDir] }),
               writablePaths:
                 remoteCodexHome !== undefined
                   ? [remoteCodexHome]
@@ -2422,6 +2446,19 @@ export const layerAppServerClientFactory: Layer.Layer<
         const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
           Effect.provide(context),
         );
+        const virtualCwd = sandboxed?.virtualCwd;
+        const hostCwd = input.runtimePolicy.cwd;
+        if (virtualCwd !== undefined && hostCwd != null) {
+          const remap = <A>(payload: A) => remapCodexSandboxRequest(payload, hostCwd, virtualCwd);
+          return {
+            ...client,
+            request: (method, payload) => client.request(method, remap(payload)),
+            raw: {
+              ...client.raw,
+              request: (method, payload) => client.raw.request(method, remap(payload)),
+            },
+          };
+        }
         return {
           ...client,
           ...(remoteWorkspace
@@ -9331,7 +9368,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           const savedCwd = yield* resolveSavedThreadCwd(threadId);
           if (isKnownRemoteCodexThread(threadId, providerThread.appThreadId, savedCwd)) {
             return yield* toProtocolError(
-              `Operation is disabled for remote workspace thread ${threadId}.`,
+              `Operation is disabled for sandboxed workspace thread ${threadId}.`,
             );
           }
           return yield* request.pipe(
@@ -9536,7 +9573,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 )
               ) {
                 return yield* toProtocolError(
-                  "Remote workspace thread cannot start without remote isolation.",
+                  "Sandboxed workspace thread cannot start without workspace isolation.",
                 );
               }
               const [mcpSession, mcpConfig] = yield* Effect.all([
@@ -9613,7 +9650,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 )
               ) {
                 return yield* toProtocolError(
-                  "Remote workspace thread cannot resume without remote isolation.",
+                  "Sandboxed workspace thread cannot resume without workspace isolation.",
                 );
               }
               if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
@@ -10619,7 +10656,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 )
               ) {
                 return yield* toProtocolError(
-                  "Feedback upload is disabled for remote workspace threads.",
+                  "Feedback upload is disabled for sandboxed workspace threads.",
                 );
               }
               const response = yield* ensureInitialized.pipe(
@@ -10929,7 +10966,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 return yield* new ProviderAdapter.ProviderAdapterRollbackThreadError({
                   driver: CODEX_PROVIDER,
                   providerThreadId: threadInput.providerThread.id,
-                  cause: "Local rollback is disabled for remote workspace projects.",
+                  cause: "Local rollback is disabled for sandboxed workspace projects.",
                 });
               }
               if (historyMode !== "paginated") {
@@ -11008,7 +11045,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 return yield* new ProviderAdapter.ProviderAdapterForkThreadError({
                   driver: CODEX_PROVIDER,
                   providerThreadId: threadInput.sourceProviderThread.id,
-                  cause: "Remote workspace thread cannot fork without remote isolation.",
+                  cause: "Sandboxed workspace thread cannot fork without workspace isolation.",
                 });
               }
               if (isRemote) remoteAppThreads.add(threadInput.targetThreadId);

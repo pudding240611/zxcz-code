@@ -4,6 +4,7 @@ members = [
   "crates/zxcz-wire",
   "crates/zxcz-proto",
   "crates/zxcz-auth",
+  "crates/zxcz-media-strip",
   "crates/zxcz-render",
   "crates/zxcz-sync",
   "crates/zxcz-cache",

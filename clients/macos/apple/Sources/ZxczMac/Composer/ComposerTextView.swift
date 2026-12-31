@@ -219,6 +219,33 @@ private final class AutoSizingScrollView: NSScrollView {
     }
 }
 
+enum ComposerPasteSanitizer {
+    /// Returns safe plain text or basenames for non-image Finder file URLs without leaking host home paths.
+    static func safeTextForNonImageFileURLs(_ urls: [URL], plainText: String?) -> String {
+        if let plain = plainText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !plain.isEmpty,
+           !containsLeakedLocalFilePath(plain, urls: urls)
+        {
+            return plain
+        }
+        return urls
+            .map(\.lastPathComponent)
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    private static func containsLeakedLocalFilePath(_ text: String, urls: [URL]) -> Bool {
+        let lower = text.lowercased()
+        if lower.contains("file://") || lower.contains("/users/") || lower.contains("/private/var/") {
+            return true
+        }
+        return urls.contains { url in
+            let path = url.path
+            return !path.isEmpty && path.contains("/") && text.contains(path)
+        }
+    }
+}
+
 private final class IMEAwareTextView: NSTextView {
     var sendWithCommandEnter: Bool = false
     var hasActivePopup: Bool = false
@@ -298,22 +325,51 @@ private final class IMEAwareTextView: NSTextView {
         super.flagsChanged(with: event)
     }
 
+    private static let imagePasteboardTypes: Set<NSPasteboard.PasteboardType> = [
+        .tiff,
+        .png,
+        NSPasteboard.PasteboardType("public.jpeg"),
+        NSPasteboard.PasteboardType("public.heic"),
+    ]
+
     override func paste(_ sender: Any?) {
         let pb = NSPasteboard.general
-        // 1. Check for image file URLs on pasteboard without reading file contents on the main thread
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+        // Inspect available pasteboard types first so we avoid superfluous Universal Clipboard probes.
+        let types = Set(pb.types ?? [])
+
+        // 1. Check for file URLs only when `.fileURL` is advertised on the pasteboard.
+        if types.contains(.fileURL),
+           let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty
+        {
             let imageUrls = urls.filter { PendingImageAttachment.isSupportedImageURL($0) }
             if !imageUrls.isEmpty {
                 onPasteImageURLs?(imageUrls)
                 return
             }
+            // Intercept non-image Finder `.fileURL` pastes instead of falling back to `super.paste`
+            // (which inserts `/Users/<realname>/...`). Keep only safe plain text or filenames.
+            let plain = types.contains(.string) ? pb.string(forType: .string) : nil
+            let sanitized = ComposerPasteSanitizer.safeTextForNonImageFileURLs(urls, plainText: plain)
+            if !sanitized.isEmpty {
+                insertText(sanitized, replacementRange: selectedRange())
+            }
+            return
         }
-        // 2. Check for raw screenshot / image data on pasteboard (when no plain text is preferred)
-        if pb.string(forType: .string) == nil,
+
+        // 2. Check for raw screenshot / image data only when no plain text is present and image types exist.
+        if !types.contains(.string),
+           !types.isDisjoint(with: Self.imagePasteboardTypes),
            let images = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
            let first = images.first,
-           let tiff = first.tiffRepresentation {
+           let tiff = first.tiffRepresentation
+        {
             onPasteImageTiff?(tiff)
+            return
+        }
+
+        if types.contains(.string), let plain = pb.string(forType: .string) {
+            insertText(plain, replacementRange: selectedRange())
             return
         }
         super.paste(sender)

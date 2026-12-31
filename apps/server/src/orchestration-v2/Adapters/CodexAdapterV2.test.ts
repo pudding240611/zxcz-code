@@ -93,6 +93,25 @@ const isProviderAdapterEventStreamError = Schema.is(
 );
 const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
+it("remaps the Codex wire cwd while retaining the Hub-side worktree path", () => {
+  const host = "/fixture/.zxcz-remote/project";
+  const payload = { cwd: host, threadId: "fixture-thread" };
+  assert.deepEqual(CodexAdapterV2.remapCodexSandboxRequest(payload, host, "/workspace"), {
+    cwd: "/workspace",
+    threadId: payload.threadId,
+  });
+  assert.equal(payload.cwd, host);
+  assert.deepEqual(
+    CodexAdapterV2.remapCodexSandboxRequest({ cwd: host + "/subdir" }, host, "/workspace"),
+    { cwd: "/workspace/subdir" },
+  );
+  const unrelated = { cwd: host + "-other" };
+  assert.strictEqual(
+    CodexAdapterV2.remapCodexSandboxRequest(unrelated, host, "/workspace"),
+    unrelated,
+  );
+});
+
 describe("CodexAdapterV2 context usage", () => {
   it("uses the current context rather than cumulative processed tokens", () => {
     const usage = CodexAdapterV2.codexProviderTurnTokenUsage(
@@ -397,7 +416,8 @@ describe("CodexAdapterV2 runtime policy", () => {
           interactionMode: "default",
           cwd: null,
           workspaceInstructions: "Target changed. Use remote_read_files.",
-          workspaceInstructionsWithoutMcp: "Target changed. WebCodex tools are unavailable.",
+          workspaceInstructionsWithoutMcp:
+            "Target changed. Remote workspace tools are unavailable.",
           resourceBudget: {
             effectiveCpuCores: 3,
             memoryMaxBytes: 8 * 1024 ** 3,
@@ -476,6 +496,43 @@ describe("CodexAdapterV2 runtime policy", () => {
           hasT3Mcp: true,
         });
         assert.equal(remoteTurn.additionalContext, undefined);
+
+        // Verified Hub immutable snapshot with empty mcpServers IS injected into remote Codex turns.
+        const verifiedRemoteSnapshotDir =
+          "/tmp/state/profiles/roaming-skill-snapshots/work-all-0123456789abcdef/skills";
+        const verifiedRemoteTurn = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-codex-profile-remote-verified",
+          codexInput: [{ type: "text", text: "hi", text_elements: [] }],
+          runtimePolicy: {
+            ...CODEX_TEST_RUNTIME_POLICY,
+            remoteWorkspace: true,
+            profileConfig: {
+              profile: "work",
+              revision: 5,
+              personalInstructions: "- Follow work checklist.",
+              skillsDir: verifiedRemoteSnapshotDir,
+              skills: [
+                {
+                  slug: "work-sec-review",
+                  title: "Work Security Review",
+                  description: "Verified Hub snapshot skill",
+                  skillPath: `${verifiedRemoteSnapshotDir}/work-sec-review/SKILL.md`,
+                },
+              ],
+              mcpServers: [],
+            },
+          },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fixture" },
+          hasT3Mcp: true,
+        });
+        assert.include(
+          verifiedRemoteTurn.additionalContext?.personal_instructions?.value ?? "",
+          "Follow work checklist.",
+        );
+        assert.include(
+          verifiedRemoteTurn.additionalContext?.profile_skills?.value ?? "",
+          "work-sec-review",
+        );
       }),
   );
 

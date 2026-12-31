@@ -146,6 +146,8 @@ function formatHeaderDiffSummary(
   };
 }
 
+import { buildMobileReviewFilePatchRequest } from "./reviewPatchRequest";
+
 const EMPTY_REVIEW_FILES: ReadonlyArray<ReviewRenderableFile> = [];
 
 export function useReviewDiffData(input: {
@@ -173,7 +175,7 @@ export function useReviewDiffData(input: {
     remoteSubRepoPath,
   });
   const source = selectedSection?.source;
-  const lazySource = source?.truncated && source.files ? source : null;
+  const lazySource = (source?.patchesDeferred || source?.truncated) && source.files ? source : null;
   const sectionDiff: ReviewParsedDiff = lazySource
     ? { kind: "empty" }
     : getCachedReviewParsedDiff({
@@ -198,7 +200,13 @@ export function useReviewDiffData(input: {
   );
   const registry = useContext(RegistryContext);
   const { environmentId, cwd } = input;
-  const scope = JSON.stringify([environmentId, cwd, lazySource?.kind, source?.baseRef]);
+  const scope = JSON.stringify([
+    environmentId,
+    cwd,
+    lazySource?.kind,
+    source?.baseRef,
+    lazySource?.diffHash,
+  ]);
   const hideTestFilesPreference = useHideTestFilesPreference();
   const { hideTestFiles } = hideTestFilesPreference;
   const lazyFiles = lazySource?.files;
@@ -232,17 +240,7 @@ export function useReviewDiffData(input: {
                         ? { baseRef: lazySource.baseRef }
                         : {}),
                     },
-                    request: {
-                      cwd,
-                      ...(lazySource.baseRef ? { baseRef: lazySource.baseRef } : {}),
-                      ...(lazySource.mergeBase ? { mergeBase: lazySource.mergeBase } : {}),
-                      file: {
-                        path: file.path,
-                        previousPath: file.previousPath,
-                        ...(file.changeType ? { changeType: file.changeType } : {}),
-                        sourceKind: lazySource.kind,
-                      },
-                    },
+                    request: buildMobileReviewFilePatchRequest(cwd, lazySource, file),
                   },
                 })
               : null,
@@ -280,10 +278,42 @@ export function useReviewDiffData(input: {
         const added = nearby.filter((next) => !previous.includes(next));
         return added.length === 0 ? current : { scope, indices: [...previous, ...added] };
       });
-      if (retry && patches[index]?._tag === "Failure" && queries[index])
+      if (retry && patches[index]?._tag === "Failure" && queries[index]) {
+        const failedMessage = String(patches[index].cause ?? "");
+        if (
+          environmentId &&
+          cwd &&
+          lazySource &&
+          failedMessage.includes("Refresh the diff to view the latest changes")
+        ) {
+          registry.refresh(
+            reviewEnvironment.diffPreview({
+              environmentId,
+              input: {
+                cwd,
+                sourceKind: lazySource.kind,
+                ...(lazySource.kind === "branch-range" && lazySource.baseRef
+                  ? { baseRef: lazySource.baseRef }
+                  : {}),
+              },
+            }),
+          );
+        }
         registry.refresh(queries[index]);
+      }
     },
-    [lazySource, lazyFiles, scope, patches, queries, registry, seedIndices, hideTestFiles],
+    [
+      environmentId,
+      cwd,
+      lazySource,
+      lazyFiles,
+      scope,
+      patches,
+      queries,
+      registry,
+      seedIndices,
+      hideTestFiles,
+    ],
   );
   const parsedDiff = useMemo<ReviewParsedDiff>(() => {
     if (!lazySource?.files) return applyReviewDiffMetadata(previewDiff, selectedSection, messages);

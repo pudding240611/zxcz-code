@@ -2250,3 +2250,78 @@ it.effect("filters run before replay and coalescing without claiming ignored del
     { workers },
   );
 });
+
+it.effect("enforces webhook SubjectConflictPolicy ignore and cancel_previous", () =>
+  Effect.gen(function* () {
+    const firstGate = yield* Deferred.make<void>();
+    const secondGate = yield* Deferred.make<void>();
+    return yield* withService(
+      ({ service, launches }) =>
+        Effect.gen(function* () {
+          const { task } = yield* service.upsert(
+            yield* webhookTaskInput({ prompt: "Run {{body.label}}" }),
+          );
+          const makeReq = (
+            label: string,
+            subjectKey: string,
+            subjectConflictPolicy?: ScheduledTaskService.SubjectConflictPolicy,
+          ) => {
+            const bodyText = JSON.stringify({ label });
+            return requestFor(task, {
+              bodyText,
+              body: new TextEncoder().encode(bodyText),
+              subjectKey,
+              ...(subjectConflictPolicy === undefined ? {} : { subjectConflictPolicy }),
+            });
+          };
+
+          // Default policy resolves to "queue" and header overrides are parsed.
+          const resolvedDefault = ScheduledTaskService.resolveWebhookSubjectConflict(
+            makeReq("default", "subj-1"),
+          );
+          assert.deepEqual(resolvedDefault, { subjectKey: "subj-1", policy: "queue" });
+          const resolvedHeader = ScheduledTaskService.resolveWebhookSubjectConflict(
+            requestFor(task, {
+              headers: {
+                "X-Zxcz-Subject-Key": "pr-42",
+                "X-Zxcz-Subject-Conflict-Policy": "cancel_previous",
+              },
+              bodyText: "{}",
+              body: new TextEncoder().encode("{}"),
+            }),
+          );
+          assert.deepEqual(resolvedHeader, { subjectKey: "pr-42", policy: "cancel_previous" });
+
+          // Start first delivery for subj-1 (held at firstGate).
+          const first = yield* service.triggerWebhook(makeReq("first", "subj-1", "queue"));
+          assert.deepInclude(first, { _tag: "accepted", outcome: "accepted" });
+          const firstLaunch = yield* Queue.take(launches);
+          assert.include(firstLaunch.initialMessage!.text, "first");
+
+          // Policy "ignore" drops conflicting delivery for the same subjectKey while active.
+          const ignored = yield* service.triggerWebhook(makeReq("ignored", "subj-1", "ignore"));
+          assert.deepInclude(ignored, { _tag: "accepted", outcome: "filtered" });
+
+          // Policy "cancel_previous" interrupts the active delivery and runs the replacement.
+          const replaced = yield* service.triggerWebhook(
+            makeReq("replacement", "subj-1", "cancel_previous"),
+          );
+          assert.deepInclude(replaced, { _tag: "accepted", outcome: "accepted" });
+          const replacementLaunch = yield* Queue.take(launches);
+          assert.include(replacementLaunch.initialMessage!.text, "replacement");
+
+          // Release gates so fibers settle cleanly.
+          yield* Deferred.succeed(firstGate, undefined);
+          yield* Deferred.succeed(secondGate, undefined);
+        }),
+      {
+        gateForTask: (input) => {
+          const text = input.initialMessage?.text ?? "";
+          if (text.includes("first")) return firstGate;
+          if (text.includes("replacement")) return secondGate;
+          return undefined;
+        },
+      },
+    );
+  }),
+);

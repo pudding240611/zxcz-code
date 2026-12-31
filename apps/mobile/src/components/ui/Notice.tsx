@@ -47,7 +47,7 @@ export function Notice(props: {
           accessibilityLiveRegion="polite"
           className={cn(
             danger ? "text-danger-foreground" : "text-foreground",
-            !props.floating && "font-t3-medium",
+            !props.floating && "font-zxcz-medium",
           )}
         >
           {props.message}
@@ -60,7 +60,7 @@ export function Notice(props: {
               onPress={props.action.onPress}
               className="min-h-11 justify-center active:opacity-70"
             >
-              <AppText className="text-sm font-t3-medium text-primary">
+              <AppText className="text-sm font-zxcz-medium text-primary">
                 {props.action.label}
               </AppText>
             </Pressable>

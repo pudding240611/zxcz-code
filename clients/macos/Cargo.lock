@@ -2574,11 +2574,16 @@ dependencies = [
  "uuid",
  "zxcz-auth",
  "zxcz-cache",
+ "zxcz-media-strip",
  "zxcz-proto",
  "zxcz-render",
  "zxcz-sync",
  "zxcz-wire",
 ]
+
+[[package]]
+name = "zxcz-media-strip"
+version = "0.1.0"
 
 [[package]]
 name = "zxcz-proto"

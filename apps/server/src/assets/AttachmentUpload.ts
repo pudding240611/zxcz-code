@@ -9,7 +9,6 @@ import {
   PersistChatAttachmentsError,
   type PersistChatAttachmentsInput,
 } from "@t3tools/contracts";
-import { isSvgAttachment } from "@t3tools/shared/image";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -47,6 +46,9 @@ import {
   mayHaveImageMetadata,
   stripImageMetadata,
 } from "./imageMetadata.ts";
+import { neutralizeAttachmentFilename } from "./attachmentPrivacy.ts";
+import { mayHaveDocumentMetadata, stripDocumentMetadata } from "./documentMetadata.ts";
+import { mayHaveMediaMetadata, stripMediaMetadata } from "./mediaMetadata.ts";
 
 export const ATTACHMENT_UPLOAD_ROUTE_PREFIX = "/api/attachments/upload";
 
@@ -101,10 +103,11 @@ export const issueAttachmentUploadUrl = Effect.fn("AttachmentUpload.issueUrl")(f
   }
 
   const attachmentType = input.type ?? "image";
-  const name =
-    attachmentType === "file" && isSvgAttachment(input) && !/\.svg$/i.test(input.name)
-      ? `${input.name}.svg`
-      : input.name;
+  const name = neutralizeAttachmentFilename({
+    type: attachmentType,
+    mimeType: input.mimeType,
+    fileName: input.name,
+  });
   const attachmentId = createPendingAttachmentId(
     attachmentType === "file" ? attachmentFileExtension(name) : undefined,
   );
@@ -232,12 +235,14 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
     }
     const image =
       claims.type === "image" || mayHaveImageMetadata(header, claims.mimeType, extension);
-    const imageBytes = image ? new Uint8Array(claims.sizeBytes) : undefined;
-    if (imageBytes) {
+    const document = !image && mayHaveDocumentMetadata(header, claims.mimeType, extension);
+    const media = !image && !document && mayHaveMediaMetadata(header, claims.mimeType, extension);
+    const bufferedBytes = image || document || media ? new Uint8Array(claims.sizeBytes) : undefined;
+    if (bufferedBytes) {
       let offset = 0;
       yield* Stream.runForEach(body, (chunk) =>
         Effect.sync(() => {
-          imageBytes.set(chunk, offset);
+          bufferedBytes.set(chunk, offset);
           offset += chunk.byteLength;
         }),
       );
@@ -252,8 +257,18 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
       } satisfies StoreAttachmentUploadResult;
     }
     let storedBytes = receivedBytes;
-    if (imageBytes) {
-      const stripped = yield* stripImageMetadata(imageBytes);
+    if (bufferedBytes) {
+      const stripped = image
+        ? yield* stripImageMetadata(bufferedBytes)
+        : document
+          ? yield* stripDocumentMetadata(bufferedBytes, {
+              mimeType: claims.mimeType,
+              extension,
+            })
+          : yield* stripMediaMetadata(bufferedBytes, {
+              mimeType: claims.mimeType,
+              extension,
+            });
       storedBytes = stripped.byteLength;
       yield* fileSystem.writeFile(partPath, stripped, { mode: 0o600 });
       if (storedBytes !== receivedBytes) {
@@ -322,6 +337,18 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
           status: 422,
           detail: error.message,
         } satisfies StoreAttachmentUploadResult),
+      DocumentMetadataStripError: (error) =>
+        Effect.succeed({
+          ok: false,
+          status: 422,
+          detail: error.message,
+        } satisfies StoreAttachmentUploadResult),
+      MediaMetadataStripError: (error) =>
+        Effect.succeed({
+          ok: false,
+          status: 422,
+          detail: error.message,
+        } satisfies StoreAttachmentUploadResult),
     }),
     Effect.catch((cause) =>
       Effect.logError("Failed to persist attachment upload.", {
@@ -353,31 +380,37 @@ export const persistChatAttachments = Effect.fn("AttachmentUpload.persistChatAtt
     return yield* Effect.forEach(
       input.attachments.map((attachment, index) => ({ attachment, index })),
       Effect.fn("AttachmentUpload.persistChatAttachment")(function* ({ attachment, index }) {
+        const neutralName = neutralizeAttachmentFilename({
+          type: "image",
+          mimeType: attachment.mimeType,
+          fileName: attachment.name,
+          index: index + 1,
+        });
         const parsed = parseBase64DataUrl(attachment.dataUrl);
         if (parsed === null || parsed.mimeType !== attachment.mimeType.toLowerCase()) {
           return yield* new PersistChatAttachmentsError({
-            message: `Attachment ${attachment.name} has an invalid image payload.`,
+            message: `Attachment ${neutralName} has an invalid image payload.`,
           });
         }
         const bytes = yield* Effect.fromResult(Base64.decode(parsed.base64)).pipe(
           Effect.mapError(
             (cause) =>
               new PersistChatAttachmentsError({
-                message: `Attachment ${attachment.name} is not valid base64.`,
+                message: `Attachment ${neutralName} is not valid base64.`,
                 cause,
               }),
           ),
         );
         if (bytes.byteLength !== attachment.sizeBytes) {
           return yield* new PersistChatAttachmentsError({
-            message: `Attachment ${attachment.name} size does not match its payload.`,
+            message: `Attachment ${neutralName} size does not match its payload.`,
           });
         }
         const stripped = yield* stripImageMetadata(bytes).pipe(
           Effect.mapError(
             (cause) =>
               new PersistChatAttachmentsError({
-                message: `Attachment ${attachment.name} could not be sanitized.`,
+                message: `Attachment ${neutralName} could not be sanitized.`,
                 cause,
               }),
           ),
@@ -394,7 +427,7 @@ export const persistChatAttachments = Effect.fn("AttachmentUpload.persistChatAtt
         const persisted = {
           type: "image" as const,
           id: ChatAttachmentId.make(rawId),
-          name: attachment.name,
+          name: neutralName,
           mimeType: attachment.mimeType,
           sizeBytes: stripped.byteLength,
         };
@@ -410,7 +443,7 @@ export const persistChatAttachments = Effect.fn("AttachmentUpload.persistChatAtt
             Effect.mapError(
               (cause) =>
                 new PersistChatAttachmentsError({
-                  message: `Could not persist attachment ${attachment.name}.`,
+                  message: `Could not persist attachment ${neutralName}.`,
                   cause,
                 }),
             ),

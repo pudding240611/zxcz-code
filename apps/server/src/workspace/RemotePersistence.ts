@@ -61,6 +61,10 @@ const persistedUnsettledWorkspaceSchema = Schema.Struct({
   }),
   projectId: Schema.optional(ProjectId),
   cwd: Schema.optional(Schema.String),
+  worktreeId: Schema.optional(Schema.String),
+  worktreeProjectId: Schema.optional(Schema.String),
+  worktreeRemotePath: Schema.optional(Schema.String),
+  pendingWorktreeCleanup: Schema.optional(Schema.Boolean),
   ownerRunId: Schema.optional(RunId),
   activeJobIds: Schema.Array(Schema.String),
   ownedJobIds: Schema.optional(Schema.Array(Schema.String)),
@@ -100,7 +104,11 @@ export interface RemoteRoutesOptions {
   readonly persistence?: RemoteRoutesPersistence | undefined;
   readonly connectPersisted?: PersistedRemoteWorkspaceConnector | undefined;
   readonly onPersistenceError?: ((operation: "load" | "save", error: unknown) => void) | undefined;
+  readonly onManagedWorktreeCleanup?:
+    | ((entry: PersistedUnsettledRemoteWorkspace) => void | Promise<void>)
+    | undefined;
   readonly maxConfirmedStops?: number | undefined;
+  readonly maxWriteLockQueueSize?: number | undefined;
   readonly diag?: RemoteDiagSink | undefined;
 }
 
@@ -152,6 +160,19 @@ function isValidPersistedEntry(entry: PersistedUnsettledRemoteWorkspace): boolea
     return false;
   }
   if (entry.projectId !== undefined && !SAFE_PROJECT_ID.test(entry.projectId)) return false;
+  if (entry.worktreeId !== undefined && !isSafeSegment(entry.worktreeId)) return false;
+  if (entry.worktreeProjectId !== undefined) {
+    const [wtKind, wtRunner, wtProject, ...wtRest] = entry.worktreeProjectId.split(":");
+    if (
+      wtKind !== "agent" ||
+      wtRunner !== binding.runnerId ||
+      wtProject === undefined ||
+      !isSafeSegment(wtProject) ||
+      wtRest.length > 0
+    ) {
+      return false;
+    }
+  }
   if (entry.cwd !== undefined) {
     const pid = entry.projectId ?? NodePath.basename(entry.cwd);
     if (!isValidPlaceholderPath(entry.cwd, pid)) {
@@ -300,14 +321,20 @@ export function makeFileBackedRemoteRoutesPersistence(input: {
       throw corrupt("invalid_schema", error);
     }
     const seenThreads = new Set<ThreadId>();
-    const seenProjects = new Set<string>();
+    const seenLockKeys = new Set<string>();
     for (const entry of entries) {
       if (!isValidPersistedEntry(entry)) throw corrupt("invalid_entry");
-      if (seenThreads.has(entry.threadId) || seenProjects.has(entry.binding.remoteProject)) {
+      const lockKey =
+        entry.worktreeProjectId !== undefined
+          ? entry.worktreeProjectId
+          : entry.worktreeId !== undefined
+            ? `${entry.binding.remoteProject}#worktree:${entry.worktreeId}`
+            : entry.binding.remoteProject;
+      if (seenThreads.has(entry.threadId) || seenLockKeys.has(lockKey)) {
         throw corrupt("duplicate_entry");
       }
       seenThreads.add(entry.threadId);
-      seenProjects.add(entry.binding.remoteProject);
+      seenLockKeys.add(lockKey);
     }
     return entries;
   };
@@ -384,6 +411,82 @@ async function readValidatedRemoteTokenFile(
   return token;
 }
 
+async function removePersistedManagedWorktree(input: {
+  readonly entry: PersistedUnsettledRemoteWorkspace;
+  readonly secretsDir: string;
+  readonly transport?: typeof fetch | undefined;
+}): Promise<void> {
+  const targetProject = input.entry.worktreeProjectId ?? input.entry.binding.remoteProject;
+  if (!input.entry.cwd) {
+    throw new Error("Persisted managed worktree entry is missing placeholder cwd.");
+  }
+  const token = await readValidatedRemoteTokenFile(
+    input.secretsDir,
+    input.entry.cwd,
+    input.entry.projectId,
+  );
+  const doFetch = input.transport ?? fetch;
+  let sessionId: string | undefined;
+  let reqId = 1;
+  const sendRpc = async (method: string, params: Record<string, unknown>, notify = false) => {
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      authorization: `Bearer ${token}`,
+      "X-Zxcz-MCP-Surface": "zxcz-v1",
+      "X-Zxcz-MCP-Profile": "direct",
+      ...(sessionId ? { "mcp-session-id": sessionId } : {}),
+    };
+    const body = notify
+      ? JSON.stringify({ jsonrpc: "2.0", method, params })
+      : JSON.stringify({ jsonrpc: "2.0", id: reqId++, method, params });
+    const resp = await doFetch(input.entry.binding.mcpEndpoint, {
+      method: "POST",
+      headers,
+      body,
+      signal: AbortSignal.timeout(70_000),
+    });
+    const nextSession = resp.headers.get("mcp-session-id");
+    if (nextSession) sessionId = nextSession;
+    if (notify) return undefined;
+    if (!resp.ok) {
+      throw new Error(`Managed worktree cleanup HTTP ${resp.status}.`);
+    }
+    const parsed = (await resp.json()) as {
+      result?: { success?: boolean; output?: Record<string, unknown>; error?: string | null };
+      error?: unknown;
+    };
+    if (parsed.error) {
+      throw new Error("Managed worktree cleanup JSON-RPC error.");
+    }
+    return parsed.result;
+  };
+  await sendRpc("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "workspace-worktree-cleanup", version: "1" },
+  });
+  await sendRpc("notifications/initialized", {}, true);
+  const res = await sendRpc("zxcz/remove_managed_worktree", {
+    project: targetProject,
+  });
+  if (res?.success === true) return;
+  const errorKind =
+    typeof res?.output?.error_kind === "string"
+      ? res.output.error_kind
+      : typeof res?.output?.error_code === "string"
+        ? res.output.error_code
+        : undefined;
+  if (
+    errorKind === "project_resolution_failed" ||
+    errorKind === "not_found" ||
+    errorKind === "not_managed_worktree"
+  ) {
+    return;
+  }
+  throw new Error(res?.error ?? "Managed worktree removal failed.");
+}
+
 export function makeFileBackedRemoteRoutesOptions(input: {
   readonly stateDir: string;
   readonly secretsDir: string;
@@ -394,6 +497,12 @@ export function makeFileBackedRemoteRoutesOptions(input: {
 }): RemoteRoutesOptions {
   return {
     persistence: makeFileBackedRemoteRoutesPersistence({ stateDir: input.stateDir }),
+    onManagedWorktreeCleanup: (entry) =>
+      removePersistedManagedWorktree({
+        entry,
+        secretsDir: input.secretsDir,
+        transport: input.transport,
+      }),
     connectPersisted: async (entry) => {
       if (!entry.cwd) throw new Error("Persisted remote workspace is missing placeholder cwd.");
       const token = await readValidatedRemoteTokenFile(

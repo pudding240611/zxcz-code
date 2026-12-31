@@ -5,8 +5,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { CodexSettings } from "@t3tools/contracts";
+import { CodexSettings, ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
+import { defaultProviderContinuationIdentity } from "@t3tools/provider-core/server/driver";
+import { decideProviderSessionTransition } from "../../orchestration-v2/ProviderSessionTransitionPolicy.ts";
+import { makeClaudeContinuationGroupKey } from "./ClaudeHome.ts";
 import {
+  codexContinuationIdentity,
   CodexShadowHomeEntryConflictError,
   CodexShadowHomePathConflictError,
   materializeCodexShadowHome,
@@ -41,27 +45,302 @@ const writeTextFile = Effect.fn("CodexHomeLayout.test.writeTextFile")(function* 
 
 it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
   describe("resolveCodexHomeLayout", () => {
-    it.effect("uses the shared home for continuation and the shadow home for runtime", () =>
-      Effect.gen(function* () {
-        const path = yield* Path.Path;
-        const sharedHome = yield* makeTempDir("t3code-codex-shared-");
-        const shadowRoot = yield* makeTempDir("t3code-codex-shadow-root-");
-        const shadowHome = path.join(shadowRoot, "shadow");
+    it.effect(
+      "isolates shadow-home continuationKey from the shared home and sibling accounts",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const sharedHome = yield* makeTempDir("t3code-codex-shared-");
+          const shadowRoot = yield* makeTempDir("t3code-codex-shadow-root-");
+          const shadowHomeA = path.join(shadowRoot, "shadow-a");
+          const shadowHomeB = path.join(shadowRoot, "shadow-b");
 
-        const layout = yield* resolveCodexHomeLayout(
-          decodeCodexSettings({
+          const directLayout = yield* resolveCodexHomeLayout(
+            decodeCodexSettings({ homePath: sharedHome }),
+          );
+          const layoutA = yield* resolveCodexHomeLayout(
+            decodeCodexSettings({
+              homePath: sharedHome,
+              shadowHomePath: shadowHomeA,
+            }),
+          );
+          const layoutB = yield* resolveCodexHomeLayout(
+            decodeCodexSettings({
+              homePath: sharedHome,
+              shadowHomePath: shadowHomeB,
+            }),
+          );
+
+          expect(layoutA).toMatchObject({
+            mode: "authOverlay",
+            sharedHomePath: sharedHome,
+            effectiveHomePath: shadowHomeA,
+            continuationKey: `codex:shadow:${shadowHomeA}`,
+          });
+          expect(layoutB).toMatchObject({
+            mode: "authOverlay",
+            sharedHomePath: sharedHome,
+            effectiveHomePath: shadowHomeB,
+            continuationKey: `codex:shadow:${shadowHomeB}`,
+          });
+          expect(layoutA.continuationKey).not.toBe(layoutB.continuationKey);
+          expect(layoutA.continuationKey).not.toBe(directLayout.continuationKey);
+        }),
+    );
+
+    it.effect(
+      "forces create_with_handoff on cross-account switches across Codex authOverlay, Claude, and Antigravity",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const sharedHome = yield* makeTempDir("t3code-codex-shared-");
+          const shadowRoot = yield* makeTempDir("t3code-codex-shadow-root-");
+          const codexA = codexContinuationIdentity(
+            yield* resolveCodexHomeLayout(
+              decodeCodexSettings({
+                homePath: sharedHome,
+                shadowHomePath: path.join(shadowRoot, "acct-a"),
+              }),
+            ),
+          );
+          const codexB = codexContinuationIdentity(
+            yield* resolveCodexHomeLayout(
+              decodeCodexSettings({
+                homePath: sharedHome,
+                shadowHomePath: path.join(shadowRoot, "acct-b"),
+              }),
+            ),
+          );
+          const claudeHomeA = yield* makeTempDir("t3code-claude-a-");
+          const claudeHomeB = yield* makeTempDir("t3code-claude-b-");
+          const claudeA = {
+            driverKind: ProviderDriverKind.make("claudeAgent"),
+            continuationKey: yield* makeClaudeContinuationGroupKey({ homePath: claudeHomeA }),
+          };
+          const claudeB = {
+            driverKind: ProviderDriverKind.make("claudeAgent"),
+            continuationKey: yield* makeClaudeContinuationGroupKey({ homePath: claudeHomeB }),
+          };
+          const agyA = defaultProviderContinuationIdentity({
+            driverKind: ProviderDriverKind.make("antigravity"),
+            instanceId: ProviderInstanceId.make("antigravity"),
+          });
+          const agyB = defaultProviderContinuationIdentity({
+            driverKind: ProviderDriverKind.make("antigravity"),
+            instanceId: ProviderInstanceId.make("antigravity_a2"),
+          });
+
+          for (const [driver, fromId, toId, fromIdentity, toIdentity, model] of [
+            [ProviderDriverKind.make("codex"), "codex-a", "codex-b", codexA, codexB, "gpt-6.2-sol"],
+            [
+              ProviderDriverKind.make("claudeAgent"),
+              "claude-a",
+              "claude-b",
+              claudeA,
+              claudeB,
+              "claude-opus-5-5",
+            ],
+            [
+              ProviderDriverKind.make("antigravity"),
+              "antigravity",
+              "antigravity_a2",
+              agyA,
+              agyB,
+              "gemini-4-neon",
+            ],
+          ] as const) {
+            const transition = decideProviderSessionTransition({
+              current: {
+                driver,
+                continuationIdentity: fromIdentity,
+                modelSelection: { instanceId: ProviderInstanceId.make(fromId), model },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                workspace: "/repo",
+              },
+              target: {
+                available: true,
+                driver,
+                continuationIdentity: toIdentity,
+                modelSelection: { instanceId: ProviderInstanceId.make(toId), model },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                workspace: "/repo",
+              },
+            });
+            expect(transition).toEqual({ type: "create_with_handoff" });
+          }
+        }),
+    );
+
+    it.effect(
+      "keeps continuationKey stable across token refreshes for the same account but changes it when another account logs in",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const sharedHome = yield* makeTempDir("t3code-codex-shared-");
+          const shadowHome = yield* makeTempDir("t3code-codex-shadow-relogin-");
+          const authPath = path.join(shadowHome, "auth.json");
+          const settings = decodeCodexSettings({
             homePath: sharedHome,
             shadowHomePath: shadowHome,
-          }),
-        );
+          });
 
-        expect(layout).toMatchObject({
-          mode: "authOverlay",
-          sharedHomePath: sharedHome,
-          effectiveHomePath: shadowHome,
-          continuationKey: `codex:home:${sharedHome}`,
-        });
-      }),
+          yield* writeTextFile(
+            authPath,
+            JSON.stringify({
+              tokens: {
+                account_id: "acct_alpha_001",
+                access_token: "access-token-v1",
+                refresh_token: "refresh-token-v1",
+              },
+            }),
+          );
+          const layoutBeforeRefresh = yield* resolveCodexHomeLayout(settings);
+          expect(layoutBeforeRefresh.continuationKey).toMatch(
+            new RegExp(
+              `^codex:shadow:${shadowHome.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}:acct:[0-9a-f]{16}$`,
+            ),
+          );
+
+          // Same account after OAuth token rotation must keep the exact same continuationKey.
+          yield* writeTextFile(
+            authPath,
+            JSON.stringify({
+              tokens: {
+                account_id: "acct_alpha_001",
+                access_token: "access-token-v2-rotated",
+                refresh_token: "refresh-token-v2-rotated",
+              },
+            }),
+          );
+          const layoutAfterRefresh = yield* resolveCodexHomeLayout(settings);
+          expect(layoutAfterRefresh.continuationKey).toBe(layoutBeforeRefresh.continuationKey);
+
+          // Logging into a different account in the same shadow directory must change continuationKey and force handoff.
+          yield* writeTextFile(
+            authPath,
+            JSON.stringify({
+              tokens: {
+                account_id: "acct_beta_002",
+                access_token: "access-token-beta",
+                refresh_token: "refresh-token-beta",
+              },
+            }),
+          );
+          const layoutOtherAccount = yield* resolveCodexHomeLayout(settings);
+          expect(layoutOtherAccount.continuationKey).not.toBe(layoutBeforeRefresh.continuationKey);
+
+          const transition = decideProviderSessionTransition({
+            current: {
+              driver: ProviderDriverKind.make("codex"),
+              continuationIdentity: codexContinuationIdentity(layoutBeforeRefresh),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex-shadow"),
+                model: "gpt-6.2-sol",
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              workspace: "/repo",
+            },
+            target: {
+              available: true,
+              driver: ProviderDriverKind.make("codex"),
+              continuationIdentity: codexContinuationIdentity(layoutOtherAccount),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex-shadow"),
+                model: "gpt-6.2-sol",
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              workspace: "/repo",
+            },
+          });
+          expect(transition).toEqual({ type: "create_with_handoff" });
+        }),
+    );
+
+    it.effect(
+      "changes continuationKey when switching JWT user identity within the same Team/Enterprise account_id",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const sharedHome = yield* makeTempDir("t3code-codex-shared-");
+          const shadowHome = yield* makeTempDir("t3code-codex-shadow-team-");
+          const authPath = path.join(shadowHome, "auth.json");
+          const settings = decodeCodexSettings({
+            homePath: sharedHome,
+            shadowHomePath: shadowHome,
+          });
+          const makeJwt = (payload: Record<string, unknown>) =>
+            `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload), "utf8").toString("base64url")}.sig`;
+
+          yield* writeTextFile(
+            authPath,
+            JSON.stringify({
+              tokens: {
+                account_id: "org_shared_workspace",
+                id_token: makeJwt({ sub: "user_alice", email: "alice@example.com" }),
+                access_token: "tok-alice-1",
+              },
+            }),
+          );
+          const aliceV1 = yield* resolveCodexHomeLayout(settings);
+
+          // Same workspace + same user with rotated token -> identical continuationKey.
+          yield* writeTextFile(
+            authPath,
+            JSON.stringify({
+              tokens: {
+                account_id: "org_shared_workspace",
+                id_token: makeJwt({ sub: "user_alice", email: "alice@example.com" }),
+                access_token: "tok-alice-2-rotated",
+              },
+            }),
+          );
+          const aliceV2 = yield* resolveCodexHomeLayout(settings);
+          expect(aliceV2.continuationKey).toBe(aliceV1.continuationKey);
+
+          // Same workspace account_id + different member (bob) -> different continuationKey -> create_with_handoff.
+          yield* writeTextFile(
+            authPath,
+            JSON.stringify({
+              tokens: {
+                account_id: "org_shared_workspace",
+                id_token: makeJwt({ sub: "user_bob", email: "bob@example.com" }),
+                access_token: "tok-bob-1",
+              },
+            }),
+          );
+          const bob = yield* resolveCodexHomeLayout(settings);
+          expect(bob.continuationKey).not.toBe(aliceV1.continuationKey);
+          const transition = decideProviderSessionTransition({
+            current: {
+              driver: ProviderDriverKind.make("codex"),
+              continuationIdentity: codexContinuationIdentity(aliceV1),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex-team"),
+                model: "gpt-6.2-sol",
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              workspace: "/repo",
+            },
+            target: {
+              available: true,
+              driver: ProviderDriverKind.make("codex"),
+              continuationIdentity: codexContinuationIdentity(bob),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex-team"),
+                model: "gpt-6.2-sol",
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              workspace: "/repo",
+            },
+          });
+          expect(transition).toEqual({ type: "create_with_handoff" });
+        }),
     );
   });
 
@@ -131,6 +410,11 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
             path.join(shadowHome, "models_cache.json"),
           );
 
+          const sharedId = path.join(sharedHome, "installation_id");
+          const shadowId = path.join(shadowHome, "installation_id");
+          yield* writeTextFile(sharedId, "fixture-shared");
+          yield* fileSystem.symlink(sharedId, shadowId);
+
           const layout = yield* resolveCodexHomeLayout(
             decodeCodexSettings({
               homePath: sharedHome,
@@ -139,6 +423,12 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           );
 
           yield* materializeCodexShadowHome(layout);
+
+          expect(yield* fileSystem.exists(shadowId)).toBe(false);
+          yield* writeTextFile(shadowId, "fixture-private");
+          yield* materializeCodexShadowHome(layout);
+          expect(yield* fileSystem.readFileString(shadowId)).toBe("fixture-private");
+          expect(yield* fileSystem.readFileString(sharedId)).toBe("fixture-shared");
 
           const sessionsTarget = yield* fileSystem.readLink(path.join(shadowHome, "sessions"));
           const configTarget = yield* fileSystem.readLink(path.join(shadowHome, "config.toml"));

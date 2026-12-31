@@ -179,7 +179,7 @@ it("releases the response body when a read-only runner is unavailable", async ()
   try {
     await expect(
       proxy.handle({ method: "tools/call", params: { name: "get_git_status", arguments: {} } }),
-    ).rejects.toThrow("Remote workspace request denied or unavailable.");
+    ).rejects.toThrow("Sandboxed workspace request denied or unavailable.");
     expect(released).toBe(1);
     expect(reads).toBe(2);
   } finally {
@@ -363,11 +363,15 @@ it("parses SSE events per-event matching id across progress, empty events, split
     },
     { requestTimeoutMs: 500, toolTimeoutMs: 500, executeTimeoutMs: 1_000 },
   );
-  const res = await proxy.handle({
+  const res = (await proxy.handle({
     method: "tools/call",
     params: { name: "run_shell", arguments: { command: "echo hi" } },
-  });
-  expect(res).toEqual({ content: [{ type: "text", text: "done" }] });
+  })) as { content: Array<{ type: string; text: string }> };
+  expect(res.content).toHaveLength(1);
+  expect(res.content[0]?.type).toBe("text");
+  expect(res.content[0]?.text).toMatch(
+    /^<zxcz_untrusted_data tool="run_shell" nonce="[0-9a-f]{16}">done<\/zxcz_untrusted_data>$/,
+  );
 
   // Hung SSE stream times out cleanly.
   await expect(
@@ -3465,7 +3469,11 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
     expect(mixedErrText).not.toContain("c_sec10");
     expect(mixedErrText).not.toContain("line_sec11");
     const numericCredText = res.content[3]!.text;
-    expect(JSON.parse(numericCredText)).toEqual({
+    const numericCredMatch = numericCredText.match(
+      /^<zxcz_untrusted_data tool="get_git_status" nonce="[0-9a-f]{16}">([\s\S]*)<\/zxcz_untrusted_data>$/,
+    );
+    expect(numericCredMatch).not.toBeNull();
+    expect(JSON.parse(numericCredMatch![1]!)).toEqual({
       token: "⟦redacted⟧",
       nested: { password: "⟦redacted⟧" },
     });
@@ -3565,7 +3573,11 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
       method: "tools/call",
       params: { name: "read_files", arguments: { paths: ["fixture.json"] } },
     })) as { content: Array<{ text: string }> };
-    const maskedBizJson = readRes.content[0]!.text;
+    const maskedBizJsonMatch = readRes.content[0]!.text.match(
+      /^<zxcz_untrusted_data tool="read_files" nonce="[0-9a-f]{16}">([\s\S]*)<\/zxcz_untrusted_data>$/,
+    );
+    expect(maskedBizJsonMatch).not.toBeNull();
+    const maskedBizJson = maskedBizJsonMatch![1]!;
     expect(maskedBizJson).toContain('"token":"keep_business_token"');
     expect(maskedBizJson).not.toContain("/Users/fixture-user");
     expect(maskedBizJson).toMatch(/__WS_[0-9a-f]{36}__/);

@@ -359,6 +359,70 @@ interface TimelineEndState {
 // Streaming can briefly unset isAtEnd; re-arm near the content bottom.
 const TIMELINE_FOLLOW_REARM_THRESHOLD_PX = 40;
 
+export const LONG_WORK_GROUP_COLLAPSE_ENTRY_COUNT = 8;
+export const LONG_WORK_GROUP_COLLAPSE_OUTPUT_CHARS = 4_000;
+
+export function isLongWorkGroup(entries: ReadonlyArray<WorkLogEntry>): boolean {
+  if (entries.length >= LONG_WORK_GROUP_COLLAPSE_ENTRY_COUNT) {
+    return true;
+  }
+  let outputChars = 0;
+  for (const entry of entries) {
+    outputChars += entry.detail?.length ?? 0;
+    outputChars += entry.command?.length ?? 0;
+    if (outputChars >= LONG_WORK_GROUP_COLLAPSE_OUTPUT_CHARS) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Keep long output groups collapsed by default unless explicitly expanded during
+ * the current visit, preventing large layout jumps while streaming.
+ */
+export function resolveWorkGroupExpanded(input: {
+  readonly groupId: string;
+  readonly entries: ReadonlyArray<WorkLogEntry>;
+  readonly expandedWorkGroupIds?: ReadonlySet<string> | undefined;
+}): boolean {
+  if (input.expandedWorkGroupIds?.has(input.groupId) === true) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * When a provider re-emits an approval request with the same requestId within a
+ * turn, drop superseded earlier entries for that (runId, requestId) so stale
+ * completed approval cards do not linger alongside the active request.
+ */
+export function dedupeSupersededApprovalEntries(
+  entries: ReadonlyArray<TimelineEntry>,
+): ReadonlyArray<TimelineEntry> {
+  const latestIndexByKey = new Map<string, number>();
+  let hasDuplicate = false;
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    if (entry?.kind !== "work") continue;
+    const item = entry.entry.projectedItem?.item;
+    if (item?.type !== "approval_request") continue;
+    const key = `${entry.entry.runId ?? ""}\u0000${item.requestId}`;
+    if (latestIndexByKey.has(key)) {
+      hasDuplicate = true;
+    }
+    latestIndexByKey.set(key, index);
+  }
+  if (!hasDuplicate) return entries;
+  return entries.filter((entry, index) => {
+    if (entry.kind !== "work") return true;
+    const item = entry.entry.projectedItem?.item;
+    if (item?.type !== "approval_request") return true;
+    const key = `${entry.entry.runId ?? ""}\u0000${item.requestId}`;
+    return latestIndexByKey.get(key) === index;
+  });
+}
+
 export function resolveTimelineIsAtEnd(state: TimelineEndState | undefined): boolean | undefined {
   if (!state) {
     return undefined;
@@ -369,6 +433,18 @@ export function resolveTimelineIsAtEnd(state: TimelineEndState | undefined): boo
   }
   // LegendList double-subtracts the composer inset, so its isAtEnd is only a fallback.
   return contentLength - scroll - scrollLength <= TIMELINE_FOLLOW_REARM_THRESHOLD_PX;
+}
+
+/**
+ * Decide whether a `composerTimelineInset` delta should trigger a follow scroll.
+ * Ignores sub-pixel / 1px jitter and never pulls the user back when follow is off.
+ */
+export function shouldScrollForComposerInsetGrowth(input: {
+  readonly previousInset: number;
+  readonly nextInset: number;
+  readonly isFollowing: boolean;
+}): boolean {
+  return input.isFollowing && input.nextInset - input.previousInset > 1;
 }
 
 export function resolveTimelineMinimapHeightStyle(itemCount: number): string {
@@ -1653,7 +1729,7 @@ export function deriveMessagesTimelineRows(
   },
   resolve: MessageResolver = m,
 ): MessagesTimelineRow[] {
-  const timelineEntries = timelineRowEntries(input);
+  const timelineEntries = dedupeSupersededApprovalEntries(timelineRowEntries(input));
   const embeddedResultRunIds = new Set<RunId>();
   for (const entry of timelineEntries) {
     if ((entry.kind === "html-render" || entry.kind === "mcp-app") && entry.runId !== null) {
@@ -1814,6 +1890,7 @@ export function deriveMessagesTimelineRows(
     activeWorkAnchor && latestVisibleToolEntry && !latestToolFailed
       ? (() => {
           const groupId = workGroupId(activeWorkAnchor.id);
+          const groupedEntries = visibleActiveToolEntries.map((entry) => entry.entry);
           return {
             kind: "work-live" as const,
             id: latestToolKeepsActivityLive
@@ -1821,9 +1898,13 @@ export function deriveMessagesTimelineRows(
               : `work-live:${activeWorkAnchor.id}`,
             createdAt: activeWorkAnchor.createdAt,
             entry: (latestRunningToolEntry ?? latestVisibleToolEntry).entry,
-            groupedEntries: visibleActiveToolEntries.map((entry) => entry.entry),
+            groupedEntries,
             groupId,
-            expanded: input.expandedWorkGroupIds?.has(groupId) ?? false,
+            expanded: resolveWorkGroupExpanded({
+              groupId,
+              entries: groupedEntries,
+              expandedWorkGroupIds: input.expandedWorkGroupIds,
+            }),
             active: latestToolKeepsActivityLive,
             ...(latestThoughtEntry ? { thought: latestThoughtEntry.entry } : {}),
           };
@@ -2131,7 +2212,11 @@ export function deriveMessagesTimelineRows(
         const activeInProgressToolEntries = visibleGroupedEntries.filter(workEntryIsInActiveRun);
         if (activeInProgressToolEntries.length > 0) {
           const groupId = workGroupId(timelineEntry.id);
-          const expanded = input.expandedWorkGroupIds?.has(groupId) ?? false;
+          const expanded = resolveWorkGroupExpanded({
+            groupId,
+            entries: visibleGroupedEntries,
+            expandedWorkGroupIds: input.expandedWorkGroupIds,
+          });
           const latestActiveToolEntry = activeInProgressToolEntries.at(-1)!;
           nextRows.push({
             kind: "work-live",
@@ -2167,7 +2252,11 @@ export function deriveMessagesTimelineRows(
           });
         } else {
           const groupId = workGroupId(timelineEntry.id);
-          const expanded = input.expandedWorkGroupIds?.has(groupId) ?? false;
+          const expanded = resolveWorkGroupExpanded({
+            groupId,
+            entries: visibleGroupedEntries,
+            expandedWorkGroupIds: input.expandedWorkGroupIds,
+          });
           const summaryKind = toolGroupSummaryKind(visibleGroupedEntries);
           const primarySourceEntry = visibleGroupedEntries.find(
             (entry) => entry.toolSource !== undefined,
@@ -2414,8 +2503,12 @@ export function deriveMessagesTimelineRows(
     const failedGroupAnchor = latestToolFailed ? activeWorkAnchor : undefined;
     if (failedGroupAnchor) {
       const groupId = workGroupId(failedGroupAnchor.id);
-      const expanded = input.expandedWorkGroupIds?.has(groupId) ?? false;
       const groupedEntries = visibleActiveToolEntries.map((entry) => entry.entry);
+      const expanded = resolveWorkGroupExpanded({
+        groupId,
+        entries: groupedEntries,
+        expandedWorkGroupIds: input.expandedWorkGroupIds,
+      });
       nextRows.push({
         kind: "thinking",
         id: LIVE_ACTIVITY_ROW_ID,

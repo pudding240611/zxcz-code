@@ -1701,7 +1701,7 @@ export class Launcher {
       }
       if (requestedVersion !== undefined && selected.quarantine?.[requestedVersion] !== undefined) {
         throw new Error(
-          `t3@${requestedVersion} is quarantined. Use t3 update --clear-quarantine to retry it.`,
+          `zxcz@${requestedVersion} is quarantined. Use zxcz update --clear-quarantine to retry it.`,
         );
       }
       await this.#writeSelection(
@@ -1923,7 +1923,7 @@ export class Launcher {
     )
       return;
     if (!(await runtimeExists(this.#baseDir, version))) {
-      throw new Error(`Selected t3@${version} runtime is missing or incomplete.`);
+      throw new Error(`Selected zxcz@${version} runtime is missing or incomplete.`);
     }
     if (this.#stopping) return;
     const paths = runtimePaths(this.#baseDir, version);
@@ -2574,7 +2574,7 @@ export class Launcher {
       }
     } catch (error) {
       process.stderr.write(
-        `[service-launcher] Could not point ${unit.path} at t3@${version}: ${error instanceof Error ? error.message : String(error)}\n`,
+        `[service-launcher] Could not point ${unit.path} at zxcz@${version}: ${error instanceof Error ? error.message : String(error)}\n`,
       );
     }
   }
@@ -2796,10 +2796,22 @@ export interface LauncherOptions {
   readonly serviceUnit?: string | undefined;
 }
 
+const nonBlankEnv = (value: string | undefined): string | undefined =>
+  value !== undefined && value.trim() !== "" ? value : undefined;
+
+/**
+ * Resolve the service launcher's baseDir from explicit flag, `ZXCZ_HOME`, or legacy `T3CODE_HOME`.
+ * Never falls back to `~/.t3` on disk when no env var is provided.
+ */
+export function resolveLauncherBaseDir(
+  options: Pick<LauncherOptions, "baseDir">,
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  return nonBlankEnv(options.baseDir) ?? readZxczEnv(env, "HOME") ?? nonBlankEnv(env.T3CODE_HOME);
+}
+
 export async function main(options: LauncherOptions = {}): Promise<void> {
-  const nonBlank = (value: string | undefined) =>
-    value !== undefined && value.trim() !== "" ? value : undefined;
-  const baseDir = nonBlank(options.baseDir) ?? readZxczEnv(process.env, "HOME");
+  const baseDir = resolveLauncherBaseDir(options, process.env);
   if (baseDir === undefined) {
     throw new Error("ZXCZ_HOME is required by the zxcz Code service launcher.");
   }

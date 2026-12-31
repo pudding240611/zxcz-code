@@ -353,6 +353,11 @@ impl RpcConnection {
             .into_client_request()
             .map_err(|e| ProtoError::Transport(e.to_string()))?;
 
+        req.headers_mut().insert(
+            HeaderName::from_static("user-agent"),
+            HeaderValue::from_static("zxcz-client"),
+        );
+
         for (k, v) in &cfg.extra_headers {
             let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|e| ProtoError::Transport(e.to_string()))?;
@@ -1070,6 +1075,31 @@ mod tests {
         assert_eq!(raw.get(), r#"{"echo":"raw-ok"}"#);
         assert!(conn.call_raw_json("test.bad", "{invalid").await.is_err());
         drop(conn);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_handshake_omits_accept_language_and_locale_headers() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(req.starts_with("get /ws http/1.1"));
+            assert!(
+                req.contains("user-agent: zxcz-client"),
+                "expected neutral User-Agent header: {req}"
+            );
+            assert!(!req.contains("accept-language:"), "unexpected Accept-Language header: {req}");
+            assert!(!req.contains("x-timezone:"), "unexpected timezone header: {req}");
+            assert!(!req.contains("x-locale:"), "unexpected locale header: {req}");
+        });
+
+        let _ = RpcConnection::connect(ConnectConfig::new(format!("ws://{addr}/ws"))).await;
         server.await.unwrap();
     }
 }

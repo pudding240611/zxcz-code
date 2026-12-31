@@ -145,6 +145,9 @@ import Migration0131 from "./Migrations/131_EnvironmentProfileMemoryScope.ts";
 import Migration0132 from "./Migrations/132_EffectOutboxLeaseExpiryIndex.ts";
 import Migration0133 from "./Migrations/133_DeletedThreadIndex.ts";
 import Migration0134 from "./Migrations/134_ProjectionBackgroundQueryIndexes.ts";
+import Migration0135 from "./Migrations/135_QuotaAccountHealth.ts";
+import Migration0136 from "./Migrations/136_StallEpisodes.ts";
+import Migration0137 from "./Migrations/137_NeedsYouIndex.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -282,6 +285,9 @@ const migrationEntries = [
   [132, "EffectOutboxLeaseExpiryIndex", Migration0132],
   [133, "DeletedThreadIndex", Migration0133],
   [134, "ProjectionBackgroundQueryIndexes", Migration0134],
+  [135, "QuotaAccountHealth", Migration0135],
+  [136, "StallEpisodes", Migration0136],
+  [137, "NeedsYouIndex", Migration0137],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

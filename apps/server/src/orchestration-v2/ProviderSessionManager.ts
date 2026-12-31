@@ -5,6 +5,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
   isOrchestrationV2WorkActive,
+  isProviderNativeSubagentThread,
   ModelSelection,
   type OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
@@ -58,6 +59,7 @@ import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerConfig from "../config.ts";
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
+import { sanitizeRemoteProfileConfig } from "../workspace/RemoteProfileSkills.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -347,14 +349,25 @@ function profileMcpKeyForPolicy(
   runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined,
   remoteWorkspace: boolean,
 ): string {
-  if (remoteWorkspace || runtimePolicy?.remoteWorkspace === true) return "";
-  const servers = runtimePolicy?.profileConfig?.mcpServers;
-  if (servers === undefined || servers.length === 0) return "";
-  return JSON.stringify(
-    servers
-      .map((server) => [server.slug, server.url] as const)
-      .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-  );
+  const isRemote = remoteWorkspace || runtimePolicy?.remoteWorkspace === true;
+  const effective = isRemote
+    ? sanitizeRemoteProfileConfig(runtimePolicy?.profileConfig)
+    : runtimePolicy?.profileConfig;
+  if (effective === undefined) return "";
+  const sortedSkills = effective.skills.map((skill) => skill.skillPath).toSorted();
+  const sortedMcpServers = isRemote
+    ? []
+    : effective.mcpServers
+        .map((server) => [server.slug, server.url] as const)
+        .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return JSON.stringify({
+    remote: isRemote,
+    profile: effective.profile,
+    personalInstructions: effective.personalInstructions ?? "",
+    skillsDir: effective.skillsDir ?? "",
+    skills: sortedSkills,
+    mcpServers: sortedMcpServers,
+  });
 }
 
 interface LiveSessionEntry {
@@ -1133,6 +1146,9 @@ export const layerWithOptions = (
           );
 
           if (releasedRequests.length === 0) continue;
+          const threadOpt = yield* projectionStore.getThread(threadId).pipe(Effect.option);
+          const isNativeSubagent =
+            Option.isSome(threadOpt) && isProviderNativeSubagentThread(threadOpt.value);
           const records = yield* projectionStore.getThreadRecords(
             threadId,
             ["nodes", "turnItems"],
@@ -1142,7 +1158,40 @@ export const layerWithOptions = (
               turnItemTypes: ["approval_request", "user_input_request"],
             },
           );
+          const DURABLE_APPROVAL_KINDS = new Set([
+            "command",
+            "file-change",
+            "file-read",
+            "mcp-elicitation",
+            "permission",
+          ]);
           for (const request of releasedRequests) {
+            const requestNode = records.nodes.find((node) => node.id === request.nodeId);
+            const preserveAsDurableApproval =
+              (input.reason === "server_shutdown" || input.reason === "runtime_error") &&
+              !isNativeSubagent &&
+              DURABLE_APPROVAL_KINDS.has(request.kind) &&
+              requestNode?.runId !== null &&
+              requestNode?.runId !== undefined;
+            if (preserveAsDurableApproval) {
+              events.push({
+                id: yield* idAllocator.allocate.event({
+                  threadId,
+                  providerSessionId,
+                }),
+                type: "runtime-request.updated",
+                threadId,
+                runId: requestNode.runId,
+                nodeId: request.nodeId,
+                driver: input.entry.runtime.driver,
+                occurredAt: now,
+                payload: {
+                  ...request,
+                  responseCapability: { type: "message" },
+                },
+              });
+              continue;
+            }
             events.push({
               id: yield* idAllocator.allocate.event({
                 threadId,
@@ -1164,7 +1213,6 @@ export const layerWithOptions = (
               },
             });
 
-            const requestNode = records.nodes.find((node) => node.id === request.nodeId);
             if (requestNode !== undefined) {
               events.push({
                 id: yield* idAllocator.allocate.event({

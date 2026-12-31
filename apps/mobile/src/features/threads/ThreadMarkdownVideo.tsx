@@ -1,5 +1,7 @@
 import { useGT } from "gt-react-native";
-import { createContext, useContext } from "react";
+import { createContext, useContext, useState } from "react";
+import { Pressable } from "react-native";
+import { AppText as Text } from "../../components/ui/AppText";
 import { MediaVideoPlayer } from "../../components/MediaVideoPlayer";
 import { useAssetUrlState, useRefreshAssetUrl } from "../../state/assets";
 import {
@@ -7,6 +9,7 @@ import {
   mediaVideoThumbnailKey,
   type MediaVideoPreviewSource,
 } from "../../lib/videoPreviewSource";
+import { isExternalRemoteMediaUri } from "./ThreadMarkdownImage";
 
 export const ThreadMediaVisibleContext = createContext(false);
 /** Asks the feed to keep this row out of list recycling while its media holds playback state. */
@@ -22,6 +25,7 @@ export function ThreadMarkdownVideo(props: {
 }) {
   const gt = useGT();
   const { source } = props;
+  const [approvedExternalUri, setApprovedExternalUri] = useState<string | null>(null);
   const feedVisible = useContext(ThreadMediaVisibleContext);
   const visible = props.thumbnailVisible ?? feedVisible;
   const thumbnailKey = props.thumbnailKey ?? mediaVideoThumbnailKey(source);
@@ -34,6 +38,20 @@ export function ThreadMarkdownVideo(props: {
     "resource" in source ? source.resource : null,
   );
   const uri = mediaVideoPreviewUri(source, asset._tag === "Success" ? asset.url : null);
+  const gatedExternal =
+    !("resource" in source) && isExternalRemoteMediaUri(uri) && approvedExternalUri !== uri;
+  if (gatedExternal && uri !== null) {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={gt("Load external video")}
+        onPress={() => setApprovedExternalUri(uri)}
+        className="items-center justify-center rounded-[10px] bg-md-code-bg px-3 py-4"
+      >
+        <Text className="text-xs text-foreground-muted">{gt("Load external video")}</Text>
+      </Pressable>
+    );
+  }
   return (
     <MediaVideoPlayer
       key={thumbnailKey}

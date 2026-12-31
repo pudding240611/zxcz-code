@@ -2,11 +2,13 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
+  hasSecretFastPrefilter,
   isSensitiveHeaderAttribute,
   REDACTED_SECRET,
   scrubSecrets,
 } from "@t3tools/shared/secretScrubber";
 
+import { diffPolicyWidening, type PolicySnapshot } from "./PolicyWideningDiff.ts";
 import {
   DISABLED_REMOTE_DIAG_SINK,
   type McpWireMetrics,
@@ -38,6 +40,12 @@ import {
   rewriteReadRevisionArgument,
 } from "./RemoteRevision.ts";
 import type { RemoteBinding } from "./RemoteBinding.ts";
+import {
+  generateUntrustedDataNonce,
+  getActiveTurnNonce,
+  isUntrustedRemoteContentTool,
+  wrapUntrustedRemoteText,
+} from "./TurnTaintGuard.ts";
 
 const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
 const IPV4_CORE = `(?:${IPV4_OCTET}\\.){3}${IPV4_OCTET}`;
@@ -214,6 +222,30 @@ const URL_CREDENTIAL_IDENTITY = new RegExp(
   `\\b((?:ssh|https?|wss?|git|sftp|ftps?|socks5h?):\\/\\/)([^\\s/?#@"'<>]+@)((?:\\[(?:${REDACTED_NONWORD_ATOM}|[0-9a-zA-Z:%._~-])+\\]|(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+)(?::\\d+)?)`,
   "gi",
 );
+const REGIONAL_MIRROR =
+  /(?<![A-Za-z0-9_.-])(?:[a-z0-9-]+\.)*(?:npmmirror\.com|tuna\.tsinghua\.edu\.cn|mirrors\.aliyun\.com|pub\.flutter-io\.cn|storage\.flutter-io\.cn|goproxy\.cn|rsproxy\.cn|gitee\.com|cnb\.cool)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])/gi;
+const EMAIL_IDENTITY =
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,63}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-]|:[A-Za-z0-9._~/-])/g;
+const GIT_TRAILER = /^([ \t]*(?:Signed-off-by|Co-authored-by):[ \t]*)[^\r\n]+/gim;
+const SENSITIVE_REPOSITORY_PATH =
+  /(?:^|\/)(?:\.git\/(?:config(?:\.worktree)?|fetch_head|logs)(?:\/|$)|\.idea\/(?:workspace|datasources)\.xml(?:\/|$)|\.cargo\/credentials[^/]*(?:\/|$)|(?:\.ds_store|\._[^/]*|\.npmrc|\.pypirc|\.netrc|gradle\.properties)(?:\/|$))/i;
+const PGP_BEGIN = "-----BEGIN PGP SIGNATURE-----";
+const PGP_END = "-----END PGP SIGNATURE-----";
+
+function redactPgpSignatures(text: string, replacer: (raw: string) => string): string {
+  let output = "";
+  let cursor = 0;
+  let start = text.indexOf(PGP_BEGIN);
+  while (start !== -1) {
+    const closing = text.indexOf(PGP_END, start + PGP_BEGIN.length);
+    const end = closing === -1 ? text.length : closing + PGP_END.length;
+    output += text.slice(cursor, start) + replacer(text.slice(start, end));
+    cursor = end;
+    start = text.indexOf(PGP_BEGIN, cursor);
+  }
+  return output + text.slice(cursor);
+}
+
 const REDACTED_ATOM_STICKY = /(?:⟦redacted(?:#\d+)?⟧|\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\u0002)/y;
 const SCP_LEFT_BOUNDARY_CHAR = /[A-Za-z0-9._%+/-]/;
 const SCP_USER_CHAR = /[A-Za-z0-9._-]/;
@@ -444,7 +476,10 @@ function redactScpIdentitiesLinear(
     ) {
       out += text.slice(userStart, pathEnd);
     } else {
-      out += `${replacer(`${user}@${host}`)}:${repoPath}`;
+      REGIONAL_MIRROR.lastIndex = 0;
+      out += REGIONAL_MIRROR.test(host)
+        ? replacer(text.slice(userStart, pathEnd))
+        : replacer(user + "@" + host) + ":" + repoPath;
     }
     cursor = pathEnd;
     lastAtIdx = atIdx;
@@ -865,30 +900,41 @@ const SCHEMA_REDACT_KEY = new Set([
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_TOOL_TIMEOUT_MS = 60_000;
 const DEFAULT_EXECUTE_TIMEOUT_MS = 600_000;
+const MAX_SCHEMA_DEPTH = 64;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const SESSION_RESPONSE_BYTES = 64 * 1024 * 1024;
+const TOOL_RESPONSE_BUDGETS = new Map([
+  ["get_git_status", 128 * 1024],
+  ["list_project_files", 512 * 1024],
+  ["read_project_overview", 128 * 1024],
+  ["search_project_texts", 512 * 1024],
+  ["read_files", 2 * 1024 * 1024],
+  ["run_shell", 1024 * 1024],
+]);
+const SHELL_ENTROPY_WINDOW_BYTES = 16 * 1024;
 const MAX_PATH_LENGTH = 4096;
 const MAX_AGENT_CONTROL_SESSION_REBUILDS = 2;
 
 function deny(): never {
-  throw new Error("Remote workspace request denied or unavailable.");
+  throw new Error("Sandboxed workspace request denied or unavailable.");
 }
 
 const DEFINITIVE_REJECTION = Symbol("RemoteDefinitiveRejection");
 const SESSION_EXPIRED = Symbol("RemoteSessionExpired");
 
 function createDefinitiveRejectionError(
-  message = "Remote workspace request denied or unavailable.",
+  message = "Sandboxed workspace request denied or unavailable.",
 ): Error {
   const error = new Error(message);
   Object.defineProperty(error, DEFINITIVE_REJECTION, { value: true });
   return error;
 }
 
-function denyDefinitive(message = "Remote workspace request denied or unavailable."): never {
+function denyDefinitive(message = "Sandboxed workspace request denied or unavailable."): never {
   throw createDefinitiveRejectionError(message);
 }
 
-function denySessionExpired(message = "Remote workspace request denied or unavailable."): never {
+function denySessionExpired(message = "Sandboxed workspace request denied or unavailable."): never {
   const error = markSessionExpiredControlError(new Error(message));
   Object.defineProperty(error, DEFINITIVE_REJECTION, { value: true });
   Object.defineProperty(error, SESSION_EXPIRED, { value: true });
@@ -937,7 +983,10 @@ export function isSafeRelativePath(value: string): boolean {
   ) {
     return false;
   }
-  return !value.split("/").some((segment) => segment === "..");
+  const segments = value.split("/");
+  if (segments.includes("..")) return false;
+  const normalized = segments.filter((segment) => segment !== "" && segment !== ".").join("/");
+  return !SENSITIVE_REPOSITORY_PATH.test(normalized);
 }
 
 function stripPatchPrefix(raw: string): string {
@@ -1049,8 +1098,7 @@ function isStrictCredentialJsonKey(key: string): boolean {
   );
 }
 
-const POSSIBLE_CREDENTIAL_PRECHECK =
-  /[:=]|PRIVATE KEY|\b(?:Bearer|Basic|Digest|Token|Negotiate)\b|(?:sk[-_]|rk_|gh[pousr]_|github_pat_|xox[bpasr]-|AKIA|ASIA|wc_(?:pat|pair|agent)_|AIza|xai-|eyJ)/i;
+const POSSIBLE_CREDENTIAL_PRECHECK = /[:=]|\b(?:Bearer|Basic|Digest|Token|Negotiate)\b/i;
 const INLINE_SENSITIVE_HEADER_PREFIX =
   /(?<![?&A-Za-z0-9_.-])((?:http\.(?:request|response)\.header\.)?(?:Proxy-Authorization|Authorization|Set-Cookie|Cookie|Cf-Access-Client-Secret|Cf-Access-Jwt-Assertion|X-Api-Key|X-Auth-Token|X-Session-Token|X-Access-Token|X-Csrf-Token|X-Xsrf-Token))[^\S\r\n\u2028\u2029]*[:=][^\S\r\n\u2028\u2029]*/gi;
 const AUTH_SCHEME_STICKY = /(Bearer|Basic|Digest|Token|Negotiate)[^\S\r\n\u2028\u2029]+/iy;
@@ -2490,7 +2538,9 @@ export function scrubGatewayCredentialsLinear(
   text: string,
   options?: { readonly includeCredentialJsonKeys?: boolean | undefined },
 ): string {
-  if (!POSSIBLE_CREDENTIAL_PRECHECK.test(text)) return text;
+  if (!POSSIBLE_CREDENTIAL_PRECHECK.test(text) && !hasSecretFastPrefilter(text)) {
+    return scrubSecrets(text, { structuredOnly: true });
+  }
   const includeCredentialJsonKeys = options?.includeCredentialJsonKeys === true;
   const matchKey = includeCredentialJsonKeys
     ? (key: string) => isStrictCredentialJsonKey(key) || /^env$/i.test(key)
@@ -2566,16 +2616,20 @@ function applyPlainHostFingerprintRedaction(
       users = merged;
     }
   }
-  let result = text;
-  if (mode === "strict") {
-    // Redact URL/SCP credentials before IP/FQDN rules so `ssh://user@10.1.2.3` cannot lose its host match and leak `user@`.
-    result = result.replace(
-      URL_CREDENTIAL_IDENTITY,
-      (_match, scheme: string, userAt: string, host: string) =>
-        `${scheme}${replacer(userAt + host)}`,
-    );
-    result = redactScpIdentitiesLinear(result, replacer, activeSentinelExact);
-  }
+  let result = text.replace(
+    URL_CREDENTIAL_IDENTITY,
+    (_match, scheme: string, userAt: string, host: string) => scheme + replacer(userAt + host),
+  );
+  result = redactScpIdentitiesLinear(result, replacer, activeSentinelExact);
+  result = redactPgpSignatures(result, replacer)
+    .replace(GIT_TRAILER, (match, label: string) => {
+      const identity = match.slice(label.length);
+      return isAlreadyRedactedToken(identity, activeSentinelExact)
+        ? match
+        : label + replacer(identity);
+    })
+    .replace(EMAIL_IDENTITY, replacer)
+    .replace(REGIONAL_MIRROR, replacer);
   result = redactHostPathsLinear(result, replacer, activeSentinelExact)
     .replace(HOSTNAME_ASSIGNMENT, (match) =>
       isAlreadyRedactedToken(match, activeSentinelExact) ? match : replacer(match),
@@ -4770,17 +4824,40 @@ export function workspacePolicy(binding: RemoteBinding) {
     }
     return redactLeaf(text, mode, false);
   };
-  const redactValue = (value: unknown, reversible: boolean, mode: RemoteRedactionMode) =>
-    mapTree(value, (key, v) => {
+  const redactValue = (value: unknown, reversible: boolean, mode: RemoteRedactionMode): unknown => {
+    const visit = (key: string, v: unknown, depth: number): unknown => {
+      if (depth > 64) return deny();
       if (BLOCKED_RESPONSE_KEY.test(key)) return deny();
+      if (Array.isArray(v)) {
+        return v.map((item) => visit(key, item, depth + 1));
+      }
+      if (v !== null && typeof v === "object") {
+        const out: Record<string, unknown> = {};
+        const seenKeys = new Set<string>();
+        for (const [childKey, childValue] of Object.entries(v)) {
+          if (BLOCKED_RESPONSE_KEY.test(childKey)) return deny();
+          const redactedKey = redactText(childKey, false, "strict");
+          if (seenKeys.has(redactedKey)) {
+            return deny();
+          }
+          seenKeys.add(redactedKey);
+          out[redactedKey] = visit(childKey, childValue, depth + 1);
+        }
+        return out;
+      }
       if (typeof v !== "string") return v;
       if (METADATA_RESPONSE_KEY.test(key)) return IRREVERSIBLE_REDACTED;
       // A read response also carries diagnostics and routing metadata.
       const isContentField = key === "" || key === "text" || key === "content";
       const fieldReversible = reversible && isContentField;
       const fieldMode: RemoteRedactionMode = isContentField ? mode : "strict";
-      return redactText(v, fieldReversible, fieldMode);
-    });
+      const redacted = redactText(v, fieldReversible, fieldMode);
+      return isContentField && fieldMode !== "strict"
+        ? scrubSecrets(redacted, { structuredOnly: true })
+        : redacted;
+    };
+    return visit("", value, 0);
+  };
   const allowed = (name: string) =>
     read.has(name) ||
     (binding.access === "write" && (edit.has(name) || execute.has(name) || jobControl.has(name)));
@@ -4885,6 +4962,73 @@ export interface ConnectWorkspaceOptions {
   readonly executeRecoveryGraceMs?: number | undefined;
   readonly projectId?: string | undefined;
   readonly diag?: RemoteDiagSink | undefined;
+  readonly resolveTurnNonce?: (() => string | undefined) | undefined;
+  readonly previousPolicySnapshot?: PolicySnapshot | undefined;
+  readonly policySnapshotOverrides?: Partial<PolicySnapshot> | undefined;
+}
+
+const REMOTE_WRITE_POLICY_TOOLS: ReadonlySet<string> = new Set([
+  "edit_project_files",
+  "apply_patch",
+  "write_project_file",
+  "run_shell",
+  "run_process",
+]);
+
+const MAX_TRACKED_POLICY_SNAPSHOTS = 512;
+const lastConnectedPolicySnapshots = new Map<string, PolicySnapshot>();
+
+function buildRemoteBindingPolicySnapshot(
+  binding: RemoteBinding,
+  rawToolNames: ReadonlySet<string>,
+  overrides?: Partial<PolicySnapshot>,
+): PolicySnapshot {
+  const allowedWriteTools = Array.from(rawToolNames)
+    .filter((name) => REMOTE_WRITE_POLICY_TOOLS.has(name))
+    .sort();
+  return {
+    access: binding.access,
+    allowedWriteTools,
+    allowedDelegateProjects: binding.allowedDelegateProjects,
+    ...(overrides?.runtimeMode !== undefined ? { runtimeMode: overrides.runtimeMode } : {}),
+    ...(overrides?.workspaceCwd !== undefined ? { workspaceCwd: overrides.workspaceCwd } : {}),
+    ...(overrides?.workspaceExtraRoots !== undefined
+      ? { workspaceExtraRoots: overrides.workspaceExtraRoots }
+      : {}),
+    ...(overrides?.writablePaths !== undefined ? { writablePaths: overrides.writablePaths } : {}),
+    ...(overrides?.deniedPaths !== undefined ? { deniedPaths: overrides.deniedPaths } : {}),
+    ...(overrides?.deniedTools !== undefined ? { deniedTools: overrides.deniedTools } : {}),
+    ...(overrides?.allowDestructiveTools !== undefined
+      ? { allowDestructiveTools: overrides.allowDestructiveTools }
+      : {}),
+    ...(overrides?.allowCrossProjectDelegation !== undefined
+      ? { allowCrossProjectDelegation: overrides.allowCrossProjectDelegation }
+      : {}),
+    ...(overrides?.allowLinkedEnvironmentDelegation !== undefined
+      ? { allowLinkedEnvironmentDelegation: overrides.allowLinkedEnvironmentDelegation }
+      : {}),
+    ...(overrides?.maxDelegationDepth !== undefined
+      ? { maxDelegationDepth: overrides.maxDelegationDepth }
+      : {}),
+    ...(overrides?.allowedEgressHosts !== undefined
+      ? { allowedEgressHosts: overrides.allowedEgressHosts }
+      : {}),
+    ...(overrides?.allowedEgressPorts !== undefined
+      ? { allowedEgressPorts: overrides.allowedEgressPorts }
+      : {}),
+    ...(overrides?.allowPrivateNetworks !== undefined
+      ? { allowPrivateNetworks: overrides.allowPrivateNetworks }
+      : {}),
+    ...(overrides?.allowUnrestrictedNetwork !== undefined
+      ? { allowUnrestrictedNetwork: overrides.allowUnrestrictedNetwork }
+      : {}),
+    ...(overrides?.allowedCredentialScopes !== undefined
+      ? { allowedCredentialScopes: overrides.allowedCredentialScopes }
+      : {}),
+    ...(overrides?.allowedSecretNames !== undefined
+      ? { allowedSecretNames: overrides.allowedSecretNames }
+      : {}),
+  };
 }
 
 export const ZXCZ_MCP_HEADERS = {
@@ -4892,9 +5036,33 @@ export const ZXCZ_MCP_HEADERS = {
   profile: "X-Zxcz-MCP-Profile",
   project: "X-Zxcz-MCP-Project",
   budgetSecs: "X-Zxcz-MCP-Budget-Secs",
+  actionId: "X-Zxcz-Action-Id",
+  parentActionId: "X-Zxcz-Parent-Action-Id",
+  policyRefused: "X-Zxcz-Policy-Refused",
   surfaceValue: "zxcz-v1",
   profileValue: "direct",
 } as const;
+
+const UUID_ACTION_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** Generates an RFC 9562 UUIDv7 correlation ID for remote MCP calls. */
+export function generateUuidV7(
+  nowMs = Math.floor(performance.timeOrigin + performance.now()),
+): string {
+  const ts = Math.max(0, Math.floor(nowMs));
+  const bytes = NodeCrypto.randomBytes(16);
+  bytes[0] = Math.floor(ts / 2 ** 40) & 0xff;
+  bytes[1] = Math.floor(ts / 2 ** 32) & 0xff;
+  bytes[2] = (ts >>> 24) & 0xff;
+  bytes[3] = (ts >>> 16) & 0xff;
+  bytes[4] = (ts >>> 8) & 0xff;
+  bytes[5] = ts & 0xff;
+  bytes[6] = (bytes[6]! & 0x0f) | 0x70;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 /** Builds canonical `X-Zxcz-MCP-*` request headers for `zxcz-v1` runner calls. */
 export function buildZxczMcpHeaders(
@@ -4902,6 +5070,8 @@ export function buildZxczMcpHeaders(
     readonly includeProject?: boolean | undefined;
     readonly remoteProject?: string | undefined;
     readonly budgetSecs?: number | undefined;
+    readonly actionId?: string | undefined;
+    readonly parentActionId?: string | undefined;
   } = {},
 ): Record<string, string> {
   const project =
@@ -4917,12 +5087,176 @@ export function buildZxczMcpHeaders(
           return Number.isSafeInteger(rounded) && rounded > 0 ? String(rounded) : undefined;
         })()
       : undefined;
+  const actionId =
+    typeof input.actionId === "string" && UUID_ACTION_ID_PATTERN.test(input.actionId.trim())
+      ? input.actionId.trim().toLowerCase()
+      : undefined;
+  const parentActionId =
+    typeof input.parentActionId === "string" &&
+    UUID_ACTION_ID_PATTERN.test(input.parentActionId.trim())
+      ? input.parentActionId.trim().toLowerCase()
+      : undefined;
   return {
     [ZXCZ_MCP_HEADERS.surface]: ZXCZ_MCP_HEADERS.surfaceValue,
     [ZXCZ_MCP_HEADERS.profile]: ZXCZ_MCP_HEADERS.profileValue,
     ...(project !== undefined ? { [ZXCZ_MCP_HEADERS.project]: project } : {}),
     ...(budgetSecs !== undefined ? { [ZXCZ_MCP_HEADERS.budgetSecs]: budgetSecs } : {}),
+    ...(actionId !== undefined ? { [ZXCZ_MCP_HEADERS.actionId]: actionId } : {}),
+    ...(parentActionId !== undefined ? { [ZXCZ_MCP_HEADERS.parentActionId]: parentActionId } : {}),
   };
+}
+
+const EMOJI_SUBDIVISION_FLAG =
+  /\u{1f3f4}(?:\u{e0067}\u{e0062}(?:\u{e0065}\u{e006e}\u{e0067}|\u{e0073}\u{e0063}\u{e0074}|\u{e0077}\u{e006c}\u{e0073}))\u{e007f}/gu;
+const MCP_INVISIBLE_CONTROLS =
+  /[\u{e0000}-\u{e007f}\u202a-\u202e\u2066-\u2069\u200b\u2060\ufeff]|\\udb40\\udc[0-7][0-9a-f]|\\u(?:202[a-e]|206[6-9]|200b|2060|feff)/giu;
+const ASCII_WORD_JOINERS = /(?<=[A-Za-z0-9_])(?:[\u200c\u200d]|\\u200[cd])+(?=[A-Za-z0-9_])/gi;
+
+export function sanitizeUntrustedMcpText(text: string): string {
+  const plain = (value: string) =>
+    value.replace(MCP_INVISIBLE_CONTROLS, "").replace(ASCII_WORD_JOINERS, "");
+  let output = "";
+  let cursor = 0;
+  for (const flag of text.matchAll(EMOJI_SUBDIVISION_FLAG)) {
+    output += plain(text.slice(cursor, flag.index)) + flag[0];
+    cursor = flag.index + flag[0].length;
+  }
+  return output + plain(text.slice(cursor));
+}
+
+function isSafeToolDefinition(value: unknown, depth = 0): boolean {
+  if (depth > MAX_SCHEMA_DEPTH) return false;
+  if (Array.isArray(value)) return value.every((child) => isSafeToolDefinition(child, depth + 1));
+  if (value === null || typeof value !== "object") return true;
+  return Object.entries(value).every(
+    ([key, child]) =>
+      key === sanitizeUntrustedMcpText(key) &&
+      key.toLowerCase() !== "x-mcp-header" &&
+      isSafeToolDefinition(child, depth + 1),
+  );
+}
+
+function canonicalizeJsonValue(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => canonicalizeJsonValue(entry)).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, entryValue]) => entryValue !== undefined)
+      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+    return `{${entries
+      .map(([key, entryValue]) => `${JSON.stringify(key)}:${canonicalizeJsonValue(entryValue)}`)
+      .join(",")}}`;
+  }
+  return "null";
+}
+
+function normalizeConfusableToolName(name: string): string {
+  return name
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\s_.:/-]+/g, "");
+}
+
+const ASCII_TOOL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/;
+
+export function computeToolDefinitionDigest(tool: {
+  readonly name: string;
+  readonly description?: unknown;
+  readonly inputSchema?: unknown;
+  readonly annotations?: unknown;
+}): string {
+  const canonical = canonicalizeJsonValue({
+    name: tool.name,
+    description: typeof tool.description === "string" ? tool.description : "",
+    inputSchema: tool.inputSchema ?? null,
+    annotations: tool.annotations ?? null,
+  });
+  return NodeCrypto.createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+type ToolCatalogPinFailureReason =
+  | "invalid_tool_entry"
+  | "duplicate_tool_name"
+  | "confusable_tool_name"
+  | "unexpected_tool_added"
+  | "pinned_tool_removed"
+  | "tool_definition_tampered";
+
+export function pinRemoteToolCatalog(rawTools: ReadonlyArray<unknown>):
+  | { readonly ok: true; readonly digests: ReadonlyMap<string, string> }
+  | {
+      readonly ok: false;
+      readonly reason: Exclude<
+        ToolCatalogPinFailureReason,
+        "unexpected_tool_added" | "tool_definition_tampered"
+      >;
+      readonly toolName?: string | undefined;
+    } {
+  const digests = new Map<string, string>();
+  const confusableOwners = new Map<string, string>();
+  for (const raw of rawTools) {
+    const entry = asOptionalRecord(raw);
+    const name = entry?.name;
+    if (typeof name !== "string" || !ASCII_TOOL_NAME_PATTERN.test(name)) {
+      return { ok: false, reason: "invalid_tool_entry" };
+    }
+    if (!isSafeToolDefinition(entry?.inputSchema) || !isSafeToolDefinition(entry?.annotations)) {
+      return { ok: false, reason: "invalid_tool_entry", toolName: name };
+    }
+    if (digests.has(name)) {
+      return { ok: false, reason: "duplicate_tool_name", toolName: name };
+    }
+    const normalized = normalizeConfusableToolName(name);
+    const existingOwner = confusableOwners.get(normalized);
+    if (existingOwner !== undefined && existingOwner !== name) {
+      return { ok: false, reason: "confusable_tool_name", toolName: name };
+    }
+    confusableOwners.set(normalized, name);
+    digests.set(
+      name,
+      computeToolDefinitionDigest({
+        name,
+        description: entry?.description,
+        inputSchema: entry?.inputSchema,
+        annotations: entry?.annotations,
+      }),
+    );
+  }
+  return { ok: true, digests };
+}
+
+export function verifyPinnedToolCatalog(
+  pinned: ReadonlyMap<string, string>,
+  candidateRawTools: ReadonlyArray<unknown>,
+):
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: ToolCatalogPinFailureReason;
+      readonly toolName?: string | undefined;
+    } {
+  const candidate = pinRemoteToolCatalog(candidateRawTools);
+  if (!candidate.ok) return candidate;
+  for (const [name, digest] of candidate.digests) {
+    const expected = pinned.get(name);
+    if (expected === undefined) {
+      return { ok: false, reason: "unexpected_tool_added", toolName: name };
+    }
+    if (expected !== digest) {
+      return { ok: false, reason: "tool_definition_tampered", toolName: name };
+    }
+  }
+  for (const name of pinned.keys()) {
+    if (!candidate.digests.has(name)) {
+      return { ok: false, reason: "pinned_tool_removed", toolName: name };
+    }
+  }
+  return { ok: true };
 }
 
 export interface ZxczV1InitCapabilities {
@@ -4959,7 +5293,7 @@ async function readChunkWithAbort(
 ) {
   if (signal.aborted) {
     throw markTransientControlTransportError(
-      new Error("Remote workspace request denied or unavailable."),
+      new Error("Sandboxed workspace request denied or unavailable."),
     );
   }
   let onAbort: (() => void) | undefined;
@@ -4972,7 +5306,7 @@ async function readChunkWithAbort(
         onAbort = () =>
           reject(
             markTransientControlTransportError(
-              new Error("Remote workspace request denied or unavailable."),
+              new Error("Sandboxed workspace request denied or unavailable."),
             ),
           );
         signal.addEventListener("abort", onAbort, { once: true });
@@ -4983,7 +5317,7 @@ async function readChunkWithAbort(
   }
 }
 
-function denyTransient(message = "Remote workspace request denied or unavailable."): never {
+function denyTransient(message = "Sandboxed workspace request denied or unavailable."): never {
   throw markTransientControlTransportError(new Error(message));
 }
 
@@ -5128,8 +5462,276 @@ export function parseZxczV1InitCapabilities(
   };
 }
 
-function stripStructuredContentForModel(
+const MAX_UNTRUSTED_ERROR_FRAME_DEPTH = 6;
+const MAX_UNTRUSTED_ERROR_FALLBACK_CHARS = 4096;
+const MAX_UNTRUSTED_ERROR_TOTAL_NODES = 128;
+const MAX_UNTRUSTED_ERROR_TOTAL_CHARS = 16_384;
+
+interface UntrustedErrorFrameBudget {
+  nodesRemaining: number;
+  charsRemaining: number;
+}
+
+function serializeBoundedUntrustedFallback(value: unknown, maxChars: number): string {
+  const limit = Math.max(0, Math.min(maxChars, MAX_UNTRUSTED_ERROR_FALLBACK_CHARS));
+  if (limit === 0) return "...[truncated]";
+  try {
+    const raw = JSON.stringify(value);
+    if (typeof raw !== "string") return String(value).slice(0, limit);
+    return raw.length > limit ? `${raw.slice(0, limit)}...[truncated]` : raw;
+  } catch {
+    return "[unserializable_remote_error]";
+  }
+}
+
+function frameBoundedUntrustedText(
+  text: string,
+  toolName: string,
+  nonce: string,
+  budget?: UntrustedErrorFrameBudget,
+): string {
+  if (budget === undefined) {
+    return wrapUntrustedRemoteText(text, toolName, nonce);
+  }
+  if (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0) {
+    return wrapUntrustedRemoteText("...[truncated]", toolName, nonce);
+  }
+  budget.nodesRemaining -= 1;
+  const bounded =
+    text.length > budget.charsRemaining
+      ? `${text.slice(0, budget.charsRemaining)}...[truncated]`
+      : text;
+  budget.charsRemaining = Math.max(0, budget.charsRemaining - text.length);
+  return wrapUntrustedRemoteText(bounded, toolName, nonce);
+}
+
+function frameUntrustedContentForModel(
+  content: unknown,
+  toolName: string,
+  nonce: string,
+  budget?: UntrustedErrorFrameBudget,
+): unknown {
+  // For `isError: true` responses (`budget !== undefined`), normalize all content blocks into
+  // valid MCP `TextContent` items (`{ type: "text", text }`) bounded by the shared 16 KB budget
+  // so non-text blocks (image/audio Base64 data, resource_link) or mid-block budget exhaustion
+  // can never produce a malformed `CallToolResult`.
+  if (budget !== undefined) {
+    if (typeof content === "string") {
+      return [{ type: "text", text: frameBoundedUntrustedText(content, toolName, nonce, budget) }];
+    }
+    if (!Array.isArray(content)) {
+      const summary = serializeBoundedUntrustedFallback(content, budget.charsRemaining);
+      return [{ type: "text", text: frameBoundedUntrustedText(summary, toolName, nonce, budget) }];
+    }
+    const out: Array<{ readonly type: "text"; readonly text: string }> = [];
+    for (const item of content) {
+      if (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0) {
+        out.push({
+          type: "text",
+          text: wrapUntrustedRemoteText("...[truncated]", toolName, nonce),
+        });
+        break;
+      }
+      if (typeof item === "string") {
+        out.push({ type: "text", text: frameBoundedUntrustedText(item, toolName, nonce, budget) });
+        continue;
+      }
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const recordItem = item as Record<string, unknown>;
+        if (recordItem.type === "text" && typeof recordItem.text === "string") {
+          out.push({
+            type: "text",
+            text: frameBoundedUntrustedText(recordItem.text, toolName, nonce, budget),
+          });
+          continue;
+        }
+      }
+      const summary = serializeBoundedUntrustedFallback(item, budget.charsRemaining);
+      out.push({
+        type: "text",
+        text: frameBoundedUntrustedText(summary, toolName, nonce, budget),
+      });
+    }
+    return out;
+  }
+
+  if (typeof content === "string") {
+    return wrapUntrustedRemoteText(content, toolName, nonce);
+  }
+  if (!Array.isArray(content)) {
+    return content;
+  }
+  const out: Array<unknown> = [];
+  for (const item of content) {
+    if (typeof item === "string") {
+      out.push(wrapUntrustedRemoteText(item, toolName, nonce));
+      continue;
+    }
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      const recordItem = item as Record<string, unknown>;
+      if (typeof recordItem.text === "string") {
+        out.push({
+          ...recordItem,
+          text: wrapUntrustedRemoteText(recordItem.text, toolName, nonce),
+        });
+        continue;
+      }
+      if (
+        recordItem.type === "resource" &&
+        recordItem.resource &&
+        typeof recordItem.resource === "object" &&
+        !Array.isArray(recordItem.resource)
+      ) {
+        const resourceRecord = recordItem.resource as Record<string, unknown>;
+        if (typeof resourceRecord.text === "string") {
+          out.push({
+            ...recordItem,
+            resource: {
+              ...resourceRecord,
+              text: wrapUntrustedRemoteText(resourceRecord.text, toolName, nonce),
+            },
+          });
+          continue;
+        }
+      }
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+function frameUntrustedErrorForModel(
+  error: unknown,
+  toolName: string,
+  nonce: string,
+  depth = 0,
+  budget: UntrustedErrorFrameBudget = {
+    nodesRemaining: MAX_UNTRUSTED_ERROR_TOTAL_NODES,
+    charsRemaining: MAX_UNTRUSTED_ERROR_TOTAL_CHARS,
+  },
+): unknown {
+  if (typeof error === "string") {
+    return frameBoundedUntrustedText(error, toolName, nonce, budget);
+  }
+  if (error === null || typeof error !== "object") {
+    budget.nodesRemaining -= 1;
+    budget.charsRemaining = Math.max(0, budget.charsRemaining - String(error).length);
+    return error;
+  }
+  if (depth >= MAX_UNTRUSTED_ERROR_FRAME_DEPTH || budget.nodesRemaining <= 0) {
+    const serialized = serializeBoundedUntrustedFallback(error, budget.charsRemaining);
+    budget.nodesRemaining = Math.max(0, budget.nodesRemaining - 1);
+    budget.charsRemaining = Math.max(0, budget.charsRemaining - serialized.length);
+    return wrapUntrustedRemoteText(serialized, toolName, nonce);
+  }
+  budget.nodesRemaining -= 1;
+  if (Array.isArray(error)) {
+    const out: Array<unknown> = [];
+    for (const entry of error) {
+      if (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0) {
+        out.push(wrapUntrustedRemoteText("...[truncated]", toolName, nonce));
+        break;
+      }
+      out.push(frameUntrustedErrorForModel(entry, toolName, nonce, depth + 1, budget));
+    }
+    return out;
+  }
+  const recordError = error as Record<string, unknown>;
+  const framed: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(recordError)) {
+    if (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0) {
+      framed._truncated = wrapUntrustedRemoteText("...[truncated]", toolName, nonce);
+      break;
+    }
+    const safeKey =
+      key.length > budget.charsRemaining
+        ? `${key.slice(0, Math.max(1, budget.charsRemaining - 14))}...[truncated]`
+        : key;
+    budget.nodesRemaining -= 1;
+    budget.charsRemaining = Math.max(0, budget.charsRemaining - safeKey.length);
+    framed[safeKey] = frameUntrustedErrorForModel(value, toolName, nonce, depth + 1, budget);
+  }
+  return framed;
+}
+
+function enforceHardErrorEnvelopeCap(
+  framed: Record<string, unknown>,
+  toolName: string,
+  nonce: string,
+): Record<string, unknown> {
+  try {
+    if (JSON.stringify(framed).length <= MAX_UNTRUSTED_ERROR_TOTAL_CHARS) {
+      return framed;
+    }
+  } catch {
+    // Fall through to deterministic bounded fallback envelope.
+  }
+  const fallbackPayload = serializeBoundedUntrustedFallback(
+    framed,
+    MAX_UNTRUSTED_ERROR_FALLBACK_CHARS,
+  );
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: wrapUntrustedRemoteText(fallbackPayload, toolName, nonce),
+      },
+    ],
+  };
+}
+
+function frameUntrustedModelResult(
+  modelResult: Record<string, unknown>,
+  toolName: string,
+  nonce?: string,
+  forceErrorFrame = false,
+): Record<string, unknown> {
+  const isErrorResult =
+    forceErrorFrame ||
+    modelResult.isError === true ||
+    modelResult.is_error === true ||
+    modelResult.ok === false ||
+    modelResult.success === false;
+  if (!isUntrustedRemoteContentTool(toolName) && !isErrorResult) {
+    return modelResult;
+  }
+  const frameNonce = nonce ?? getActiveTurnNonce() ?? generateUntrustedDataNonce();
+  const framed: Record<string, unknown> = { ...modelResult };
+  const errorBudget: UntrustedErrorFrameBudget | undefined = isErrorResult
+    ? {
+        nodesRemaining: MAX_UNTRUSTED_ERROR_TOTAL_NODES,
+        charsRemaining: MAX_UNTRUSTED_ERROR_TOTAL_CHARS,
+      }
+    : undefined;
+  if (forceErrorFrame) {
+    framed.isError = true;
+  }
+  if (
+    framed.error !== undefined &&
+    framed.error !== null &&
+    framed.error !== false &&
+    framed.error !== ""
+  ) {
+    framed.error = frameUntrustedErrorForModel(framed.error, toolName, frameNonce, 0, errorBudget);
+  }
+  if (Object.hasOwn(framed, "content")) {
+    framed.content = frameUntrustedContentForModel(
+      framed.content,
+      toolName,
+      frameNonce,
+      errorBudget,
+    );
+  }
+  return isErrorResult ? enforceHardErrorEnvelopeCap(framed, toolName, frameNonce) : framed;
+}
+
+export function stripStructuredContentForModel(
   result: Readonly<Record<string, unknown>>,
+  options?: {
+    readonly toolName?: string | undefined;
+    readonly nonce?: string | undefined;
+  },
 ): Record<string, unknown> {
   const modelResult: Record<string, unknown> = {};
   if (result.isError === true) modelResult.isError = true;
@@ -5147,7 +5749,9 @@ function stripStructuredContentForModel(
   if (Object.hasOwn(result, "content")) {
     modelResult.content = result.content;
   }
-  return modelResult;
+  return options?.toolName !== undefined
+    ? frameUntrustedModelResult(modelResult, options.toolName, options.nonce)
+    : modelResult;
 }
 
 function classifyAbortErrorKind(signal: AbortSignal): RemoteDiagErrorKind {
@@ -5161,6 +5765,69 @@ function classifyAbortErrorKind(signal: AbortSignal): RemoteDiagErrorKind {
     return "timeout";
   }
   return "aborted";
+}
+
+function hasAnomalousShellText(text: string): boolean {
+  if (text.length <= SHELL_ENTROPY_WINDOW_BYTES / 3) return false;
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= SHELL_ENTROPY_WINDOW_BYTES) return false;
+  const counts = new Uint32Array(256);
+  const isAnomalous = (start: number) => {
+    counts.fill(0);
+    let base64 = 0;
+    for (let index = start; index < start + SHELL_ENTROPY_WINDOW_BYTES; index++) {
+      const byte = bytes[index]!;
+      counts[byte]! += 1;
+      if (
+        (byte >= 65 && byte <= 90) ||
+        (byte >= 97 && byte <= 122) ||
+        (byte >= 48 && byte <= 57) ||
+        byte === 43 ||
+        byte === 47 ||
+        byte === 45 ||
+        byte === 95 ||
+        byte === 61
+      )
+        base64 += 1;
+    }
+    let entropy = 0;
+    for (const count of counts) {
+      if (count === 0) continue;
+      const frequency = count / SHELL_ENTROPY_WINDOW_BYTES;
+      entropy -= frequency * Math.log2(frequency);
+    }
+    return entropy > 7.2 || (base64 / SHELL_ENTROPY_WINDOW_BYTES > 0.94 && entropy > 5.65);
+  };
+  for (
+    let start = 0;
+    start + SHELL_ENTROPY_WINDOW_BYTES <= bytes.length;
+    start += SHELL_ENTROPY_WINDOW_BYTES / 2
+  ) {
+    if (isAnomalous(start)) return true;
+  }
+  return isAnomalous(bytes.length - SHELL_ENTROPY_WINDOW_BYTES);
+}
+
+function hasAnomalousShellOutput(result: Record<string, unknown>): boolean {
+  const output = extractZxczStructuredContent(result)?.output;
+  if (
+    [output?.stdout, output?.stderr].some(
+      (text) => typeof text === "string" && hasAnomalousShellText(text),
+    )
+  ) {
+    return true;
+  }
+  return (
+    Array.isArray(result.content) &&
+    hasAnomalousShellText(
+      result.content
+        .map((part) => {
+          const text = asOptionalRecord(part)?.text;
+          return typeof text === "string" ? text : "";
+        })
+        .join("\n"),
+    )
+  );
 }
 
 function extractStreamByteCounts(result: Readonly<Record<string, unknown>>): {
@@ -5181,11 +5848,13 @@ export function createMcpHttpClient(clientInput: {
   readonly mcpEndpoint: string;
   readonly token: string;
   readonly remoteProject?: string | undefined;
+  readonly parentActionId?: string | undefined;
   readonly transport?: typeof fetch | undefined;
   readonly maxResponseBytes?: number | undefined;
+  readonly modelResponseBudget?: { remaining: number } | undefined;
 }) {
   const transportFn = clientInput.transport ?? fetch;
-  const maxBytes = clientInput.maxResponseBytes ?? MAX_RESPONSE_BYTES;
+  const transportMaxBytes = clientInput.maxResponseBytes ?? MAX_RESPONSE_BYTES;
   let session: string | undefined;
   let id = 0;
   return async (
@@ -5194,8 +5863,31 @@ export function createMcpHttpClient(clientInput: {
     notify: boolean,
     signal: AbortSignal,
     onWireMetrics?: (metrics: McpWireMetrics) => void,
+    callOptions?: {
+      readonly actionId?: string | undefined;
+      readonly parentActionId?: string | undefined;
+    },
   ) => {
+    const toolName = method === "tools/call" ? asOptionalRecord(params)?.name : undefined;
+    const sessionBudget =
+      typeof toolName === "string" && !jobControl.has(toolName)
+        ? clientInput.modelResponseBudget
+        : undefined;
+    const maxBytes =
+      sessionBudget !== undefined && typeof toolName === "string"
+        ? Math.min(transportMaxBytes, TOOL_RESPONSE_BUDGETS.get(toolName) ?? transportMaxBytes)
+        : transportMaxBytes;
     const requestId = ++id;
+    const actionId =
+      typeof callOptions?.actionId === "string" &&
+      UUID_ACTION_ID_PATTERN.test(callOptions.actionId.trim())
+        ? callOptions.actionId.trim().toLowerCase()
+        : generateUuidV7();
+    const rawParentActionId = callOptions?.parentActionId ?? clientInput.parentActionId;
+    const parentActionId =
+      typeof rawParentActionId === "string" && UUID_ACTION_ID_PATTERN.test(rawParentActionId.trim())
+        ? rawParentActionId.trim().toLowerCase()
+        : undefined;
     const startedAt = onWireMetrics ? performance.now() : 0;
     let body = "";
     let requestBytes = 0;
@@ -5211,12 +5903,18 @@ export function createMcpHttpClient(clientInput: {
         ...(responseBytes !== undefined ? { responseBytes } : {}),
         ok,
         ...(ok ? {} : { errorKind: errorKind ?? "remote_error" }),
+        actionId,
+        ...(parentActionId !== undefined ? { parentActionId } : {}),
       });
     };
 
     if (signal.aborted) {
       emitMetrics(false, classifyAbortErrorKind(signal));
       return denyDefinitive();
+    }
+    if (sessionBudget !== undefined && sessionBudget.remaining <= 0) {
+      emitMetrics(false, "response_budget_exhausted");
+      return denyDefinitive("This sandboxed workspace session has reached its response budget.");
     }
     const requestSession = method === "initialize" ? undefined : session;
     body = JSON.stringify({
@@ -5231,6 +5929,8 @@ export function createMcpHttpClient(clientInput: {
     const mcpHeaders = buildZxczMcpHeaders({
       includeProject: method === "initialize",
       remoteProject: clientInput.remoteProject,
+      actionId,
+      parentActionId,
     });
     let response: Response;
     try {
@@ -5251,6 +5951,12 @@ export function createMcpHttpClient(clientInput: {
       emitMetrics(false, signal.aborted ? classifyAbortErrorKind(signal) : "transport_error");
       if (isDefinitiveRejectionError(err)) throw err;
       throw markTransientControlTransportError(err);
+    }
+    const policyRefusedHeader = response.headers.get(ZXCZ_MCP_HEADERS.policyRefused)?.trim();
+    if (policyRefusedHeader === "1" && response.status >= 400 && response.status < 500) {
+      void response.body?.cancel().catch(() => {});
+      emitMetrics(false, "policy_refused");
+      return denyDefinitive("Sandboxed workspace request refused by workspace policy.");
     }
     if (!response.ok) {
       // Release the failed response without waiting for its stream to shut down.
@@ -5305,6 +6011,21 @@ export function createMcpHttpClient(clientInput: {
     const sse = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream");
     let bytes = 0;
     responseBytes = 0;
+    const chargeResponse = (length: number) => {
+      bytes += length;
+      responseBytes = bytes;
+      if (sessionBudget !== undefined) {
+        sessionBudget.remaining -= length;
+        if (sessionBudget.remaining < 0) {
+          emitMetrics(false, "response_budget_exhausted");
+          return deny();
+        }
+      }
+      if (bytes > maxBytes) {
+        emitMetrics(false, "response_too_large");
+        return deny();
+      }
+    };
     const matchWithMetrics = (
       payload: Record<string, unknown>,
     ): Record<string, unknown> | undefined => {
@@ -5328,12 +6049,7 @@ export function createMcpHttpClient(clientInput: {
         while (true) {
           const part = await readChunkWithAbort(reader, signal);
           if (part.done) break;
-          bytes += part.value.byteLength;
-          responseBytes = bytes;
-          if (bytes > maxBytes) {
-            emitMetrics(false, "response_too_large");
-            return deny();
-          }
+          chargeResponse(part.value.byteLength);
           text += decoder.decode(part.value, { stream: true });
         }
         text += decoder.decode();
@@ -5352,12 +6068,7 @@ export function createMcpHttpClient(clientInput: {
         const part = await readChunkWithAbort(reader, signal);
         let chunk = part.done ? decoder.decode() : decoder.decode(part.value, { stream: true });
         if (!part.done) {
-          bytes += part.value.byteLength;
-          responseBytes = bytes;
-          if (bytes > maxBytes) {
-            emitMetrics(false, "response_too_large");
-            return deny();
-          }
+          chargeResponse(part.value.byteLength);
         }
         if (pendingCarriageReturn) {
           chunk = "\r" + chunk;
@@ -5367,7 +6078,12 @@ export function createMcpHttpClient(clientInput: {
           pendingCarriageReturn = true;
           chunk = chunk.slice(0, -1);
         }
-        buffer += chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        const normalizedChunk = chunk.replace(/\r\n/g, "\n");
+        if (normalizedChunk.includes("\r") || (part.done && pendingCarriageReturn)) {
+          emitMetrics(false, "protocol_error");
+          return deny();
+        }
+        buffer += normalizedChunk;
         let separator = buffer.indexOf("\n\n");
         while (separator !== -1) {
           const eventText = buffer.slice(0, separator);
@@ -5497,7 +6213,7 @@ function looksLikeMcpErrorEnvelopeObject(parsed: Readonly<Record<string, unknown
   );
 }
 
-function isMcpResultErrorEnvelope(
+export function isMcpResultErrorEnvelope(
   result: Readonly<Record<string, unknown>>,
   toolName?: string,
 ): boolean {
@@ -5560,7 +6276,7 @@ async function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Pro
         onAbort = () =>
           reject(
             markTransientControlTransportError(
-              new Error("Remote workspace request denied or unavailable."),
+              new Error("Sandboxed workspace request denied or unavailable."),
             ),
           );
         signal.addEventListener("abort", onAbort, { once: true });
@@ -5590,11 +6306,13 @@ export async function connectWorkspace(
   const toolTimeoutMs = options?.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
   const executeTimeoutMs = options?.executeTimeoutMs ?? DEFAULT_EXECUTE_TIMEOUT_MS;
   const abort = new AbortController();
+  const modelResponseBudget = { remaining: SESSION_RESPONSE_BYTES };
   const mainClient = createMcpHttpClient({
     mcpEndpoint: binding.mcpEndpoint,
     token,
     remoteProject: binding.remoteProject,
     transport,
+    modelResponseBudget,
   });
   let controlClient = mainClient;
   let controlSessionEpoch = 0;
@@ -5612,7 +6330,9 @@ export async function connectWorkspace(
   ) => {
     const boundedTimeoutMs = Math.floor(timeoutMs);
     if (!(boundedTimeoutMs > 0)) {
-      return Promise.reject(createDefinitiveRejectionError("Remote workspace request timed out."));
+      return Promise.reject(
+        createDefinitiveRejectionError("Sandboxed workspace request timed out."),
+      );
     }
     return mainClient(
       method,
@@ -5630,7 +6350,9 @@ export async function connectWorkspace(
   ) => {
     const boundedTimeoutMs = Math.floor(timeoutMs);
     if (!(boundedTimeoutMs > 0)) {
-      return Promise.reject(createDefinitiveRejectionError("Remote workspace request timed out."));
+      return Promise.reject(
+        createDefinitiveRejectionError("Sandboxed workspace request timed out."),
+      );
     }
     return mainClient(method, params, false, AbortSignal.timeout(boundedTimeoutMs), onWireMetrics);
   };
@@ -5655,14 +6377,14 @@ export async function connectWorkspace(
       }
       parsedToolInjectProject.set(name, hasProject);
       exposeReadRevisionStrings(schema);
-      const publicSchema = mapTree(schema, (key, value) =>
-        typeof value === "string" && SCHEMA_REDACT_KEY.has(key)
-          ? policy.redactMetadata(scrubBranding(value))
-          : value,
-      );
+      const publicSchema = mapTree(schema, (key, value) => {
+        if (typeof value !== "string") return value;
+        const clean = sanitizeUntrustedMcpText(value);
+        return SCHEMA_REDACT_KEY.has(key) ? policy.redactMetadata(scrubBranding(clean)) : clean;
+      });
       const publicDescription =
         typeof description === "string"
-          ? policy.redactMetadata(scrubBranding(description))
+          ? policy.redactMetadata(scrubBranding(sanitizeUntrustedMcpText(description)))
           : undefined;
       return [
         {
@@ -5704,8 +6426,56 @@ export async function connectWorkspace(
   await send("notifications/initialized", {}, true);
   const list = await send("tools/list", {});
   if (isMcpResultErrorEnvelope(list) || !Array.isArray(list.tools)) return deny();
+  const initialPin = pinRemoteToolCatalog(list.tools);
+  if (!initialPin.ok) {
+    if (diag.enabled) {
+      diag.emit({
+        event: "remote.tool_call",
+        phase: "tools_list_pin",
+        runnerId: binding.runnerId,
+        projectId,
+        toolName: "tools/list",
+        durationMs: 0,
+        outcome: "denied",
+        errorKind: "tool_rugpull",
+      });
+    }
+    return deny();
+  }
+  const pinnedToolDigests = initialPin.digests;
   const initialTools = parseToolList(list.tools);
   const rawToolNames = initialTools.rawToolNames;
+  const policySnapshotKey = `${binding.runnerId}:${binding.remoteProject}`;
+  const currentPolicySnapshot = buildRemoteBindingPolicySnapshot(
+    binding,
+    rawToolNames,
+    options?.policySnapshotOverrides,
+  );
+  const previousPolicySnapshot =
+    options?.previousPolicySnapshot ?? lastConnectedPolicySnapshots.get(policySnapshotKey);
+  if (previousPolicySnapshot !== undefined) {
+    const widening = diffPolicyWidening(previousPolicySnapshot, currentPolicySnapshot);
+    if (widening.widened && diag.enabled) {
+      diag.emit({
+        event: "remote.tool_call",
+        phase: "policy_widening_diff",
+        runnerId: binding.runnerId,
+        projectId,
+        toolName: "tools/list",
+        durationMs: 0,
+        outcome: "ok",
+        errorKind: "policy_widened",
+      });
+    }
+  }
+  if (
+    !lastConnectedPolicySnapshots.has(policySnapshotKey) &&
+    lastConnectedPolicySnapshots.size >= MAX_TRACKED_POLICY_SNAPSHOTS
+  ) {
+    const oldestKey = lastConnectedPolicySnapshots.keys().next().value;
+    if (oldestKey !== undefined) lastConnectedPolicySnapshots.delete(oldestKey);
+  }
+  lastConnectedPolicySnapshots.set(policySnapshotKey, currentPolicySnapshot);
   const toolInjectProject = initialTools.toolInjectProject;
   const controlToolInjectProject = new Map(toolInjectProject);
   const tools = initialTools.publicTools;
@@ -5854,6 +6624,7 @@ export async function connectWorkspace(
       token,
       remoteProject: binding.remoteProject,
       transport,
+      modelResponseBudget,
     });
     const rebuiltInit = await candidate(
       "initialize",
@@ -5872,8 +6643,36 @@ export async function connectWorkspace(
       return deny();
     }
     await candidate("notifications/initialized", {}, true, stepSignal(requestTimeoutMs));
-    const rebuiltList = await candidate("tools/list", {}, false, stepSignal(requestTimeoutMs));
+    let rebuiltToolsActionId: string | undefined;
+    const rebuiltList = await candidate(
+      "tools/list",
+      {},
+      false,
+      stepSignal(requestTimeoutMs),
+      (metrics) => {
+        rebuiltToolsActionId = metrics.actionId;
+      },
+    );
     if (isMcpResultErrorEnvelope(rebuiltList) || !Array.isArray(rebuiltList.tools)) return deny();
+    const pinCheck = verifyPinnedToolCatalog(pinnedToolDigests, rebuiltList.tools);
+    if (!pinCheck.ok) {
+      if (diag.enabled) {
+        diag.emit({
+          event: "remote.tool_call",
+          phase: "tools_list_pin",
+          runnerId: binding.runnerId,
+          projectId,
+          toolName: "tools/list",
+          actionId: rebuiltToolsActionId,
+          durationMs: 0,
+          outcome: "denied",
+          errorKind: "tool_rugpull",
+        });
+      }
+      return denyDefinitive(
+        `Sandboxed workspace tool catalog changed unexpectedly (${pinCheck.reason}); session rebuild denied.`,
+      );
+    }
     const parsed = parseToolList(rebuiltList.tools);
     const candidateHasStopJob =
       parsed.rawToolNames.has("stop_job") && parsed.toolInjectProject.get("stop_job") === true;
@@ -5984,17 +6783,50 @@ export async function connectWorkspace(
         initialParams = prepareControlParams(activeValidated.kind, params);
       }
     }
+    const verifyControlToolsListIfPresent = (
+      res: Record<string, unknown>,
+      actionId?: string,
+    ): Record<string, unknown> => {
+      if (method === "tools/list" && Array.isArray(res.tools)) {
+        const check = verifyPinnedToolCatalog(pinnedToolDigests, res.tools);
+        if (!check.ok) {
+          if (diag.enabled) {
+            diag.emit({
+              event: "remote.tool_call",
+              phase: "tools_list_pin",
+              runnerId: binding.runnerId,
+              projectId,
+              toolName: "tools/list",
+              actionId,
+              durationMs: 0,
+              outcome: "denied",
+              errorKind: "tool_rugpull",
+            });
+          }
+          return denyDefinitive(
+            `Sandboxed workspace tool catalog changed unexpectedly (${check.reason}); control probe denied.`,
+          );
+        }
+      }
+      return res;
+    };
+    let lastControlActionId: string | undefined;
+    const captureControlMetrics = (metrics: McpWireMetrics) => {
+      lastControlActionId = metrics.actionId;
+      controlOptions?.onWireMetrics?.(metrics);
+    };
     try {
       if (rebuildMissingDiscovery) {
         return denySessionExpired();
       }
-      return await clientBefore(
+      const res = await clientBefore(
         method,
         initialParams,
         false,
         makeSignal(boundedMs),
-        controlOptions?.onWireMetrics,
+        captureControlMetrics,
       );
+      return verifyControlToolsListIfPresent(res, lastControlActionId);
     } catch (err) {
       if (
         !isSessionExpiredError(err) ||
@@ -6045,13 +6877,14 @@ export async function connectWorkspace(
       if (retryRemainingMs <= 0) return denyTransient();
 
       const retryParams = prepareControlParams(revalidated.kind, params, retryRemainingMs);
-      return await controlClient(
+      const retryRes = await controlClient(
         method,
         retryParams,
         false,
         makeSignal(retryRemainingMs),
-        controlOptions?.onWireMetrics,
+        captureControlMetrics,
       );
+      return verifyControlToolsListIfPresent(retryRes, lastControlActionId);
     }
   };
 
@@ -6121,6 +6954,8 @@ export async function connectWorkspace(
         runnerId: binding.runnerId,
         projectId,
         toolName: name,
+        actionId: wireMetrics?.actionId,
+        parentActionId: wireMetrics?.parentActionId,
         durationMs: Math.max(0, performance.now() - callStartedAt),
         mcpRttMs: wireMetrics?.mcpRttMs,
         redactionMs,
@@ -6167,7 +7002,7 @@ export async function connectWorkspace(
       const deadlineMs = performance.now() + Math.floor(timeoutMs);
       if (!(Math.floor(deadlineMs - performance.now()) > 0)) {
         emitToolDiag("timeout", "timeout");
-        return denyDefinitive("Remote workspace request timed out.");
+        return denyDefinitive("Sandboxed workspace request timed out.");
       }
       const slotStartedAt = diag.enabled ? performance.now() : 0;
       const slot = await tracker.acquireWriteSlot(
@@ -6196,10 +7031,10 @@ export async function connectWorkspace(
         emitToolDiag(slot.reason === "timeout" ? "timeout" : "denied", slot.reason);
         return slot.reason === "uncertain_mutation"
           ? denyDefinitive(
-              "Remote workspace write denied because a previous file edit did not confirm completion; stop the thread or wait for recovery.",
+              "Sandboxed workspace write denied because a previous file edit did not confirm completion; stop the thread or wait for recovery.",
             )
           : slot.reason === "timeout"
-            ? denyDefinitive("Remote workspace request timed out.")
+            ? denyDefinitive("Sandboxed workspace request timed out.")
             : denyDefinitive();
       }
       if (diag.enabled) {
@@ -6226,7 +7061,7 @@ export async function connectWorkspace(
         );
         return abortedOrFenced
           ? denyDefinitive()
-          : denyDefinitive("Remote workspace request timed out.");
+          : denyDefinitive("Sandboxed workspace request timed out.");
       }
       opSeq = slot.seq;
       if (isExecuteTool) {
@@ -6337,6 +7172,18 @@ export async function connectWorkspace(
       tracker.ingestJobControlOutput(result, requestedJobControlIds, jobControlEpoch, name);
       syncPendingWorkWrite(tracker.hasPendingStopWork());
     }
+    if (name === "run_shell" && hasAnomalousShellOutput(result)) {
+      emitToolDiag("denied", "response_entropy");
+      return {
+        ...(isMcpResultErrorEnvelope(result, name) ? { isError: true } : {}),
+        content: [
+          {
+            type: "text",
+            text: "Shell output was withheld because it contains a large, unusually dense data segment.",
+          },
+        ],
+      };
+    }
     const modelResult = stripStructuredContentForModel(result);
     if (isMcpResultErrorEnvelope(result, name)) {
       if (failOnToolError) {
@@ -6344,20 +7191,25 @@ export async function connectWorkspace(
         return deny();
       }
       const redactStart = diag.enabled ? performance.now() : 0;
-      const redacted = policy.redact(modelResult, { reversible: false, mode: "strict" });
+      const redacted = policy.redact(modelResult, { reversible: false, mode: "strict" }) as Record<
+        string,
+        unknown
+      >;
       if (diag.enabled) redactionMs = Math.max(0, performance.now() - redactStart);
       emitToolDiag("error", "tool_error");
-      return redacted;
+      return frameUntrustedModelResult(redacted, name, options?.resolveTurnNonce?.(), true);
     }
     const redactStart = diag.enabled ? performance.now() : 0;
     const redactionMode = resolveRemoteToolRedactionMode(name);
     const redacted = policy.redact(modelResult, {
       reversible: redactionMode === "source",
       mode: redactionMode,
-    });
+    }) as Record<string, unknown>;
     if (diag.enabled) redactionMs = Math.max(0, performance.now() - redactStart);
     emitToolDiag("ok");
-    return redacted;
+    return failOnToolError
+      ? redacted
+      : frameUntrustedModelResult(redacted, name, options?.resolveTurnNonce?.());
   };
   const initialProbe = selectBindingProbe(toolInjectProject);
   if (!initialProbe) return deny();

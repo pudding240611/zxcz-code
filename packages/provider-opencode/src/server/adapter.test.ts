@@ -3943,7 +3943,7 @@ describe("OpenCodeAdapterV2", () => {
           },
         );
         const workspaceInstructionsWithoutMcp =
-          "WebCodex is unavailable. Leave the placeholder checkout alone.";
+          "Remote workspace tools are unavailable. Leave the placeholder checkout alone.";
         yield* harness.startTurn("hello", harness.providerThread, {
           ...harness.policy,
           workspaceInstructions: "Use remote_read_files and remote_edit_files.",

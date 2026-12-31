@@ -154,34 +154,158 @@ const KATEX_MATHML_ATTRIBUTES = new Set([
 
 let purifier: ReturnType<typeof DOMPurify> | null = null;
 
+const EXTERNAL_URL_FUNC_PATTERN = /url\s*\(\s*['"]?\s*(?!#)/i;
+const EXTERNAL_SCHEME_PATTERN = /(?:^|[\s,(;'"])(?:https?:|\/\/|data:|javascript:|vbscript:)/i;
+const FORBIDDEN_SVG_TAGS = new Set([
+  "a",
+  "script",
+  "style",
+  "image",
+  "feimage",
+  "iframe",
+  "object",
+  "embed",
+  "link",
+  "meta",
+  "base",
+]);
+const FORBIDDEN_SVG_ATTRS = new Set(["style", "href", "xlink:href", "src", "srcset"]);
+const SAFE_PELE_VAR_VALUE_PATTERN = /^[#a-zA-Z0-9(),.%\s_-]+$/;
+
+/** Linear check for external URI references or CSS imports that could leak client IP. */
+export function hasExternalSvgReference(value: string): boolean {
+  const normalized = value.replace(/[\u0000-\u0020]+/g, " ").trim();
+  if (normalized.length === 0) return false;
+  if (/@import\b/i.test(normalized) || /expression\s*\(/i.test(normalized)) return true;
+  if (EXTERNAL_URL_FUNC_PATTERN.test(normalized)) return true;
+  return EXTERNAL_SCHEME_PATTERN.test(normalized);
+}
+
+function parseSafePeleStyleDeclarations(style: string): Map<string, string> {
+  const declarations = new Map<string, string>();
+  for (const part of style.split(";")) {
+    const colon = part.indexOf(":");
+    if (colon <= 0) continue;
+    const name = part.slice(0, colon).trim().toLowerCase();
+    const value = part.slice(colon + 1).trim();
+    if (!name || !value || hasExternalSvgReference(value)) continue;
+    declarations.set(name, value);
+  }
+  return declarations;
+}
+
+/**
+ * Pele puts internal CSS variables (`--_s: var(--pele-surface, #f3f3f3)`) and `rx` in inline
+ * `style` attributes. Resolve safe Pele declarations into SVG attributes before DOMPurify strips
+ * every `style` attribute so theming works without allowing arbitrary inline styles.
+ */
+function inlineSafePeleStyles(svg: string): string {
+  const rootMatch = /^<svg\b[^>]*>/.exec(svg);
+  if (!rootMatch) return svg;
+  const rootTag = rootMatch[0];
+  const rootStyleMatch = /\sstyle="([^"]*)"/.exec(rootTag);
+  const declared = rootStyleMatch
+    ? parseSafePeleStyleDeclarations(rootStyleMatch[1]!)
+    : new Map<string, string>();
+
+  const resolveVar = (value: string, depth = 0): string => {
+    if (depth > 6 || hasExternalSvgReference(value)) return "";
+    return value.replace(
+      /var\((--_[\w-]+)(?:,\s*((?:[^()]|\([^()]*\))*))?\)/g,
+      (_match, name: string, fallback: string | undefined) => {
+        const mapped = declared.get(name);
+        if (mapped && SAFE_PELE_VAR_VALUE_PATTERN.test(mapped)) {
+          return resolveVar(mapped, depth + 1);
+        }
+        return fallback ? resolveVar(fallback, depth + 1) : "";
+      },
+    );
+  };
+
+  const body = svg
+    .slice(rootTag.length)
+    .replace(/\sstyle="([^"]*)"/g, (_match, styleValue: string) => {
+      const attrs: string[] = [];
+      for (const [name, rawVal] of parseSafePeleStyleDeclarations(styleValue)) {
+        if (name !== "rx" && name !== "ry") continue;
+        const resolved = resolveVar(rawVal);
+        const numeric = /^(?:var\(--pele-radius,\s*)?(-?[\d.]+)(?:px)?\)?$/.exec(resolved)?.[1];
+        if (numeric) attrs.push(` ${name}="${numeric}"`);
+      }
+      return attrs.join("");
+    });
+
+  return (rootTag + body).replace(
+    /(\s[\w:-]+=")([^"]*)"/g,
+    (match, prefix: string, value: string) => {
+      if (!value.includes("var(--_")) return match;
+      const resolved = resolveVar(value);
+      return resolved && !hasExternalSvgReference(resolved) ? `${prefix}${resolved}"` : match;
+    },
+  );
+}
+
+function stripExternalSvgReferences(root: ParentNode, allowForeignObject: boolean): void {
+  const stack: Array<Element> = [...root.children];
+  while (stack.length > 0) {
+    const element = stack.pop()!;
+    const tag = element.tagName.toLowerCase();
+    if (
+      FORBIDDEN_SVG_TAGS.has(tag) ||
+      (!allowForeignObject && tag === "foreignobject") ||
+      (!allowForeignObject && tag === "img")
+    ) {
+      element.remove();
+      continue;
+    }
+    for (const attr of Array.from(element.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (
+        name.startsWith("on") ||
+        FORBIDDEN_SVG_ATTRS.has(name) ||
+        hasExternalSvgReference(attr.value)
+      ) {
+        element.removeAttribute(attr.name);
+      }
+    }
+    for (const child of element.children) {
+      stack.push(child);
+    }
+  }
+}
+
 // Diagrams can come from untrusted PR descriptions. Pele escapes labels and
 // links and images are off, so this is defense in depth against anything that
 // could navigate, run script, or fetch remote content.
-function sanitizeDiagramSvg(svg: string): Node {
+export function sanitizeDiagramSvg(svg: string): Node {
   purifier ??= DOMPurify(window);
-  return purifier.sanitize(svg, {
-    FORBID_ATTR: ["href", "xlink:href", "src", "srcset"],
-    FORBID_TAGS: ["a", "image", "foreignObject", "style"],
+  const fragment = purifier.sanitize(inlineSafePeleStyles(svg), {
+    FORBID_ATTR: ["style", "href", "xlink:href", "src", "srcset"],
+    FORBID_TAGS: ["a", "image", "feImage", "foreignObject", "script", "style"],
     USE_PROFILES: { svg: true, svgFilters: true },
     RETURN_DOM_FRAGMENT: true,
   });
+  stripExternalSvgReferences(fragment, false);
+  return fragment;
 }
 
 // Pele puts MathML labels in a <foreignObject> with an HTML <div> around them.
-function sanitizeMathDiagramSvg(svg: string): Node {
+export function sanitizeMathDiagramSvg(svg: string): Node {
   purifier ??= DOMPurify(window);
-  return purifier.sanitize(svg, {
+  const fragment = purifier.sanitize(inlineSafePeleStyles(svg), {
     // DOMPurify still only accepts <math> under an HTML parent and checks every
     // MathML child's namespace.
     ADD_TAGS: ["foreignObject", ...KATEX_MATHML_TAGS],
     ADD_ATTR: (attribute, tagName) =>
       KATEX_MATHML_TAGS.has(tagName) && KATEX_MATHML_ATTRIBUTES.has(attribute),
     HTML_INTEGRATION_POINTS: { foreignobject: true },
-    FORBID_ATTR: ["href", "xlink:href", "src", "srcset"],
-    FORBID_TAGS: ["a", "img", "image", "script", "style"],
+    FORBID_ATTR: ["style", "href", "xlink:href", "src", "srcset"],
+    FORBID_TAGS: ["a", "img", "image", "feImage", "script", "style"],
     USE_PROFILES: { svg: true, svgFilters: true, html: true },
     RETURN_DOM_FRAGMENT: true,
   });
+  stripExternalSvgReferences(fragment, true);
+  return fragment;
 }
 
 // Pele colors diagrams through these, which a standalone image cannot inherit.
@@ -286,7 +410,10 @@ export function MermaidDiagram({
           if (svg) onExpand(diagramImageUrl(svg));
         }}
       >
-        <span ref={mountDiagram} className="flex w-full justify-center" />
+        <span
+          ref={mountDiagram}
+          className="flex w-full justify-center [&_svg]:h-auto [&_svg]:max-w-full"
+        />
       </button>
     </div>
   );

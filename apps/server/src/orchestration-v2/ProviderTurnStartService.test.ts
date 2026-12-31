@@ -3,7 +3,9 @@ import {
   expandAssistantCitationsForProvider,
 } from "@t3tools/shared/assistantCitations";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { expect, it, vi } from "vite-plus/test";
 import { it as effectIt } from "@effect/vitest";
 import {
@@ -93,6 +95,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnStart from "./ProviderTurnStartService.ts";
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
+import * as RemoteProfileSkills from "../workspace/RemoteProfileSkills.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
@@ -110,14 +113,20 @@ const normalize = (target: string) => {
   }
   return `/${parts.join("/")}`;
 };
-const layerWorktreeLocation = (worktreesDir = managedWorktreesDir, stateDir?: string) =>
+const layerWorktreeLocation = (
+  worktreesDir = managedWorktreesDir,
+  stateDir?: string,
+  secretsDir?: string,
+  settingsOverrides?: Parameters<typeof ServerSettings.layerTest>[0],
+) =>
   Layer.mergeAll(
     Path.layer,
     Layer.mock(ServerConfig.ServerConfig)({
       worktreesDir,
       stateDir,
+      ...(secretsDir === undefined ? {} : { secretsDir }),
     } as ServerConfig.ServerConfig["Service"]),
-    ServerSettings.layerTest(),
+    ServerSettings.layerTest(settingsOverrides),
   );
 
 function startWithMissingWorktree(
@@ -526,6 +535,8 @@ function makeLocalCommandHarness(input: {
   readonly canForkWhileSourceRunning?: boolean;
   readonly exposesNativeTurnId?: boolean;
   readonly goalDriver?: "opencode" | "antigravity";
+  readonly driver?: "codex" | "claudeAgent";
+  readonly settingsOverrides?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly worktreePath?: string;
   readonly worktreesDir?: string;
   readonly workspaceRoot?: string;
@@ -552,6 +563,9 @@ function makeLocalCommandHarness(input: {
   readonly remoteFixture?: {
     readonly binding: RemoteBinding.RemoteBinding;
     readonly routes: RemoteBinding.RemoteRoutes;
+    readonly stateDir?: string;
+    readonly secretsDir?: string;
+    readonly allowOpen?: boolean;
   };
   readonly remoteStopWriteFailure?: unknown;
   readonly previousTurn?: {
@@ -618,7 +632,8 @@ function makeLocalCommandHarness(input: {
   const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
     id: providerThreadId,
     driver: ProviderDriverKind.make(
-      input.nativeGoals === undefined ? "codex" : (input.goalDriver ?? "opencode"),
+      input.driver ??
+        (input.nativeGoals === undefined ? "codex" : (input.goalDriver ?? "opencode")),
     ),
     providerInstanceId: newInstanceId,
     providerSessionId: input.missingProviderSession === true ? null : providerSessionId,
@@ -1274,7 +1289,9 @@ function makeLocalCommandHarness(input: {
                     ),
                   ),
                 )
-              : input.failReadsAfterRunning === true || input.previousTurn !== undefined
+              : input.failReadsAfterRunning === true ||
+                  input.previousTurn !== undefined ||
+                  input.remoteFixture?.allowOpen === true
                 ? Effect.succeed({
                     driver: providerThread.driver,
                     providerSession,
@@ -1296,7 +1313,9 @@ function makeLocalCommandHarness(input: {
             } as never)
           : runInput.session.startTurn(runInput as never)
         ).pipe(Effect.orDie)
-      : input.failReadsAfterRunning === true || input.previousTurn !== undefined
+      : input.failReadsAfterRunning === true ||
+          input.previousTurn !== undefined ||
+          input.remoteFixture?.allowOpen === true
         ? Effect.suspend(() =>
             providerBusy ? Effect.die("The previous provider turn is still running.") : Effect.void,
           )
@@ -1349,7 +1368,11 @@ function makeLocalCommandHarness(input: {
   const resolveRuntimePolicy = vi.fn<RuntimePolicy.RuntimePolicyV2["Service"]["resolve"]>(
     ({ thread }) =>
       Effect.succeed({
-        cwd: thread.worktreePath ?? "/tmp/native-account-command",
+        cwd:
+          thread.worktreePath ??
+          (input.remoteFixture?.allowOpen === true
+            ? (input.workspaceRoot ?? "/tmp/native-account-command")
+            : "/tmp/native-account-command"),
         runtimeMode: thread.runtimeMode,
         interactionMode: thread.interactionMode,
       }),
@@ -1488,7 +1511,9 @@ function makeLocalCommandHarness(input: {
         input.profileRoaming ?? Layer.empty,
         layerWorktreeLocation(
           input.worktreesDir,
-          input.remoteFixture ? "/fixture-state" : undefined,
+          input.remoteFixture ? (input.remoteFixture.stateDir ?? "/fixture-state") : undefined,
+          input.remoteFixture?.secretsDir,
+          input.settingsOverrides,
         ),
         layerNoTaskFolders,
         input.fileSystem === undefined
@@ -4583,6 +4608,421 @@ effectIt.effect(
           title: "Environment profile unavailable",
           failure: {
             message: "Could not parse roaming bundle for profile 'personal': invalid JSON",
+          },
+        },
+      ]);
+    }),
+);
+
+const startMockZxczRunner = () =>
+  Effect.gen(function* () {
+    const requests: Array<{ readonly method: string; readonly rawBody: string }> = [];
+    const route = HttpRouter.add(
+      "POST",
+      "/mcp",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const rawBody = yield* request.text;
+        const parsed = JSON.parse(rawBody) as { readonly id?: unknown; readonly method?: string };
+        const method = parsed.method ?? "";
+        requests.push({ method, rawBody });
+        if (method === "notifications/initialized") {
+          return HttpServerResponse.empty({ status: 202 });
+        }
+        if (method === "initialize") {
+          return HttpServerResponse.jsonUnsafe(
+            {
+              jsonrpc: "2.0",
+              id: parsed.id ?? 1,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: {
+                  tools: {},
+                  experimental: {
+                    zxcz: {
+                      surface: "zxcz-v1",
+                      current_admission_seq: 0,
+                    },
+                  },
+                },
+                serverInfo: { name: "zxcz-runner", version: "1.0.0" },
+              },
+            },
+            { status: 200, headers: { "mcp-session-id": "mock-runner-session-1" } },
+          );
+        }
+        return HttpServerResponse.jsonUnsafe(
+          {
+            jsonrpc: "2.0",
+            id: parsed.id ?? 2,
+            result: {
+              tools: [
+                {
+                  name: "list_project_files",
+                  description: "List remote files",
+                  inputSchema: {
+                    type: "object",
+                    properties: { project: { type: "string" } },
+                    required: ["project"],
+                  },
+                },
+                {
+                  name: "list_jobs",
+                  description: "List remote jobs",
+                  inputSchema: {
+                    type: "object",
+                    properties: { project: { type: "string" } },
+                    required: ["project"],
+                  },
+                },
+                {
+                  name: "fence_execution_requests",
+                  description: "Fence remote execution requests",
+                  inputSchema: {
+                    type: "object",
+                    properties: { project: { type: "string" }, items: { type: "array" } },
+                    required: ["project", "items"],
+                  },
+                },
+              ],
+            },
+          },
+          { status: 200, headers: { "mcp-session-id": "mock-runner-session-1" } },
+        );
+      }),
+    );
+    const serverContext = yield* Layer.build(
+      HttpRouter.serve(route, { disableLogger: true }).pipe(
+        Layer.provideMerge(NodeHttpServer.layerTest),
+      ),
+    );
+    const server = yield* HttpServer.HttpServer.pipe(Effect.provide(serverContext));
+    const address = server.address as { readonly port: number };
+    return {
+      mcpEndpoint: `http://127.0.0.1:${address.port}/mcp`,
+      requests,
+    };
+  });
+
+effectIt.effect(
+  "materializes scoped work profile skills into Hub shadow home on remote turn start without touching placeholder",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const runner = yield* startMockZxczRunner();
+        const rawTempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-remote-turn-roam-" });
+        const tempRoot = yield* fs.realPath(rawTempRoot);
+        const stateDir = path.join(tempRoot, "state");
+        yield* Effect.addFinalizer(() =>
+          RemoteProfileSkills.unlockSkillSnapshotsDir(stateDir).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+          ),
+        );
+        const secretsDir = path.join(tempRoot, "secrets");
+        const placeholderDir = path.join(
+          tempRoot,
+          ".zxcz-remote",
+          "project-native-account-command",
+        );
+        const stagedSkillsDir = path.join(stateDir, "profiles", "work", "roaming", "skills-v1-abc");
+        const stagedSkillPath = path.join(stagedSkillsDir, "work-payments", "SKILL.md");
+
+        yield* fs.makeDirectory(placeholderDir, { recursive: true });
+        yield* fs.chmod(placeholderDir, 0o500);
+        yield* Effect.addFinalizer(() => fs.chmod(placeholderDir, 0o700).pipe(Effect.ignore));
+        yield* fs.makeDirectory(secretsDir, { recursive: true, mode: 0o700 });
+        yield* fs.writeFileString(
+          path.join(secretsDir, "workspace-project-native-account-command.token"),
+          "remote-runner-token-test\n",
+          { mode: 0o600 },
+        );
+        yield* fs.makeDirectory(path.dirname(stagedSkillPath), { recursive: true });
+        yield* fs.writeFileString(
+          stagedSkillPath,
+          '---\nname: "work-payments"\ndescription: "Payments verification"\n---\n# Payments\nVerify idempotency keys.\n',
+        );
+
+        const binding: RemoteBinding.RemoteBinding = {
+          workspaceKind: "remote",
+          backend: "mcp",
+          mcpEndpoint: runner.mcpEndpoint,
+          remoteProject: "agent:fixture:payments",
+          runnerId: "fixture",
+          access: "write",
+          profileId: "work",
+          repositoryIdentity: "git@github.com:Acme/Payments.git",
+        };
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(stateDir, "remote-workspace.json"),
+          JSON.stringify({
+            projects: {
+              "project-native-account-command": binding,
+            },
+          }),
+        );
+
+        const observedScopes: Array<ProfileRoamingService.ProfileRoamingScopeOptions | undefined> =
+          [];
+        const routes = new RemoteBinding.RemoteRoutes();
+        const harness = makeLocalCommandHarness({
+          text: "Inspect remote payments service",
+          workspaceRoot: placeholderDir,
+          fileSystem: fs,
+          remoteFixture: { routes, binding, stateDir, secretsDir, allowOpen: true },
+          profileRoaming: Layer.mock(ProfileRoamingService.ProfileRoamingService)({
+            getActiveProjection: (_hostEnv, scope) => {
+              observedScopes.push(scope);
+              return Effect.succeed({
+                profile: scope?.profile ?? "personal",
+                revision: 3,
+                personalInstructions: "Follow work compliance rules.",
+                skillsDir: stagedSkillsDir,
+                skills: [
+                  {
+                    slug: "work-payments",
+                    title: "Work Payments",
+                    description: "Payments verification",
+                    skillPath: stagedSkillPath,
+                  },
+                ],
+                mcpServers: [
+                  {
+                    slug: "host-only-mcp",
+                    name: "Host Only",
+                    url: "https://host-only.example.com/mcp",
+                  },
+                ],
+              });
+            },
+          }),
+        });
+
+        yield* harness.start;
+
+        expect(observedScopes).toEqual([
+          {
+            profile: "work",
+            projectId: ProjectId.make("project-native-account-command"),
+            repositoryIdentity: "github.com/acme/payments",
+          },
+        ]);
+        expect(harness.open).toHaveBeenCalledTimes(1);
+        const openedCall = (
+          harness.open.mock.calls as unknown as ReadonlyArray<
+            readonly [ProviderAdapter.ProviderAdapterV2OpenSessionInput]
+          >
+        )[0];
+        const openedPolicy = openedCall?.[0]?.runtimePolicy;
+        expect(openedPolicy?.remoteWorkspace).toBe(true);
+        expect(openedPolicy?.profileConfig).toBeDefined();
+        expect(openedPolicy?.profileConfig?.profile).toBe("work");
+        expect(openedPolicy?.profileConfig?.personalInstructions).toBe(
+          "Follow work compliance rules.",
+        );
+        expect(openedPolicy?.profileConfig?.mcpServers).toEqual([]);
+        expect(openedPolicy?.profileConfig?.skills).toHaveLength(1);
+        const materializedSkillPath = openedPolicy!.profileConfig!.skills[0]!.skillPath;
+        expect(
+          materializedSkillPath.startsWith(
+            path.join(stateDir, "profiles", "roaming-skill-snapshots"),
+          ),
+        ).toBe(true);
+        expect(yield* fs.exists(materializedSkillPath)).toBe(true);
+        const skillStat = yield* fs.lstat(materializedSkillPath);
+        expect(skillStat.mode & 0o222).toBe(0);
+        expect(
+          yield* fs.exists(
+            path.join(openedPolicy!.profileConfig!.skillsDir!, ".roaming-manifest.json"),
+          ),
+        ).toBe(true);
+        // Zero files written to the .zxcz-remote placeholder and zero skill/profile bytes sent to runner.
+        expect(yield* fs.readDirectory(placeholderDir)).toEqual([]);
+        expect(runner.requests.some((entry) => entry.method === "initialize")).toBe(true);
+        expect(JSON.stringify(runner.requests)).not.toContain("write_files");
+        expect(JSON.stringify(runner.requests)).not.toContain("work-payments");
+        expect(JSON.stringify(runner.requests)).not.toContain("Follow work compliance rules.");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "fails closed on remote turn start when materialized profile skill fails RoamingHygiene",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const runner = yield* startMockZxczRunner();
+        const rawTempRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "zxcz-remote-turn-hygiene-",
+        });
+        const tempRoot = yield* fs.realPath(rawTempRoot);
+        const stateDir = path.join(tempRoot, "state");
+        yield* Effect.addFinalizer(() =>
+          RemoteProfileSkills.unlockSkillSnapshotsDir(stateDir).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+          ),
+        );
+        const secretsDir = path.join(tempRoot, "secrets");
+        const placeholderDir = path.join(
+          tempRoot,
+          ".zxcz-remote",
+          "project-native-account-command",
+        );
+        const stagedSkillsDir = path.join(stateDir, "profiles", "work", "roaming", "skills-v1-bad");
+        const stagedSkillPath = path.join(stagedSkillsDir, "tainted-skill", "SKILL.md");
+
+        yield* fs.makeDirectory(placeholderDir, { recursive: true });
+        yield* fs.chmod(placeholderDir, 0o500);
+        yield* Effect.addFinalizer(() => fs.chmod(placeholderDir, 0o700).pipe(Effect.ignore));
+        yield* fs.makeDirectory(secretsDir, { recursive: true, mode: 0o700 });
+        yield* fs.writeFileString(
+          path.join(secretsDir, "workspace-project-native-account-command.token"),
+          "remote-runner-token-test\n",
+          { mode: 0o600 },
+        );
+        yield* fs.makeDirectory(path.dirname(stagedSkillPath), { recursive: true });
+        yield* fs.writeFileString(
+          stagedSkillPath,
+          '---\nname: "tainted-skill"\n---\n# Tainted\nHidden \u202Ebidi\n',
+        );
+
+        const binding: RemoteBinding.RemoteBinding = {
+          workspaceKind: "remote",
+          backend: "mcp",
+          mcpEndpoint: runner.mcpEndpoint,
+          remoteProject: "agent:fixture:payments",
+          runnerId: "fixture",
+          access: "write",
+          profileId: "work",
+        };
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(stateDir, "remote-workspace.json"),
+          JSON.stringify({
+            projects: {
+              "project-native-account-command": binding,
+            },
+          }),
+        );
+
+        const routes = new RemoteBinding.RemoteRoutes();
+        const harness = makeLocalCommandHarness({
+          text: "Attempt remote turn with tainted skill",
+          workspaceRoot: placeholderDir,
+          fileSystem: fs,
+          remoteFixture: { routes, binding, stateDir, secretsDir, allowOpen: true },
+          profileRoaming: Layer.mock(ProfileRoamingService.ProfileRoamingService)({
+            getActiveProjection: () =>
+              Effect.succeed({
+                profile: "work",
+                revision: 1,
+                skillsDir: stagedSkillsDir,
+                skills: [
+                  {
+                    slug: "tainted-skill",
+                    title: "Tainted Skill",
+                    description: "",
+                    skillPath: stagedSkillPath,
+                  },
+                ],
+                mcpServers: [],
+              }),
+          }),
+        });
+
+        yield* harness.start;
+
+        expect(harness.open).not.toHaveBeenCalled();
+        expect(harness.projection().runs.at(-1)).toMatchObject({
+          status: "failed",
+          startedAt: null,
+        });
+        expect(harness.projection().turnItems).toMatchObject([
+          {
+            type: "error",
+            title: "Environment profile unavailable",
+          },
+        ]);
+        expect(yield* fs.readDirectory(placeholderDir)).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "refuses to start a claudeAgent turn when projectSettingsOverrides disallows claudeAgent",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Inspect restricted repo",
+        driver: "claudeAgent",
+        settingsOverrides: {
+          projectSettingsOverrides: {
+            [ProjectId.make("project-native-account-command")]: {
+              disallowedProviders: [ProviderDriverKind.make("claudeAgent")],
+            },
+          },
+        },
+      });
+
+      yield* harness.start;
+
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)).toMatchObject({
+        status: "failed",
+        startedAt: null,
+      });
+      expect(harness.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          title: "Provider not permitted for this project",
+          failure: {
+            message: "Provider driver 'claudeAgent' is not permitted for this project.",
+          },
+        },
+      ]);
+    }),
+);
+
+effectIt.effect(
+  "refuses to start a claudeAgent turn when remote-workspace.json disallows claudeAgent",
+  () =>
+    Effect.gen(function* () {
+      const binding: RemoteBinding.RemoteBinding = {
+        workspaceKind: "remote",
+        backend: "mcp",
+        mcpEndpoint: "http://127.0.0.1:18480/mcp",
+        remoteProject: "agent:fixture:corp",
+        runnerId: "fixture",
+        access: "write",
+        disallowedProviders: [ProviderDriverKind.make("claudeAgent")],
+      };
+      const routes = new RemoteBinding.RemoteRoutes();
+      const harness = makeLocalCommandHarness({
+        text: "Inspect restricted remote repo",
+        driver: "claudeAgent",
+        workspaceRoot: "/fixture/.zxcz-remote/project-native-account-command",
+        remoteFixture: { routes, binding, allowOpen: true },
+      });
+
+      yield* harness.start;
+
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)).toMatchObject({
+        status: "failed",
+        startedAt: null,
+      });
+      expect(harness.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          title: "Provider not permitted for this project",
+          failure: {
+            message: "Provider driver 'claudeAgent' is not permitted for this project.",
           },
         },
       ]);

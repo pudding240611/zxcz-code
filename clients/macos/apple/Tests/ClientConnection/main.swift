@@ -80,7 +80,9 @@ private final class Core: ZxczClientCore, @unchecked Sendable {
     }
     func setRpcGate(_ gate: Gate?) { recordsLock.withLock { rpcGate = gate } }
     func setActionGate(_ gate: Gate?) { recordsLock.withLock { actionGate = gate } }
+    private var sendError: Error?
     func setSendGate(_ gate: Gate?) { recordsLock.withLock { sendGate = gate } }
+    func setSendError(_ error: Error?) { recordsLock.withLock { sendError = error } }
     func setDispatchGate(_ gate: Gate?) { recordsLock.withLock { dispatchGate = gate } }
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
@@ -441,6 +443,9 @@ private final class Core: ZxczClientCore, @unchecked Sendable {
         }
         gate1?.hold()
         gate2?.hold()
+        if let err = recordsLock.withLock({ sendError }) {
+            throw err
+        }
         return recordsLock.withLock {
             recordedSentMessages.append((env: msg.environment, thread: msg.thread, text: msg.text, steerRunId: msg.steerRunId))
             let clears = nextSendClearsDraft
@@ -548,8 +553,10 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
         rows: [], pendingRequests: [request], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
     let config = FfiProviderEntry(instanceId: "p", driver: "test", displayName: "A provider", enabled: true,
-                                  installed: true, version: nil, status: "", statusMessage: nil, authStatus: "unknown", authEmail: nil,
-                                  usageUnavailableMessage: nil, canAuthenticate: false, canLogout: false, canInstall: false, isDefault: false,
+                                  installed: true, version: nil, status: "", message: nil,
+                                  authStatus: "unknown", authType: nil, authLabel: nil, authEmail: nil,
+                                  usageUnavailableMessage: nil,
+                                  canAuthenticate: false, canLogout: false, canInstall: false, isDefault: false,
                                   supportsPlanMode: false, models: [])
     let quota = FfiQuotaAccount(sourceLabel: "A quota", accountId: "a", driver: "test", email: nil, plan: nil, windows: [])
     let telemetry = FfiHostTelemetry(readAt: "A", cpuPercent: 1, rssBytes: 1, processCount: 1)
@@ -2167,8 +2174,10 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     // Antigravity thread starting at Auto (no options) picks up catalog reasoningOptionId ("thought_level").
     let agyProvider = FfiProviderEntry(
         instanceId: "agy-1", driver: "antigravity", displayName: "Antigravity", enabled: true,
-        installed: true, version: nil, status: "ready", statusMessage: nil, authStatus: "authenticated", authEmail: nil,
-        usageUnavailableMessage: nil, canAuthenticate: true, canLogout: true, canInstall: false, isDefault: false,
+        installed: true, version: nil, status: "ready", message: nil,
+        authStatus: "authenticated", authType: nil, authLabel: nil, authEmail: nil,
+        usageUnavailableMessage: nil,
+        canAuthenticate: true, canLogout: true, canInstall: false, isDefault: false,
         supportsPlanMode: true,
         models: [
             .init(
@@ -2294,8 +2303,10 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     // Canonical modelSelection lacking a provider hint preserves its explicit instanceId when missing from the catalog.
     let codexPersonal = FfiProviderEntry(
         instanceId: "codex-personal", driver: "codex", displayName: "Codex Personal", enabled: true,
-        installed: true, version: nil, status: "ready", statusMessage: nil, authStatus: "authenticated", authEmail: nil,
-        usageUnavailableMessage: nil, canAuthenticate: true, canLogout: true, canInstall: true, isDefault: false,
+        installed: true, version: nil, status: "ready", message: nil,
+        authStatus: "authenticated", authType: nil, authLabel: nil, authEmail: nil,
+        usageUnavailableMessage: nil,
+        canAuthenticate: true, canLogout: true, canInstall: true, isDefault: false,
         supportsPlanMode: true, models: [.init(slug: "gpt-5", name: "GPT-5", reasoningOptionId: nil, reasoningOptions: [], excludedReasoningOptionIds: [])]
     )
     obs.onConfigUpdated(providers: [codexPersonal], quotaAccounts: [])
@@ -2366,8 +2377,10 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     // ACP mode descriptor with id "variant" is excluded from effort reading and writing, preserving the mode option.
     let acpModeProvider = FfiProviderEntry(
         instanceId: "acp-1", driver: "acp", displayName: "ACP Agent", enabled: true,
-        installed: true, version: nil, status: "ready", statusMessage: nil, authStatus: "unknown", authEmail: nil,
-        usageUnavailableMessage: nil, canAuthenticate: false, canLogout: false, canInstall: false, isDefault: false,
+        installed: true, version: nil, status: "ready", message: nil,
+        authStatus: "unknown", authType: nil, authLabel: nil, authEmail: nil,
+        usageUnavailableMessage: nil,
+        canAuthenticate: false, canLogout: false, canInstall: false, isDefault: false,
         supportsPlanMode: false,
         models: [
             .init(
@@ -2808,6 +2821,447 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.resolvedMenuBindingsById["view.toggleTerminal"]?.displayShortcut == "⌘J", "disconnect must restore default menu shortcuts")
 }
 
+@MainActor
+private func checkProviderAuthExpiryAndRecovery() async throws {
+    let core = Core(noPointer: .init())
+    let harness = MemoryKeychain()
+    let vault = harness.store
+    let a = try seed("A", in: vault)
+    let settingsHold = Gate()
+    core.settingsByEnv = ["A": #"{}"#]
+    core.settingsGate = settingsHold
+    let sharedConsumedRegistry = ConsumedProviderErrorRegistry()
+    let store = try ClientStore(
+        core: core,
+        credentials: vault,
+        autoConnectFirstProfile: false,
+        consumedProviderErrors: sharedConsumedRegistry
+    )
+    store.connectProfile(a)
+    let obs = core.observers.last!
+    obs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obs.onSessionPermissionsUpdated(permissions: ["providers:manage"])
+    await drainObserver()
+
+    // Direct provider auth operations work on a live connection with `providers:manage` even before Settings JSON loads.
+    await settingsHold.waitUntilStarted()
+    precondition(store.canOperateServerProviders && store.providerOperateDisabledReason == nil)
+    precondition(!store.canManageServerProviders)
+    core.settingsGate = nil
+    settingsHold.finish()
+
+    let expiredCodex = FfiProviderEntry(
+        instanceId: "codex", driver: "codex", displayName: "Codex", enabled: true,
+        installed: true, version: "0.105.0", status: "error",
+        message: "OAuth refresh token was revoked. Sign in again.",
+        authStatus: "unauthenticated", authType: "chatgpt", authLabel: "ChatGPT Plus",
+        authEmail: "dev@example.com", usageUnavailableMessage: "HTTP 401 unauthorized",
+        canAuthenticate: true, canLogout: true, canInstall: true, isDefault: true,
+        supportsPlanMode: true, models: []
+    )
+    obs.onConfigUpdated(providers: [expiredCodex], quotaAccounts: [])
+    obs.onSidebarUpdated(view: FfiSidebarViewModel(
+        status: .live,
+        snapshotSequence: 1,
+        generation: 1,
+        projects: [
+            FfiProjectRow(id: "p1", title: "Remote App", workspaceRoot: "/remote/workspace", pinned: false, archived: false, activeThreadCount: 1)
+        ],
+        threads: [
+            .init(
+                id: "t1", projectId: "p1", title: "T1", status: "idle", isLiveRun: false,
+                isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+                latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil
+            ),
+        ],
+        hud: FfiHudSummary(activeRunCount: 0, pendingApprovalCount: 0, pendingInputCount: 0, unreadThreadCount: 0)
+    ))
+    await drainObserver()
+    await store.selectThread("t1")?.value
+    obs.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 1,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: "codex", modelLabel: "gpt-5",
+        modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [],
+        subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+
+    precondition(store.providersRequiringReauth.map(\.instanceId) == ["codex"])
+    let threadProvider = store.provider(forThread: store.activeThread)
+    precondition(threadProvider?.instanceId == "codex" && threadProvider?.isReauthRequired == true)
+    precondition(threadProvider?.threadAuthNotice?.kind == .reauthRequired)
+
+    // Requesting provider settings distinguishes "Open Providers" (expand only) from "Re-authenticate" (open sheet).
+    store.requestProviderSettings(focusInstanceId: "codex", openAuthSheet: false, autoStartAuth: false)
+    precondition(store.pendingSettingsSection == "serverProviders")
+    precondition(store.pendingProviderAuthInstanceId == "codex" && !store.pendingProviderAuthOpenSheet && !store.pendingProviderAuthAutoStart)
+
+    store.requestProviderSettings(focusInstanceId: "codex", openAuthSheet: true, autoStartAuth: true)
+    precondition(store.pendingProviderAuthInstanceId == "codex" && store.pendingProviderAuthOpenSheet && store.pendingProviderAuthAutoStart)
+
+    // Production path: authoritative server `providerError` (from failed run + error turn item or
+    // provider session error) binds `originProviderInstanceId`, deduplicates against the matching
+    // provider auth notice, is NOT prematurely cleared when projection drops to nil while unrecovered,
+    // auto-clears only on confirmed origin recovery, and stays suppressed across close + reopen.
+    let authoritativeAuthErr = FfiThreadProviderError(
+        eventKey: "run-error:run-1:item-err-1:2026-12-28T20:01:00Z",
+        providerInstanceId: "codex",
+        message: "HTTP 401 unauthorized: refresh token expired",
+        updatedAt: "2026-12-28T20:01:00Z"
+    )
+    obs.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 2,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: "codex", modelLabel: "gpt-5",
+        modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [],
+        subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+        providerError: authoritativeAuthErr
+    ))
+    await drainObserver()
+    precondition(store.primaryError == authoritativeAuthErr.message)
+    precondition(store.primaryAuthErrorState?.originProviderInstanceId == "codex")
+    precondition(store.primaryAuthErrorState?.observedExplicitAuthFailure == true)
+    precondition(
+        ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
+            paneError: store.primaryError,
+            paneErrorOriginProviderId: store.primaryAuthErrorState?.originProviderInstanceId,
+            threadProviderNotice: store.provider(forThread: store.activeThread)?.threadAuthNotice
+        ),
+        "authoritative providerError must deduplicate with the matching visible provider auth notice"
+    )
+
+    // Session detach / projection providerError becoming nil while codex is STILL unrecovered must NOT clear the error.
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 3, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: nil
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(
+        store.primaryError == authoritativeAuthErr.message
+            && store.primaryAuthErrorState?.originProviderInstanceId == "codex",
+        "projection providerError becoming nil must not clear an unrecovered auth error"
+    )
+
+    // Disabling codex resets the failure flag so re-enabling codex without true auth recovery does not auto-clear.
+    let disabledCodex = FfiProviderEntry(
+        instanceId: "codex", driver: "codex", displayName: "Codex", enabled: false,
+        installed: true, version: "0.105.0", status: "disabled", message: nil,
+        authStatus: "unauthenticated", authType: "chatgpt", authLabel: "ChatGPT Plus",
+        authEmail: "dev@example.com", usageUnavailableMessage: nil,
+        canAuthenticate: true, canLogout: true, canInstall: true, isDefault: true,
+        supportsPlanMode: true, models: []
+    )
+    obs.onConfigUpdated(providers: [disabledCodex], quotaAccounts: [])
+    await drainObserver()
+    precondition(store.primaryError != nil && store.primaryAuthErrorState?.observedExplicitAuthFailure == false)
+
+    // Re-entering explicit expiry then recovering to healthy authenticated auto-clears the store pane error.
+    obs.onConfigUpdated(providers: [expiredCodex], quotaAccounts: [])
+    await drainObserver()
+    precondition(store.primaryAuthErrorState?.observedExplicitAuthFailure == true)
+
+    // Recovery snapshot clears reauth state even if usageLimits still carries a stale 401 message.
+    let recoveredCodex = FfiProviderEntry(
+        instanceId: "codex", driver: "codex", displayName: "Codex", enabled: true,
+        installed: true, version: "0.105.0", status: "ready", message: nil,
+        authStatus: "authenticated", authType: "chatgpt", authLabel: "ChatGPT Plus",
+        authEmail: "dev@example.com", usageUnavailableMessage: "HTTP 401 unauthorized",
+        canAuthenticate: true, canLogout: true, canInstall: true, isDefault: true,
+        supportsPlanMode: true, models: []
+    )
+    obs.onConfigUpdated(providers: [recoveredCodex], quotaAccounts: [])
+    await drainObserver()
+
+    precondition(store.primaryError == nil && store.primaryAuthErrorState == nil)
+    precondition(store.providersRequiringReauth.isEmpty)
+    precondition(store.provider(forThread: store.activeThread)?.isReauthRequired == false)
+    precondition(store.provider(forThread: store.activeThread)?.threadAuthNotice == nil)
+
+    // Subsequent unrelated delta carrying the same already-recovered providerError must not re-surface it.
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1 renamed", status: .live, sequence: 4, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: authoritativeAuthErr
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.primaryError == nil, "already-recovered providerError must not re-surface on unrelated deltas")
+
+    // Leaving and reopening the same thread (new visitId) with the historical recovered error must NOT re-surface it,
+    // while a brand-new error eventKey surfaces normally; and an unbound HTTP 401 with identical text is never cleared by projection.
+    obs.onSidebarUpdated(view: FfiSidebarViewModel(
+        status: .live, snapshotSequence: 2, generation: 2,
+        projects: [
+            FfiProjectRow(id: "p1", title: "Remote App", workspaceRoot: "/remote/workspace", pinned: false, archived: false, activeThreadCount: 2)
+        ],
+        threads: [
+            .init(id: "t1", projectId: "p1", title: "T1", status: "idle", isLiveRun: false,
+                  isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                  pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+                  latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil),
+            .init(id: "t2", projectId: "p1", title: "T2", status: "idle", isLiveRun: false,
+                  isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                  pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+                  latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil),
+        ],
+        hud: FfiHudSummary(activeRunCount: 0, pendingApprovalCount: 0, pendingInputCount: 0, unreadThreadCount: 0)
+    ))
+    await drainObserver()
+    await store.selectThread("t2")?.value
+    await store.selectThread("t1")?.value
+    obs.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 5,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: "codex", modelLabel: "gpt-5",
+        modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [],
+        subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+        providerError: authoritativeAuthErr
+    ))
+    await drainObserver()
+    precondition(store.primaryError == nil, "historical recovered providerError must stay suppressed after closing and reopening thread")
+
+    // A brand-new failure eventKey on the reopened thread surfaces normally.
+    let newerAuthErr = FfiThreadProviderError(
+        eventKey: "run-error:run-2:item-err-2:2026-12-28T20:05:00Z",
+        providerInstanceId: "codex",
+        message: "HTTP 401 unauthorized: refresh token expired",
+        updatedAt: "2026-12-28T20:05:00Z"
+    )
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 6, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: newerAuthErr
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.primaryError == newerAuthErr.message && store.primaryAuthErrorState?.originProviderInstanceId == "codex")
+
+    // An unbound environment HTTP 401 must NOT be overwritten when a subsequent delta replays
+    // the same already-observed projected error, AND must NOT be cleared when projection drops to nil.
+    let envHttp401 = "HTTP 401 unauthorized (environment session)"
+    store.showPaneError(envHttp401, secondary: false, originProviderInstanceId: nil)
+    precondition(store.primaryError == envHttp401 && store.primaryAuthErrorState == nil)
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 7, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: newerAuthErr
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.primaryError == envHttp401 && store.primaryAuthErrorState == nil, "replaying an already-observed projected error must not overwrite an unbound env HTTP 401")
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 8, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: nil
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.primaryError == envHttp401 && store.primaryAuthErrorState == nil, "unbound env 401 must never be cleared by projection")
+    store.clearPrimaryError()
+
+    // Non-auth projected error clears cleanly when retry succeeds and projection returns to nil.
+    let transientRateLimitErr = FfiThreadProviderError(
+        eventKey: "run-error:run-3:item-err-3:2026-12-28T20:06:00Z",
+        providerInstanceId: "codex",
+        message: "Rate limit exceeded; retry in 30s",
+        updatedAt: "2026-12-28T20:06:00Z"
+    )
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 9, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: transientRateLimitErr
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.primaryError == transientRateLimitErr.message && store.primaryAuthErrorState == nil)
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 10, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: nil
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.primaryError == nil, "non-auth projected error must clear when retry succeeds and projection drops to nil")
+
+    // Detached thread window (fresh ClientStore sharing the process-wide ConsumedProviderErrorRegistry)
+    // must NOT re-pop the already-recovered historical error when reopened.
+    let detachedCore = Core(noPointer: .init())
+    let detachedHarness = MemoryKeychain()
+    let detachedVault = detachedHarness.store
+    let detachedProfile = try seed("A", in: detachedVault)
+    detachedCore.settingsByEnv = ["A": #"{}"#]
+    let detachedStore = try ClientStore(
+        core: detachedCore,
+        credentials: detachedVault,
+        autoConnectFirstProfile: false,
+        consumedProviderErrors: sharedConsumedRegistry
+    )
+    detachedStore.connectProfile(detachedProfile)
+    let detachedObs = detachedCore.observers.last!
+    detachedObs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    detachedObs.onSidebarUpdated(view: FfiSidebarViewModel(
+        status: .live, snapshotSequence: 1, generation: 1,
+        projects: [FfiProjectRow(id: "p1", title: "Remote App", workspaceRoot: "/remote/workspace", pinned: false, archived: false, activeThreadCount: 1)],
+        threads: [
+            .init(id: "t1", projectId: "p1", title: "T1", status: "idle", isLiveRun: false,
+                  isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                  pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+                  latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil),
+        ],
+        hud: FfiHudSummary(activeRunCount: 0, pendingApprovalCount: 0, pendingInputCount: 0, unreadThreadCount: 0)
+    ))
+    await drainObserver()
+    await detachedStore.selectThread("t1")?.value
+    detachedObs.onThreadUpdated(view: .init(
+        visitId: detachedStore.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 1,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: "codex", modelLabel: "gpt-5",
+        modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [],
+        subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+        providerError: authoritativeAuthErr
+    ))
+    await drainObserver()
+    precondition(detachedStore.primaryError == nil, "reopened detached window ClientStore must not re-pop consumed historical provider error")
+    detachedStore.disconnect()
+
+    // Scenario A: Client send errors without an authoritative server provider ID stay unbound (originProviderInstanceId == nil),
+    // so mid-flight model switches or environment HTTP 401s are never misattributed or silently auto-cleared.
+    let claudeProvider = FfiProviderEntry(
+        instanceId: "claudeAgent", driver: "claudeAgent", displayName: "Claude", enabled: true,
+        installed: true, version: "1.0.0", status: "ready", message: nil,
+        authStatus: "authenticated", authType: nil, authLabel: nil, authEmail: nil,
+        usageUnavailableMessage: nil,
+        canAuthenticate: true, canLogout: true, canInstall: false, isDefault: true,
+        supportsPlanMode: true, models: []
+    )
+    obs.onConfigUpdated(providers: [expiredCodex, claudeProvider], quotaAccounts: [])
+    await drainObserver()
+    let sendVisit = store.composer.visit!
+    store.editDraft("hello from codex", on: sendVisit)
+    let asyncGate = Gate()
+    core.setSendGate(asyncGate)
+    core.setSendError(NSError(domain: "Fixture", code: 401, userInfo: [NSLocalizedDescriptionKey: "HTTP 401 unauthorized"]))
+    let inFlightSend = store.sendCurrentMessage(on: sendVisit)!
+    await asyncGate.waitUntilStarted()
+    // Simulate user switching thread model to claudeAgent before the 401 returns.
+    obs.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 2,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: "claudeAgent", modelLabel: "claude-sonnet",
+        modelSelection: .init(instanceId: "claudeAgent", provider: "claudeAgent", model: "claude-sonnet", options: []),
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [],
+        subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    core.setSendGate(nil)
+    asyncGate.finish()
+    await inFlightSend.value
+    core.setSendError(nil)
+    precondition(store.primaryError?.contains("401") == true)
+    precondition(store.primaryAuthErrorState == nil, "send errors without authoritative server provider ID must not guess origin provider")
+    obs.onConfigUpdated(providers: [recoveredCodex, claudeProvider], quotaAccounts: [])
+    await drainObserver()
+    precondition(store.primaryError?.contains("401") == true, "unbound 401 send error must not be silently auto-cleared by provider catalog updates")
+    obs.onConfigUpdated(providers: [expiredCodex, claudeProvider], quotaAccounts: [])
+    await drainObserver()
+    store.clearPrimaryError()
+
+    // Scenario B: Offline pending thread error preserves originProviderInstanceId across leaving and reopening the thread
+    // even before the reopened thread snapshot arrives.
+    let t1Origin = ComposerDraftState.Origin(environment: "A", thread: "t1")
+    await store.selectThread("t2")?.value
+    store.reportThreadError("HTTP 401 unauthorized: session expired", for: t1Origin, secondary: false, originProviderInstanceId: "codex")
+    await store.selectThread("t1")?.value
+    precondition(store.primaryError?.contains("401") == true)
+    precondition(store.primaryAuthErrorState?.originProviderInstanceId == "codex", "pending thread error must preserve originProviderInstanceId before snapshot loads")
+    obs.onConfigUpdated(providers: [recoveredCodex, claudeProvider], quotaAccounts: [])
+    await drainObserver()
+    precondition(store.primaryError == nil && store.primaryAuthErrorState == nil, "recovering frozen origin provider must clear reopened pending auth error")
+
+    // Scenario C: Unknown-origin 401 error stays visible and is never deduplicated or auto-cleared by provider updates.
+    store.showPaneError("HTTP 401 unauthorized", secondary: false)
+    precondition(store.primaryError == "HTTP 401 unauthorized" && store.primaryAuthErrorState == nil)
+    obs.onConfigUpdated(providers: [expiredCodex, claudeProvider], quotaAccounts: [])
+    await drainObserver()
+    obs.onConfigUpdated(providers: [recoveredCodex, claudeProvider], quotaAccounts: [])
+    await drainObserver()
+    precondition(store.primaryError == "HTTP 401 unauthorized")
+    store.clearPrimaryError()
+
+    // Read-only session disables provider auth with a visible reason.
+    obs.onSessionPermissionsUpdated(permissions: ["orchestration:read"])
+    await drainObserver()
+    precondition(!store.canOperateServerProviders)
+    precondition(store.providerOperateDisabledReason?.contains("providers:manage") == true)
+
+    store.disconnect()
+    precondition(store.pendingProviderAuthInstanceId == nil && !store.pendingProviderAuthOpenSheet && !store.pendingProviderAuthAutoStart)
+}
+
 try await check()
 try await checkPairing()
 try await checkDualSessions()
@@ -2819,4 +3273,5 @@ try await checkDraftDebounceAndLifecycleFlush()
 try await checkSendSelectionAndFailureRaces()
 try await checkStaleFailurePreservesNewerDraftAndGatesSwitchCommands()
 try await checkComposerStateRichSendAndErrorSurfacing()
-print("Native connection, selection, settings, worktree, rich-send, thread-delta, user-input, draft-flush, composer-state and durable pairing ownership checks passed.")
+try await checkProviderAuthExpiryAndRecovery()
+print("Native connection, selection, settings, worktree, rich-send, thread-delta, user-input, draft-flush, composer-state, provider-auth-expiry and durable pairing ownership checks passed.")

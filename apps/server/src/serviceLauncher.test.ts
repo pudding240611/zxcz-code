@@ -30,6 +30,7 @@ import {
   readServiceState,
   registerServiceTask,
   repointServiceUnit,
+  resolveLauncherBaseDir,
   serviceLauncherIsRunning,
   serviceLauncherIsServing,
   serviceLauncherLockPath,
@@ -881,7 +882,7 @@ process.exit(0);
 
       yield* Effect.promise(() =>
         expect(runLauncher(root)).rejects.toThrow(
-          "Selected t3@1.0.0 runtime is missing or incomplete.",
+          "Selected zxcz@1.0.0 runtime is missing or incomplete.",
         ),
       );
       assert.equal(yield* fs.readFileString(statePath), contents);
@@ -3083,3 +3084,20 @@ it.effect(
       });
     }),
 );
+
+it("resolveLauncherBaseDir prefers options and ZXCZ_HOME, falls back to T3CODE_HOME, and never defaults to ~/.t3", () => {
+  expect(
+    resolveLauncherBaseDir(
+      { baseDir: "/explicit/home" },
+      { ZXCZ_HOME: "/zxcz/home", T3CODE_HOME: "/legacy/home" },
+    ),
+  ).toBe("/explicit/home");
+  expect(resolveLauncherBaseDir({}, { ZXCZ_HOME: "/zxcz/home", T3CODE_HOME: "/legacy/home" })).toBe(
+    "/zxcz/home",
+  );
+  expect(resolveLauncherBaseDir({}, { T3CODE_HOME: "/legacy/home" })).toBe("/legacy/home");
+  expect(resolveLauncherBaseDir({}, { ZXCZ_HOME: "   ", T3CODE_HOME: "/legacy/home" })).toBe(
+    "/legacy/home",
+  );
+  expect(resolveLauncherBaseDir({}, {})).toBeUndefined();
+});

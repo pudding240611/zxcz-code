@@ -32,7 +32,6 @@ import { useStableCallback } from "~/hooks/useStableCallback";
 import { Button } from "~/components/ui/button";
 import { isElectron } from "~/env";
 import { m } from "~/i18n/messages";
-import { getI18nSnapshot } from "~/i18n/runtime";
 import { cn } from "~/lib/utils";
 import { getActiveEnvironmentTimeZone } from "~/timestampFormat";
 import { useEnvironment } from "~/state/environments";
@@ -257,7 +256,8 @@ export function McpAppFrame(props: {
               }
             : { width: current.width, maxHeight: MCP_APP_MAX_HEIGHT },
         platform: isElectron ? "desktop" : "web",
-        locale: getI18nSnapshot().formattingLocale ?? getI18nSnapshot().locale,
+        // Keep untrusted MCP app iframes isolated from client browser locale/timezone fingerprints.
+        locale: "en-US",
         timeZone: current.environmentTimeZone,
         userAgent: `workspace-host/${APP_VERSION}`,
         deviceCapabilities: {

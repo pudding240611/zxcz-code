@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { readMigratedStorageValue, removeMigratedStorageValue } from "../lib/zxczStorage";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import {
   applyPullRequestSummaryEdits,
@@ -265,8 +266,8 @@ function snapshotStorage(): Storage | undefined {
 
 type ListAnswerStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
 
-const LIST_SCOPE_INDEX_KEY = "t3.pullRequests.listScopes";
-const LIST_SCOPE_KEY_PREFIX = "t3.pullRequests.listScope:";
+const LIST_SCOPE_INDEX_KEY = "zxcz.pullRequests.listScopes";
+const LIST_SCOPE_KEY_PREFIX = "zxcz.pullRequests.listScope:";
 const LEGACY_SNAPSHOT_KEY_PREFIX = "t3.pullRequests.list:";
 const LIST_ANSWER_MAX_ENTRIES = 99;
 /**
@@ -297,7 +298,7 @@ const listScopeKey = ({ projectIds: _projectIds, ...scope }: PullRequestListInpu
 function readListScope(storage: ListAnswerStorage | undefined, key: string) {
   let raw: string | null = null;
   try {
-    raw = storage?.getItem(key) ?? null;
+    raw = storage ? readMigratedStorageValue(storage, key) : null;
   } catch {}
   return Option.getOrElse(decodeListScope(raw), (): Record<string, PullRequestListResult> => ({}));
 }
@@ -353,12 +354,23 @@ export function rememberPullRequestListAnswer(
       },
     });
     if (Option.isNone(encoded)) return;
-    const index = Option.getOrElse(
-      decodeListScopeIndex(storage.getItem(LIST_SCOPE_INDEX_KEY)),
+    const rawIndex = Option.getOrElse(
+      decodeListScopeIndex(readMigratedStorageValue(storage, LIST_SCOPE_INDEX_KEY)),
       () => [],
     );
+    const index = [
+      ...new Set(
+        rawIndex.map((held) =>
+          held.startsWith("t3.pullRequests.listScope:")
+            ? `${LIST_SCOPE_KEY_PREFIX}${held.slice("t3.pullRequests.listScope:".length)}`
+            : held,
+        ),
+      ),
+    ];
     const kept = [key, ...index.filter((held) => held !== key)];
-    for (const evicted of kept.slice(LIST_SCOPE_MAX_KEPT)) storage.removeItem(evicted);
+    for (const evicted of kept.slice(LIST_SCOPE_MAX_KEPT)) {
+      removeMigratedStorageValue(storage, evicted);
+    }
     storage.setItem(key, encoded.value);
     storage.setItem(LIST_SCOPE_INDEX_KEY, JSON.stringify(kept.slice(0, LIST_SCOPE_MAX_KEPT)));
   } catch {}

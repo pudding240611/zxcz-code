@@ -80,6 +80,91 @@ extension FfiThreadModelSelection {
 }
 
 extension FfiProviderEntry {
+    var isReauthRequired: Bool {
+        ProviderAuthHealth.isReauthRequired(
+            enabled: enabled,
+            installed: installed,
+            authStatus: authStatus,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage
+        )
+    }
+
+    var isHealthyAuthenticated: Bool {
+        ProviderAuthHealth.isHealthyAuthenticated(
+            enabled: enabled,
+            installed: installed,
+            authStatus: authStatus,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage
+        )
+    }
+
+    var isExplicitAuthFailureState: Bool {
+        ProviderAuthHealth.isExplicitAuthFailureState(
+            enabled: enabled,
+            installed: installed,
+            authStatus: authStatus,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage
+        )
+    }
+
+    var authMethodLabel: String? {
+        ProviderAuthHealth.authMethodLabel(authType: authType, authLabel: authLabel)
+    }
+
+    var reauthDetailMessage: String? {
+        ProviderAuthHealth.detailMessage(
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage,
+            reauthRequired: isReauthRequired
+        )
+    }
+
+    var authStatusKind: ProviderAuthStatusKind {
+        ProviderAuthHealth.statusKind(
+            driver: driver,
+            enabled: enabled,
+            installed: installed,
+            status: status,
+            authStatus: authStatus,
+            authType: authType,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage
+        )
+    }
+
+    var authStatusSummary: ProviderAuthSummary {
+        ProviderAuthHealth.summary(
+            driver: driver,
+            enabled: enabled,
+            installed: installed,
+            status: status,
+            authStatus: authStatus,
+            authType: authType,
+            authLabel: authLabel,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage,
+            canAuthenticate: canAuthenticate,
+            canInstall: canInstall,
+            canLogout: canLogout
+        )
+    }
+
+    var threadAuthNotice: ThreadProviderAuthNotice? {
+        ProviderAuthHealth.threadAuthNotice(
+            instanceId: instanceId,
+            displayName: displayName,
+            enabled: enabled,
+            installed: installed,
+            authStatus: authStatus,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage,
+            canAuthenticate: canAuthenticate
+        )
+    }
+
     var descriptor: ProviderCatalogDescriptor {
         ProviderCatalogDescriptor(
             instanceId: instanceId,
@@ -745,7 +830,14 @@ extension ClientStore {
                             failureReason: friendly
                         )
                     }
-                    self.reportThreadError(friendly, for: origin, secondary: secondary)
+                    // Draft writes, attachment uploads (environment HTTP auth), and dispatch calls without
+                    // an authoritative server provider ID stay unbound so they are never misattributed.
+                    self.reportThreadError(
+                        friendly,
+                        for: origin,
+                        secondary: secondary,
+                        originProviderInstanceId: nil
+                    )
                 }
             }
         }
@@ -805,11 +897,17 @@ extension ClientStore {
                     }
                 }
 
-                for file in fileOnly {
+                for (idx, file) in fileOnly.enumerated() {
+                    let neutralName = PendingImageAttachment.neutralUploadFileName(
+                        kind: .file,
+                        mimeType: file.mimeType,
+                        originalName: file.name,
+                        index: idx + 1
+                    )
                     let recordJson = try core.uploadChatAttachment(
                         environmentId: environmentId,
                         attachmentType: "file",
-                        name: file.name,
+                        name: neutralName,
                         mimeType: file.mimeType,
                         data: file.data
                     )
@@ -1289,6 +1387,7 @@ extension ClientStore {
             modeName = "start_immediately"
             targetRun = nil
         }
+        let origin = ComposerDraftState.Origin(environment: targetEnv, thread: threadId)
         Task {
             do {
                 try await runTypedCore(environmentId: targetEnv, on: generation) { core, env in
@@ -1307,7 +1406,12 @@ extension ClientStore {
                 guard connectionGeneration == generation,
                       activeProfile?.environmentId == targetEnv,
                       !(error is CancellationError) else { return }
-                showPaneError(Self.friendlyError(error), secondary: secondary)
+                reportThreadError(
+                    Self.friendlyError(error),
+                    for: origin,
+                    secondary: secondary,
+                    originProviderInstanceId: nil
+                )
             }
         }
     }

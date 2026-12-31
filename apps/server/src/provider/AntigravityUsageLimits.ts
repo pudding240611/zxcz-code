@@ -12,10 +12,8 @@ import {
 } from "@t3tools/provider-core/server/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compareSemverVersions } from "@t3tools/shared/semver";
-import * as Base64Url from "effect/encoding/Base64Url";
 import * as Hex from "effect/encoding/Hex";
 import * as Clock from "effect/Clock";
-import * as Result from "effect/Result";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -40,11 +38,15 @@ import {
   antigravityUsageEnvironment,
   resolveAntigravityCaBundle,
 } from "./antigravityAuthSupport.ts";
+import {
+  ANTIGRAVITY_OAUTH_TOKEN_FILE,
+  extractAntigravityStableAccountIdentifier,
+} from "./antigravityOAuthToken.ts";
 import { isProviderAuthExpiredMessage } from "./providerAuthExpiry.ts";
 
 const MINIMUM_CLI_VERSION = "1.5.22";
-const REFRESH_INTERVAL_MS = 5 * 60_000;
-const OAUTH_TOKEN_FILE = "antigravity-oauth-token";
+const ON_DEMAND_COOLDOWN_MS = 30_000;
+const OAUTH_TOKEN_FILE = ANTIGRAVITY_OAUTH_TOKEN_FILE;
 
 const DIAGNOSTIC_MESSAGES = {
   antigravity_cli_missing: "Install the Antigravity CLI in provider settings to see limits.",
@@ -121,62 +123,8 @@ const WINDOWS = new Map<
   ["weekly", { kind: "weekly", label: "Weekly", mins: 7 * 24 * 60 }],
 ]);
 
-function extractJwtAccountClaim(token: string): string | undefined {
-  const parts = token.split(".");
-  if (parts.length !== 3 || !parts[1]) return undefined;
-  const decoded = Base64Url.decodeString(parts[1]);
-  if (!Result.isSuccess(decoded)) return undefined;
-  try {
-    const payload: unknown = JSON.parse(decoded.success);
-    if (typeof payload !== "object" || payload === null) return undefined;
-    const record = payload as Record<string, unknown>;
-    if (typeof record.sub === "string" && record.sub.trim().length > 0) {
-      return `sub:${record.sub.trim()}`;
-    }
-    if (typeof record.email === "string" && record.email.trim().length > 0) {
-      return `email:${record.email.trim().toLowerCase()}`;
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
-function extractStableAccountIdentifier(rawToken: string): string | undefined {
-  const trimmed = rawToken.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.startsWith("{")) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
-      const record = parsed as Record<string, unknown>;
-      for (const jwtKey of ["id_token", "idToken"]) {
-        if (typeof record[jwtKey] === "string") {
-          const claim = extractJwtAccountClaim(record[jwtKey]);
-          if (claim !== undefined) return claim;
-        }
-      }
-      if (typeof record.sub === "string" && record.sub.trim().length > 0) {
-        return `sub:${record.sub.trim()}`;
-      }
-      if (typeof record.email === "string" && record.email.trim().length > 0) {
-        return `email:${record.email.trim().toLowerCase()}`;
-      }
-      for (const idKey of ["account_id", "accountId", "user_id", "userId"]) {
-        if (typeof record[idKey] === "string" && record[idKey].trim().length > 0) {
-          return `acct:${record[idKey].trim()}`;
-        }
-      }
-      return undefined;
-    } catch {
-      return undefined;
-    }
-  }
-  return extractJwtAccountClaim(trimmed);
-}
-
 async function computeAntigravityAccountFingerprint(rawToken: string): Promise<string | undefined> {
-  const stableId = extractStableAccountIdentifier(rawToken);
+  const stableId = extractAntigravityStableAccountIdentifier(rawToken);
   if (stableId === undefined) return undefined;
   const bytes = new Uint8Array(
     await globalThis.crypto.subtle.digest(
@@ -291,7 +239,13 @@ export const sweepAntigravityUsageProfiles = Effect.fn("AntigravityUsageLimits.s
   },
 );
 
-export type AntigravityUsageLimits = Effect.Success<ReturnType<typeof makeAntigravityUsageLimits>>;
+export type AntigravityUsageLimits = Pick<
+  Effect.Success<ReturnType<typeof makeAntigravityUsageLimits>>,
+  "get" | "changes" | "refresh" | "clear"
+> & {
+  readonly refreshPassive?: Effect.Effect<void>;
+  readonly refreshOnDemand?: (options?: { readonly force?: boolean }) => Effect.Effect<void>;
+};
 
 export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make")(
   function* (input: {
@@ -320,6 +274,7 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
     let accountRevision = 0;
     let lastAttemptAt: number | undefined;
     let lastCredential: string | undefined;
+    let lastBackgroundCredential: string | undefined;
 
     const remove = (target: string, recursive = false) =>
       fs.remove(target, { recursive, force: true }).pipe(
@@ -356,6 +311,7 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
             yield* FiberHandle.clear(pending);
             lastAttemptAt = undefined;
             lastCredential = undefined;
+            lastBackgroundCredential = undefined;
           }),
         ),
       );
@@ -482,14 +438,33 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
         )
       : read();
 
-    const refresh = Effect.fn("AntigravityUsageLimits.refresh")(function* (background: boolean) {
+    const refresh = Effect.fn("AntigravityUsageLimits.refresh")(function* (
+      background: boolean,
+      options?: { readonly force?: boolean },
+    ) {
       const fiber = yield* lock.withPermit(
         Effect.gen(function* () {
           if (!(yield* input.quotaAllowed)) return undefined;
           const current = yield* FiberHandle.get(pending);
           if (Option.isSome(current)) return current.value;
           const now = yield* Clock.currentTimeMillis;
-          if (lastAttemptAt !== undefined && now - lastAttemptAt < REFRESH_INTERVAL_MS) {
+          if (background && options?.force !== true) {
+            // Stop periodic background polling for idle accounts: probe at most once per credential generation.
+            const credential = yield* managedCredential;
+            const currentIdentity = credential === undefined ? "" : credentialIdentity(credential);
+            if (
+              lastAttemptAt !== undefined &&
+              (lastBackgroundCredential === currentIdentity ||
+                (lastCredential !== undefined && lastCredential === currentIdentity))
+            ) {
+              return undefined;
+            }
+            lastBackgroundCredential = currentIdentity;
+          } else if (
+            options?.force !== true &&
+            lastAttemptAt !== undefined &&
+            now - lastAttemptAt < ON_DEMAND_COOLDOWN_MS
+          ) {
             return undefined;
           }
           const revision = accountRevision;
@@ -517,9 +492,6 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
                         probed,
                       }),
                   quotaDiagnostics: {
-                    nextAttemptAt: DateTime.formatIso(
-                      DateTime.makeUnsafe(now + REFRESH_INTERVAL_MS),
-                    ),
                     ...(lastSuccessAt === undefined ? {} : { lastSuccessAt }),
                     ...(failureStatus === undefined ? {} : { failureStatus }),
                   },
@@ -541,6 +513,8 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
       ),
       changes: SubscriptionRef.changes(snapshot),
       refresh,
+      refreshPassive: refresh(false),
+      refreshOnDemand: (options?: { readonly force?: boolean }) => refresh(false, options),
       clear: clear(),
     };
   },

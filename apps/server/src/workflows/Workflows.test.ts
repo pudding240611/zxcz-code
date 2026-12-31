@@ -685,7 +685,7 @@ const fakeAgents = () => {
   return {
     service: WorkflowAgents.of({
       isSettled: ({ turnId }) => Deferred.isDone(turn(turnId).ended),
-      isWebCodexBound: (project) =>
+      isRemoteWorkspaceBound: (project) =>
         Effect.gen(function* () {
           if (yield* SqlClient.SafeIntegers) {
             return yield* new WorkflowAgentError({ reason: "SafeIntegers leaked into a step" });

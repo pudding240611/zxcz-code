@@ -22,6 +22,7 @@ import {
   getUploadedAttachments,
   refreshExpiredAttachmentUploads,
 } from "../../lib/attachmentUploadQueue";
+import { neutralUploadAttachmentName } from "../../lib/neutralAttachmentName";
 import { findRevertCheckpoint } from "../../session-logic";
 import { type ChatMessage } from "../../types";
 import { randomUUID } from "~/lib/utils";
@@ -403,8 +404,20 @@ export function prepareTurnAttachments(input: {
   readonly draftTarget: ComposerThreadTarget;
 }) {
   const { environmentId, usesAttachmentUploads, draftTarget } = input;
+  let imageIndex = 0;
+  let fileIndex = 0;
+  const indexed = input.attachments.map((attachment) => ({
+    attachment,
+    index: attachment.type === "image" ? ++imageIndex : ++fileIndex,
+  }));
   return Promise.all(
-    input.attachments.map(async (attachment) => {
+    indexed.map(async ({ attachment, index }) => {
+      const neutralName = neutralUploadAttachmentName({
+        kind: attachment.type,
+        mimeType: attachment.mimeType,
+        originalName: attachment.name,
+        index,
+      });
       if (usesAttachmentUploads) {
         await refreshExpiredAttachmentUploads({
           environmentId,
@@ -417,7 +430,7 @@ export function prepareTurnAttachments(input: {
             m(msg("Attachment ''{name}'' failed to upload.", { name: attachment.name })),
           );
         }
-        return uploaded;
+        return { ...uploaded, name: neutralName };
       }
       if (attachment.type !== "image") {
         throw new Error(m(msg("This server does not support file attachments.")));
@@ -425,7 +438,7 @@ export function prepareTurnAttachments(input: {
       return {
         type: "image" as const,
         id: attachment.id,
-        name: attachment.name,
+        name: neutralName,
         mimeType: attachment.mimeType,
         sizeBytes: attachment.sizeBytes,
         dataUrl: await readFileAsDataUrl(attachment.file),

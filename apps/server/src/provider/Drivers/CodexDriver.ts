@@ -428,11 +428,12 @@ export const CodexDriver: ProviderDriver<
         .redeem(accountKey, (idempotencyKey) =>
           Effect.gen(function* () {
             if (!(yield* quotaAllowed)) return "noCredit" as const;
+            const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "zxcz-codex-credit-" });
             const { client } = yield* withCodexAppServerClient({
               binaryPath: effectiveConfig.binaryPath,
               homePath: effectiveConfig.homePath,
               launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
-              cwd: process.cwd(),
+              cwd,
               environment: processEnv,
             });
             if (!(yield* quotaAllowed)) return "noCredit" as const;

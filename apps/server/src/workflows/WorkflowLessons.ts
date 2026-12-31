@@ -104,12 +104,35 @@ export const layer = Layer.effect(
           ? `${ruleSummary} (${normalizedCheck.slice(0, Math.max(1, 120 - ruleSummary.length - 3))})`
           : ruleSummary;
         const evidenceRef = `workflow-run/${encodeURIComponent(owner.runId)}`;
-        const profile = yield* memory.currentProfile;
+        const profile = yield* Object.hasOwn(memory, "resolveProfile") &&
+        memory.resolveProfile !== undefined
+          ? memory.resolveProfile({ projectId })
+          : memory.currentProfile;
+        const repoTag = yield* Object.hasOwn(memory, "resolveRepositoryTopicTag") &&
+        memory.resolveRepositoryTopicTag !== undefined
+          ? memory.resolveRepositoryTopicTag({ projectId })
+          : Effect.succeed<string | undefined>(undefined);
+        const matchesRepoScope = (memAlias: "m" | "m2" | "cross_project_memories") =>
+          repoTag === undefined
+            ? sql`1`
+            : sql`(
+                NOT EXISTS (
+                  SELECT 1 FROM cross_project_memory_topics rt
+                  WHERE rt.memory_id = ${sql(`${memAlias}.memory_id`)} AND rt.topic LIKE '__zxcz_repo:%'
+                )
+                OR EXISTS (
+                  SELECT 1 FROM cross_project_memory_topics rt
+                  WHERE rt.memory_id = ${sql(`${memAlias}.memory_id`)} AND rt.topic = ${repoTag}
+                )
+              )`;
         const [existing] = yield* sql<{
           classKey: string;
           profile: EnvironmentProfileId | null;
+          repoTag: string | null;
         }>`
-          SELECT o.class_key AS classKey, m.profile AS profile
+          SELECT o.class_key AS classKey, m.profile AS profile,
+            (SELECT rt.topic FROM cross_project_memory_topics rt
+             WHERE rt.memory_id = m.memory_id AND rt.topic LIKE '__zxcz_repo:%' LIMIT 1) AS repoTag
           FROM workflow_lesson_observations o
           LEFT JOIN cross_project_memories m ON m.memory_id = o.memory_id
           WHERE o.project_id = ${projectId} AND o.observation_id = ${observationId}
@@ -129,6 +152,7 @@ export const layer = Layer.effect(
             JOIN cross_project_memories m ON m.memory_id = o.memory_id
             WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
               AND m.profile = ${profile} AND m.status = 'active'
+              AND ${matchesRepoScope("m")}
             ORDER BY o.created_at DESC, o.rowid DESC LIMIT 1
           `;
           let memoryId: MemoryId | null = activeMemory?.memoryId ?? null;
@@ -164,16 +188,26 @@ export const layer = Layer.effect(
                   ${owner.runId}, ${proposal.id}, ${proposal.revision}, ${owned.outcome},
                   ${lessonTitle}, ${evidenceRef}, ${at})
         `;
-        } else if (existing.classKey !== classKey || existing.profile !== profile) {
+        } else if (
+          existing.classKey !== classKey ||
+          existing.profile !== profile ||
+          (repoTag !== undefined && existing.repoTag !== null && existing.repoTag !== repoTag)
+        ) {
           return yield* new WorkflowLessonError({ reason: "invalid_observation" });
         }
 
         const legacyExternalId = `lesson-promotion/v1/${classKey}`;
         const legacyCyclePrefix = `${legacyExternalId}/cycle-`;
-        const scopedExternalId = `lesson-promotion/v1/${profile}/${classKey}`;
+        const repoSegment =
+          repoTag === undefined ? undefined : repoTag.slice("__zxcz_repo:".length);
+        const scopedExternalId =
+          repoSegment === undefined
+            ? `lesson-promotion/v1/${profile}/${classKey}`
+            : `lesson-promotion/v1/${profile}/${repoSegment}/${classKey}`;
         const scopedCyclePrefix = `${scopedExternalId}/cycle-`;
         const legacyOccupiedByOther =
           profile === DEFAULT_ENVIRONMENT_PROFILE &&
+          repoSegment === undefined &&
           (yield* sql`
             SELECT 1
             FROM optimization_proposal_provenance prov
@@ -204,15 +238,19 @@ export const layer = Layer.effect(
             LIMIT 1
           `).length > 0;
         const submitExternalId =
-          profile === DEFAULT_ENVIRONMENT_PROFILE && !legacyOccupiedByOther
+          profile === DEFAULT_ENVIRONMENT_PROFILE &&
+          repoSegment === undefined &&
+          !legacyOccupiedByOther
             ? legacyExternalId
             : scopedExternalId;
         const profileLine =
-          profile === DEFAULT_ENVIRONMENT_PROFILE && !legacyOccupiedByOther
+          profile === DEFAULT_ENVIRONMENT_PROFILE &&
+          repoSegment === undefined &&
+          !legacyOccupiedByOther
             ? ""
             : `\nProfile: ${profile}`;
         const matchesPromotion = (provAlias: "prov" | "prov2") =>
-          profile === DEFAULT_ENVIRONMENT_PROFILE
+          profile === DEFAULT_ENVIRONMENT_PROFILE && repoSegment === undefined
             ? sql`(
                 ${sql(`${provAlias}.external_id`)} = ${scopedExternalId}
                 OR substr(${sql(`${provAlias}.external_id`)}, 1, ${scopedCyclePrefix.length}) = ${scopedCyclePrefix}
@@ -249,6 +287,7 @@ export const layer = Layer.effect(
              JOIN cross_project_memories m2 ON m2.memory_id = o2.memory_id
              WHERE o2.project_id = ${projectId} AND o2.class_key = ${classKey}
                AND m2.profile = ${profile}
+               AND ${matchesRepoScope("m2")}
                AND o2.promoted_proposal_id IS NOT NULL
                AND EXISTS (
                  SELECT 1 FROM optimization_proposal_provenance prov2
@@ -263,6 +302,7 @@ export const layer = Layer.effect(
             ON p.project_id = o.project_id AND p.proposal_id = o.promoted_proposal_id
           WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
             AND m.profile = ${profile}
+            AND ${matchesRepoScope("m")}
             AND o.promoted_proposal_id IS NOT NULL
             AND EXISTS (
               SELECT 1 FROM optimization_proposal_provenance prov
@@ -280,6 +320,7 @@ export const layer = Layer.effect(
             JOIN cross_project_memories m ON m.memory_id = o.memory_id
             WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
               AND m.profile = ${profile}
+              AND ${matchesRepoScope("m")}
               AND o.promoted_proposal_id IS NULL
           `;
           if (history === undefined)
@@ -293,6 +334,7 @@ export const layer = Layer.effect(
               JOIN cross_project_memories m ON m.memory_id = o.memory_id
               WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
                 AND m.profile = ${profile}
+                AND ${matchesRepoScope("m")}
                 AND o.promoted_proposal_id IS NULL
               GROUP BY o.reporting_day ORDER BY o.reporting_day LIMIT 3
             `;
@@ -310,7 +352,10 @@ export const layer = Layer.effect(
             yield* sql`
               UPDATE workflow_lesson_observations SET promoted_proposal_id = ${promotedProposalId}
               WHERE project_id = ${projectId} AND class_key = ${classKey} AND promoted_proposal_id IS NULL
-                AND memory_id IN (SELECT memory_id FROM cross_project_memories WHERE profile = ${profile})
+                AND memory_id IN (
+                  SELECT m.memory_id FROM cross_project_memories m
+                  WHERE m.profile = ${profile} AND ${matchesRepoScope("m")}
+                )
             `;
           }
           return { distinctDays: history.distinctDays, promotedProposalId };
@@ -320,7 +365,10 @@ export const layer = Layer.effect(
           yield* sql`
             UPDATE workflow_lesson_observations SET promoted_proposal_id = ${latestPromoted.proposalId}
             WHERE project_id = ${projectId} AND class_key = ${classKey} AND promoted_proposal_id IS NULL
-              AND memory_id IN (SELECT memory_id FROM cross_project_memories WHERE profile = ${profile})
+              AND memory_id IN (
+                SELECT m.memory_id FROM cross_project_memories m
+                WHERE m.profile = ${profile} AND ${matchesRepoScope("m")}
+              )
           `;
           const [cycleHistory] = yield* sql<{ distinctDays: number }>`
             SELECT COUNT(DISTINCT o.reporting_day) AS distinctDays
@@ -328,6 +376,7 @@ export const layer = Layer.effect(
             JOIN cross_project_memories m ON m.memory_id = o.memory_id
             WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
               AND m.profile = ${profile}
+              AND ${matchesRepoScope("m")}
               AND o.promoted_proposal_id = ${latestPromoted.proposalId}
           `;
           return {
@@ -342,6 +391,7 @@ export const layer = Layer.effect(
           JOIN cross_project_memories m ON m.memory_id = o.memory_id
           WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
             AND m.profile = ${profile}
+            AND ${matchesRepoScope("m")}
             AND o.promoted_proposal_id IS NULL
         `;
         const postDays = post?.distinctDays ?? 0;
@@ -352,6 +402,7 @@ export const layer = Layer.effect(
             JOIN cross_project_memories m ON m.memory_id = o.memory_id
             WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
               AND m.profile = ${profile}
+              AND ${matchesRepoScope("m")}
               AND o.promoted_proposal_id = ${latestPromoted.proposalId}
           `;
           return {
@@ -369,6 +420,7 @@ export const layer = Layer.effect(
           JOIN cross_project_memories m ON m.memory_id = o.memory_id
           WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
             AND m.profile = ${profile}
+            AND ${matchesRepoScope("m")}
             AND o.promoted_proposal_id IS NULL
           GROUP BY o.reporting_day ORDER BY o.reporting_day LIMIT 3
         `;
@@ -386,7 +438,10 @@ export const layer = Layer.effect(
           UPDATE workflow_lesson_observations SET promoted_proposal_id = ${promoted.proposal.id}
           WHERE project_id = ${projectId} AND class_key = ${classKey}
             AND promoted_proposal_id IS NULL
-            AND memory_id IN (SELECT memory_id FROM cross_project_memories WHERE profile = ${profile})
+            AND memory_id IN (
+              SELECT m.memory_id FROM cross_project_memories m
+              WHERE m.profile = ${profile} AND ${matchesRepoScope("m")}
+            )
         `;
         return { distinctDays: postDays, promotedProposalId: promoted.proposal.id };
       },

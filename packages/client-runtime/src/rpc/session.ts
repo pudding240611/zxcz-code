@@ -1,8 +1,10 @@
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import {
+  parseServerDrainingFrame,
   type ServerConfig,
   type ServerConfigStreamEvent,
+  type ServerDrainingFrame,
   WsSubscribeServerConfigRpc,
   WS_METHODS,
 } from "@t3tools/contracts";
@@ -67,6 +69,8 @@ export interface RpcSession {
   /** Whether a request went out after the last frame came in. */
   readonly awaitingReply: Effect.Effect<boolean>;
   readonly closed: Effect.Effect<never, ConnectionAttemptError>;
+  /** Completes immediately when the hub broadcasts a `server.draining` control frame. */
+  readonly draining?: Effect.Effect<ServerDrainingFrame>;
 }
 
 export interface RpcSessionOptions {
@@ -178,7 +182,7 @@ function mapSessionRpcError(
   }
 }
 
-/** Over T3 Connect the relay already reached the host, so a socket that drops failed between this device and the tunnel. */
+/** Over zxcz Connect the relay already reached the host, so a socket that drops failed between this device and the tunnel. */
 function socketFailureLocation(via: "relay" | "direct") {
   return { hop: via === "relay" ? "tunnel" : "server", via } as const;
 }
@@ -210,6 +214,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
 
     const connected = yield* Deferred.make<void>();
     const disconnected = yield* Deferred.make<never, ConnectionTransientError>();
+    const draining = yield* Deferred.make<ServerDrainingFrame>();
     const pingTimeout = Duration.fromInputUnsafe(options.pingTimeout ?? PING_TIMEOUT);
     const pingTimeoutSeconds = Math.round(Duration.toSeconds(pingTimeout));
     let pingTimedOut = false;
@@ -251,7 +256,12 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     let awaitingReply = false;
     const countingWebSocketConstructor: typeof webSocketConstructor = (url, options) => {
       const socket = webSocketConstructor(url, options);
-      socket.addEventListener("message", () => {
+      socket.addEventListener("message", (event) => {
+        const drainingFrame = parseServerDrainingFrame(event.data);
+        if (drainingFrame !== undefined) {
+          Deferred.doneUnsafe(draining, Exit.succeed(drainingFrame));
+          return;
+        }
         inboundFrames += 1;
         awaitingReply = false;
       });
@@ -563,6 +573,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       awaitingReply: Effect.sync(() => awaitingReply),
       // The config stream also fails on disconnect, and only it can report a decode failure.
       closed: Deferred.await(configSubscriptionClosed),
+      draining: Deferred.await(draining),
     } satisfies RpcSession;
   });
 

@@ -24,7 +24,7 @@ pub use thread::{
     PendingQuestion, PendingQuestionOption, PendingRequestCard, QueuedRunSummary, RollbackTarget,
     SubagentSummary,
     ThreadApplyOutcome, ThreadDelta, ThreadDetailViewModel, ThreadMetadata, ThreadModelSelection,
-    ThreadStore, ThreadUpdate, ThreadVisit, TranscriptRow, TranscriptRowTextAppend,
-    apply_domain_event, apply_domain_event_with_options, is_turn_item_visible,
-    project_turn_item_detail, restore_snapshot_bodies,
+    ThreadProviderError, ThreadStore, ThreadUpdate, ThreadVisit, TranscriptRow,
+    TranscriptRowTextAppend, apply_domain_event, apply_domain_event_with_options,
+    is_turn_item_visible, project_turn_item_detail, restore_snapshot_bodies,
 };

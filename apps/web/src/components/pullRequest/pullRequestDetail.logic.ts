@@ -5,6 +5,7 @@ import {
   resolvePullRequestReviewAnchor,
 } from "@t3tools/shared/pullRequestAnchor";
 import { stripInlineContextReferences } from "~/lib/composerContextReferences";
+import { readMigratedStorageValue } from "~/lib/zxczStorage";
 import type { Nodes } from "hast";
 import { GITHUB_ALERT_MARKER } from "@t3tools/shared/markdownGithubAlerts";
 
@@ -1704,13 +1705,13 @@ export function readPullRequestDetailSnapshot(
   }
 }
 
-const PULL_REQUEST_DETAIL_SNAPSHOT_INDEX_KEY = "t3.pullRequests.recentDetails";
+const PULL_REQUEST_DETAIL_SNAPSHOT_INDEX_KEY = "zxcz.pullRequests.recentDetails";
 const PULL_REQUEST_DETAIL_SNAPSHOT_LIMIT = 20;
 
 function readPullRequestDetailSnapshotIndex(storage: SnapshotStorage): string[] {
   try {
     const keys: unknown = JSON.parse(
-      storage.getItem(PULL_REQUEST_DETAIL_SNAPSHOT_INDEX_KEY) ?? "[]",
+      readMigratedStorageValue(storage, PULL_REQUEST_DETAIL_SNAPSHOT_INDEX_KEY) ?? "[]",
     );
     return Array.isArray(keys) ? keys.filter((key): key is string => typeof key === "string") : [];
   } catch {

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  COMPOSER_ATTACHMENT_DIRECTORY,
+  LEGACY_COMPOSER_ATTACHMENT_DIRECTORY,
   composerAttachmentFileReferenceKey,
   resolveOwnedComposerAttachmentFileUri,
 } from "./composerAttachmentFiles";
@@ -11,12 +13,16 @@ const FILE_NAME = "33333333-3333-4333-8333-333333333333-report%20%252F%20%23.pdf
 
 describe("owned attachment paths", () => {
   it.each([
-    "file:///var/mobile/Containers/Data/Application/",
-    "file:///Users/dev/Library/Developer/CoreSimulator/Devices/device/data/Containers/Data/Application/",
-  ])("resolves saved files after an iOS container move under %s", (prefix) => {
-    const oldUri = `${prefix}${OLD_CONTAINER}/Documents/t3-composer-attachments/${FILE_NAME}`;
+    ["zxcz-composer-attachments", "file:///var/mobile/Containers/Data/Application/"],
+    [
+      "zxcz-composer-attachments",
+      "file:///Users/dev/Library/Developer/CoreSimulator/Devices/device/data/Containers/Data/Application/",
+    ],
+    [LEGACY_COMPOSER_ATTACHMENT_DIRECTORY, "file:///var/mobile/Containers/Data/Application/"],
+  ])("resolves saved files after an iOS container move under %s (%s)", (directory, prefix) => {
+    const oldUri = `${prefix}${OLD_CONTAINER}/Documents/${directory}/${FILE_NAME}`;
     const documentUri = `${prefix}${CURRENT_CONTAINER}/Documents/`;
-    const currentUri = `${documentUri}t3-composer-attachments/${FILE_NAME}`;
+    const currentUri = `${documentUri}${directory}/${FILE_NAME}`;
 
     expect(resolveOwnedComposerAttachmentFileUri(oldUri, documentUri)).toBe(currentUri);
     expect(composerAttachmentFileReferenceKey(oldUri)).toBe(
@@ -25,9 +31,9 @@ describe("owned attachment paths", () => {
   });
 
   it("recognizes the private/var alias without changing the stored filename", () => {
-    const oldUri = `file:///private/var/mobile/Containers/Data/Application/${OLD_CONTAINER}/Documents/t3-composer-attachments/${FILE_NAME}`;
+    const oldUri = `file:///private/var/mobile/Containers/Data/Application/${OLD_CONTAINER}/Documents/${COMPOSER_ATTACHMENT_DIRECTORY}/${FILE_NAME}`;
     const documentUri = `file:///var/mobile/Containers/Data/Application/${CURRENT_CONTAINER}/Documents/`;
-    const currentUri = `${documentUri}t3-composer-attachments/${FILE_NAME}`;
+    const currentUri = `${documentUri}${COMPOSER_ATTACHMENT_DIRECTORY}/${FILE_NAME}`;
 
     expect(resolveOwnedComposerAttachmentFileUri(oldUri, documentUri)).toBe(currentUri);
     expect(composerAttachmentFileReferenceKey(oldUri)).toBe(

@@ -15,6 +15,7 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import {
   CommandId,
+  DEFAULT_ENVIRONMENT_PROFILE,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   latestProviderTurnForAttempt,
   withMessageSenderNote,
@@ -29,8 +30,11 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   isDeliveredProviderTurn,
+  isProviderDriverDisallowedForProject,
   linkOriginIsFenced,
   parseGoalCommand,
+  readProjectProfileOverride,
+  resolveProviderInstanceDriver,
   RunId,
   RunAttemptId,
   NodeId,
@@ -49,6 +53,8 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
+import * as RemoteGitAdapter from "../workspace/RemoteGitAdapter.ts";
+import * as RemoteProfileSkills from "../workspace/RemoteProfileSkills.ts";
 import * as ServerConfig from "../config.ts";
 import {
   CLAUDE_PROVIDER,
@@ -68,7 +74,7 @@ import {
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
-import * as RetiredWebCodexGuard from "../workspace/RetiredWebCodexGuard.ts";
+import * as RetiredLegacyRunnerGuard from "../workspace/RetiredLegacyRunnerGuard.ts";
 import * as EventSink from "./EventSink.ts";
 import { withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
@@ -162,12 +168,12 @@ class RemoteWorkspaceCapabilityError extends Schema.TaggedError<
   }
 }
 
-class RetiredWebCodexProjectError extends Schema.TaggedError<
-  RetiredWebCodexProjectError,
+class RetiredLegacyRunnerProjectError extends Schema.TaggedError<
+  RetiredLegacyRunnerProjectError,
   { readonly brand: unique symbol }
->()("RetiredWebCodexProjectError", {}) {
+>()("RetiredLegacyRunnerProjectError", {}) {
   override get message(): string {
-    return RetiredWebCodexGuard.RETIRED_WEBCODEX_PROJECT_ERROR;
+    return RetiredLegacyRunnerGuard.RETIRED_LEGACY_RUNNER_PROJECT_ERROR;
   }
 }
 
@@ -1139,13 +1145,47 @@ export const layer: Layer.Layer<
       };
       if (Option.isNone(bindings)) return yield* failRemote();
       const { projectId, lineage, worktreePath } = projection.thread;
-      if (RetiredWebCodexGuard.isRetiredWebCodexProject(bindings.value, projectId)) {
+      const currentSettingsForIsolation = yield* settings.getSettings.pipe(Effect.result);
+      if (currentSettingsForIsolation._tag === "Failure") {
+        yield* settleStartFailure({
+          signal: "provider-disallowed-for-project",
+          title: "Provider not permitted for this project",
+          error: currentSettingsForIsolation.failure,
+          message: "Unable to verify project provider permissions.",
+        });
+        return;
+      }
+      const effectiveDriver =
+        providerThread.driver ??
+        resolveProviderInstanceDriver(currentSettingsForIsolation.success, run.providerInstanceId);
+      const bindingDisallowedProviders = RemoteBinding.extractBindingDisallowedProviders(
+        bindings.value,
+        projectId,
+      );
+      if (
+        isProviderDriverDisallowedForProject(
+          currentSettingsForIsolation.success,
+          projectId,
+          effectiveDriver,
+          bindingDisallowedProviders,
+        )
+      ) {
+        const message = `Provider driver '${effectiveDriver}' is not permitted for this project.`;
+        yield* settleStartFailure({
+          signal: "provider-disallowed-for-project",
+          title: "Provider not permitted for this project",
+          error: new Error(message),
+          message,
+        });
+        return;
+      }
+      if (RetiredLegacyRunnerGuard.isRetiredLegacyRunnerProject(bindings.value, projectId)) {
         routes?.markRemote(threadId);
         yield* settleStartFailure({
-          signal: "retired-webcodex-project",
-          title: "WebCodex remote workspace was removed",
-          error: new RetiredWebCodexProjectError({}),
-          message: RetiredWebCodexGuard.RETIRED_WEBCODEX_PROJECT_ERROR,
+          signal: "retired-legacy-runner-project",
+          title: "Legacy remote workspace runner was removed",
+          error: new RetiredLegacyRunnerProjectError({}),
+          message: RetiredLegacyRunnerGuard.RETIRED_LEGACY_RUNNER_PROJECT_ERROR,
         });
         return;
       }
@@ -1164,6 +1204,27 @@ export const layer: Layer.Layer<
               .findThread(lineage.parentThreadId!)
               .pipe(Effect.orElseSucceed(() => null))
           : null;
+      const isRemoteProjectTarget =
+        isRemoteBound ||
+        Object.hasOwn(bindings.value, projectId) ||
+        RemoteBinding.isRemotePlaceholderPath(cwd);
+      const isParallelRemoteChild =
+        isRemoteProjectTarget &&
+        hasParent &&
+        parentThread !== null &&
+        parentThread.projectId === projectId &&
+        projection.thread.delegatedFrom == null;
+      const explicitRemoteWorktreeRequested = worktreePath !== null && isRemoteProjectTarget;
+      let remoteManagedWorktreesSupported = false;
+      if ((explicitRemoteWorktreeRequested || isParallelRemoteChild) && cwd !== undefined) {
+        const probeResult = yield* inWorkspace(
+          RemoteGitAdapter.probeRemoteManagedWorktreesSupportedIfRemote(cwd),
+        ).pipe(Effect.option);
+        remoteManagedWorktreesSupported = Option.isSome(probeResult) && probeResult.value === true;
+      }
+      const wantsRemoteWorktree =
+        explicitRemoteWorktreeRequested ||
+        (isParallelRemoteChild && remoteManagedWorktreesSupported);
       const selected = yield* Effect.try({
         try: () =>
           RemoteBinding.selectBinding(
@@ -1197,12 +1258,33 @@ export const layer: Layer.Layer<
                 : undefined,
               expectedDelegateTargetDigest: projection.thread.remoteDelegateTargetDigest,
               requireRemote: isRemoteBound,
+              ...(wantsRemoteWorktree
+                ? {
+                    isolation: "remote_worktree" as const,
+                    managedWorktreesSupported: remoteManagedWorktreesSupported,
+                  }
+                : {}),
             },
           ),
-        catch: RemoteBinding.unavailable,
-      }).pipe(Effect.option);
-      if (Option.isNone(selected)) return yield* failRemote();
-      const remote = selected.value;
+        catch: (cause) =>
+          cause instanceof Error &&
+          cause.message === RemoteBinding.REMOTE_MANAGED_WORKTREES_UNSUPPORTED_MESSAGE
+            ? cause
+            : RemoteBinding.unavailable(),
+      }).pipe(Effect.result);
+      if (selected._tag === "Failure") {
+        if (selected.failure instanceof Error) {
+          routes?.markRemote(threadId);
+          return yield* settleStartFailure({
+            signal: "remote-unavailable",
+            title: "Remote workspace unavailable",
+            error: selected.failure,
+            message: selected.failure.message,
+          });
+        }
+        return yield* failRemote();
+      }
+      const remote = selected.success;
       if (!remote && routes?.isKnownRemote(threadId)) return yield* failRemote();
       if (remote) {
         if (!routes || !cwd || projectRecord?.deletedAt != null) return yield* failRemote();
@@ -1725,20 +1807,95 @@ export const layer: Layer.Layer<
       if (effectiveRemoteBinding && routes && cwd && !lease.release) {
         const policy = resolvedPolicy.success;
         if (policy.cwd !== cwd || policy.workspace?.extraRoots.length) return yield* failRemote();
-        const prepared = yield* inWorkspace(
-          RemoteBinding.prepareRemote(effectiveRemoteBinding, cwd, projectId),
-        ).pipe(Effect.option);
-        if (Option.isNone(prepared)) return yield* failRemote();
-        const acquired = yield* Effect.try({
-          try: () => {
-            lease.release = routes.bind(threadId, effectiveRemoteBinding, prepared.value, run.id, {
+        const runCleanupPromise = Effect.runPromiseWith(yield* Effect.context<never>());
+        let activeRemoteBinding = effectiveRemoteBinding;
+        let managedWorktreeProjectId: string | undefined;
+        let managedWorktreeRemotePath: string | undefined;
+        let cleanupUnboundWorktree: (() => Promise<void>) | undefined;
+        const onManagedWorktreeCleanup = async (wtProjId: string) => {
+          await runCleanupPromise(
+            inWorkspace(
+              RemoteGitAdapter.removeRemoteManagedWorktreeIfRemote({
+                cwd,
+                worktreeProjectId: wtProjId,
+              }),
+            ),
+          );
+        };
+        if (wantsRemoteWorktree) {
+          const preparedWt = yield* inWorkspace(
+            RemoteGitAdapter.prepareRemoteManagedWorktreeIfRemote({
+              cwd,
+              ...(projection.thread.branch ? { baseRef: projection.thread.branch } : {}),
+            }),
+          ).pipe(Effect.result);
+          if (preparedWt._tag === "Failure" || preparedWt.success === null) {
+            routes.markRemote(threadId);
+            const detail =
+              preparedWt._tag === "Failure"
+                ? preparedWt.failure.detail
+                : RemoteBinding.REMOTE_MANAGED_WORKTREES_UNSUPPORTED_MESSAGE;
+            return yield* settleStartFailure({
+              signal: "remote-unavailable",
+              title: "Remote workspace unavailable",
+              error: new Error(detail),
+              message: detail,
+            });
+          }
+          managedWorktreeProjectId = preparedWt.success.remoteProjectId;
+          managedWorktreeRemotePath = preparedWt.success.path ?? undefined;
+          // Persist cleanup obligation immediately after prepare succeeds so bind failures or restarts still clean up.
+          cleanupUnboundWorktree = routes.registerPendingWorktreeCleanup(
+            threadId,
+            effectiveRemoteBinding,
+            managedWorktreeProjectId,
+            {
               projectId,
               cwd,
-              parentThreadId:
-                parentThread !== null && parentThread.projectId === projectId
-                  ? (lineage.parentThreadId ?? undefined)
-                  : undefined,
-            });
+              worktreeRemotePath: managedWorktreeRemotePath,
+              onWorktreeCleanup: onManagedWorktreeCleanup,
+            },
+          );
+          activeRemoteBinding = {
+            ...effectiveRemoteBinding,
+            remoteProject: managedWorktreeProjectId,
+          };
+        }
+        const prepared = yield* inWorkspace(
+          RemoteBinding.prepareRemote(activeRemoteBinding, cwd, projectId),
+        ).pipe(Effect.option);
+        if (Option.isNone(prepared)) {
+          if (cleanupUnboundWorktree) {
+            yield* Effect.promise(() => cleanupUnboundWorktree());
+          }
+          return yield* failRemote();
+        }
+        const acquired = yield* Effect.tryPromise({
+          try: async (signal) => {
+            lease.release = await routes.bindWithQueue(
+              threadId,
+              activeRemoteBinding,
+              prepared.value,
+              run.id,
+              {
+                projectId,
+                cwd,
+                parentThreadId:
+                  parentThread !== null && parentThread.projectId === projectId
+                    ? (lineage.parentThreadId ?? undefined)
+                    : undefined,
+                ...(managedWorktreeProjectId !== undefined
+                  ? {
+                      isolation: "remote_worktree" as const,
+                      managedWorktreesSupported: true,
+                      worktreeProjectId: managedWorktreeProjectId,
+                      worktreeRemotePath: managedWorktreeRemotePath,
+                      onWorktreeCleanup: onManagedWorktreeCleanup,
+                    }
+                  : {}),
+              },
+              { signal },
+            );
           },
           catch: (cause) => ({
             _tag: "RemoteBindError" as const,
@@ -1747,6 +1904,9 @@ export const layer: Layer.Layer<
         }).pipe(Effect.result);
         if (acquired._tag === "Failure") {
           prepared.value.close();
+          if (cleanupUnboundWorktree) {
+            yield* Effect.promise(() => cleanupUnboundWorktree());
+          }
           routes.markRemote(threadId);
           return yield* settleStartFailure({
             signal: "remote-unavailable",
@@ -1756,9 +1916,32 @@ export const layer: Layer.Layer<
           });
         }
       }
+      const currentSettingsForProfile = yield* settings.getSettings.pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      const projectProfileOverride = readProjectProfileOverride(
+        currentSettingsForProfile?.projectSettingsOverrides?.[projectId],
+      );
+      const fallbackEnvironmentProfile =
+        currentSettingsForProfile?.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
+      const resolvedTargetProfileId = RemoteBinding.resolveBindingProfileId(
+        remote,
+        projectProfileOverride?.profileId ?? fallbackEnvironmentProfile,
+      );
+      const resolvedTargetRepositoryIdentity = RemoteBinding.resolveBindingRepositoryIdentity(
+        remote,
+        projectProfileOverride?.repositoryIdentity ??
+          projectRecord?.repositoryIdentity?.canonicalKey,
+      );
       let profileConfig: ProviderAdapter.ProviderAdapterV2ProfileConfig | undefined;
-      if (!remote && profileRoaming !== undefined) {
-        const projected = yield* Effect.result(profileRoaming.getActiveProjection());
+      if (profileRoaming !== undefined) {
+        const projected = yield* Effect.result(
+          profileRoaming.getActiveProjection(undefined, {
+            profile: resolvedTargetProfileId,
+            projectId,
+            repositoryIdentity: resolvedTargetRepositoryIdentity,
+          }),
+        );
         if (projected._tag === "Failure") {
           yield* Effect.logWarning("orchestration-v2.profile-roaming-projection-failed", {
             threadId,
@@ -1771,7 +1954,82 @@ export const layer: Layer.Layer<
             message: projected.failure.message,
           });
         }
-        profileConfig = projected.success;
+        const projectedConfig = projected.success;
+        if (remote) {
+          const remoteDriver = RemoteProfileSkills.toRemoteSkillDriver(providerThread.driver);
+          let materialized: RemoteProfileSkills.MaterializedRemoteProfileSkills | undefined;
+          if (remoteDriver !== undefined && typeof config.stateDir === "string") {
+            if (projectedConfig !== undefined && projectedConfig.skills.length > 0) {
+              const materializedResult = yield* inWorkspace(
+                RemoteProfileSkills.materializeProjectedProfileSkills({
+                  stateDir: config.stateDir,
+                  driver: remoteDriver,
+                  instanceId: run.providerInstanceId,
+                  projectId,
+                  profileId: projectedConfig.profile,
+                  repositoryIdentity: resolvedTargetRepositoryIdentity,
+                  profileConfig: projectedConfig,
+                }),
+              ).pipe(Effect.result);
+              if (materializedResult._tag === "Failure") {
+                yield* Effect.logWarning(
+                  "orchestration-v2.remote-profile-skills-materialization-failed",
+                  {
+                    threadId,
+                    cause: materializedResult.failure,
+                  },
+                );
+                return yield* settleStartFailure({
+                  signal: "profile-roaming-unavailable",
+                  title: "Environment profile unavailable",
+                  error: materializedResult.failure,
+                  message: materializedResult.failure.message,
+                });
+              }
+              materialized = materializedResult.success;
+            }
+          }
+          if (projectedConfig !== undefined) {
+            if (projectedConfig.mcpServers.length > 0) {
+              yield* Effect.logInfo("orchestration-v2.remote-profile-mcp-skipped", {
+                threadId,
+                projectId,
+                profile: projectedConfig.profile,
+                skippedMcpServerCount: projectedConfig.mcpServers.length,
+                reason: "remote_workspace_host_mcp_not_injected",
+              });
+            }
+            const remoteSkills =
+              materialized === undefined
+                ? []
+                : materialized.skills.map((skill) => ({
+                    slug: skill.slug,
+                    title: skill.title,
+                    description: skill.description,
+                    skillPath: skill.skillPath,
+                  }));
+            const hasPersonalInstructions =
+              projectedConfig.personalInstructions !== undefined &&
+              projectedConfig.personalInstructions.length > 0;
+            if (hasPersonalInstructions || remoteSkills.length > 0) {
+              profileConfig = {
+                profile: projectedConfig.profile,
+                revision: projectedConfig.revision,
+                ...(hasPersonalInstructions
+                  ? { personalInstructions: projectedConfig.personalInstructions }
+                  : {}),
+                ...(materialized !== undefined && remoteSkills.length > 0
+                  ? { skillsDir: materialized.skillsDir }
+                  : {}),
+                skills: remoteSkills,
+                // Remote A+ workspaces never expose host-local profile MCP templates.
+                mcpServers: [],
+              };
+            }
+          }
+        } else {
+          profileConfig = projectedConfig;
+        }
       }
       const resolvedRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy = remote
         ? {
@@ -1781,7 +2039,7 @@ export const layer: Layer.Layer<
             maxRuntimeMode: "approval-required",
             sandboxPolicy: { type: "readOnly" },
             approvalPolicy: "never",
-            profileConfig: undefined,
+            ...(profileConfig === undefined ? {} : { profileConfig }),
           }
         : profileConfig === undefined
           ? resolvedPolicy.success
@@ -3398,8 +3656,17 @@ export const layer: Layer.Layer<
             if (byteBudget > 0) {
               const recalled = yield* Effect.gen(function* () {
                 const { recallMode, profile } = yield* privateMemory.authorizeRun(memoryRun);
+                if (profile !== resolvedTargetProfileId) return undefined;
                 const digest = yield* memoryBank.buildPromptDigest(
-                  { projectId: memoryRun.projectId, recallMode, profile },
+                  {
+                    projectId: memoryRun.projectId,
+                    recallMode,
+                    profile,
+                    providerDriver: providerThread.driver,
+                    ...(resolvedTargetRepositoryIdentity === undefined
+                      ? {}
+                      : { repositoryIdentity: resolvedTargetRepositoryIdentity }),
+                  },
                   { query: promptText, byteBudget },
                 );
                 if (digest.bytes === 0) return undefined;
@@ -3736,6 +4003,11 @@ export const layer: Layer.Layer<
           : {
               remoteLease: {
                 release: lease.release,
+                pinForCapture: () => {
+                  routes?.pinForCheckpointCapture(threadId, 15_000, {
+                    onlyIfCaptureServiceActive: true,
+                  });
+                },
                 accept: () => {
                   lease.transferred = true;
                 },

@@ -2795,11 +2795,17 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         );
         assert.equal(recovered.nodes.find((row) => row.id === nodeId)?.status, "waiting");
         assert.equal(recovered.turnItems.find((row) => row.id === itemId)?.status, "waiting");
-        for (const id of [approvalId, missingTextId]) {
-          const closed = recovered.runtimeRequests.find((row) => row.id === id);
-          assert.equal(closed?.status, trigger === "startup" ? "expired" : "cancelled");
-          assert.equal(closed?.responseCapability.type, "not_resumable");
+        const preservedApproval = recovered.runtimeRequests.find((row) => row.id === approvalId);
+        if (scope === "run") {
+          assert.equal(preservedApproval?.status, "pending");
+          assert.equal(preservedApproval?.responseCapability.type, "message");
+        } else {
+          assert.equal(preservedApproval?.status, "cancelled");
+          assert.equal(preservedApproval?.responseCapability.type, "not_resumable");
         }
+        const closed = recovered.runtimeRequests.find((row) => row.id === missingTextId);
+        assert.equal(closed?.status, trigger === "startup" ? "expired" : "cancelled");
+        assert.equal(closed?.responseCapability.type, "not_resumable");
         const native = yield* orchestrator.getThreadProjection(nativeThreadId);
         assert.equal(
           native.runtimeRequests[0]?.status,
@@ -2832,6 +2838,21 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         );
         assert.equal(answered.nodes.find((row) => row.id === nodeId)?.status, "completed");
         assert.equal(answered.turnItems.find((row) => row.id === itemId)?.status, "completed");
+        if (scope === "run") {
+          yield* orchestrator.dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make(`recovery-approve-${trigger}-${scope}`),
+            threadId,
+            requestId: approvalId,
+            decision: trigger === "startup" ? "accept" : "decline",
+            ...(trigger === "startup" ? {} : { feedback: "Skip destructive command." }),
+          });
+          const afterApproval = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            afterApproval.runtimeRequests.find((row) => row.id === approvalId)?.status,
+            "resolved",
+          );
+        }
         assert.lengthOf(answered.runs, recovered.runs.length + 1);
         assert.equal(answered.messages.at(-1)?.runId, answered.runs.at(-1)?.id);
         assert.equal(

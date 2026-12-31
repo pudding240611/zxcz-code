@@ -325,4 +325,77 @@ describe("ProviderInstanceCard re-authentication affordances", () => {
       .element(screen.getByRole("button", { name: "Re-authenticate" }))
       .not.toBeInTheDocument();
   });
+
+  it("displays Antigravity account email in the editor status row when signed in and when re-auth is required", async () => {
+    const antigravitySignedIn = {
+      ...makeLiveCodexProvider({
+        instanceId: ProviderInstanceId.make("antigravity"),
+        driver: ProviderDriverKind.make("antigravity"),
+        status: "ready",
+        auth: {
+          status: "authenticated",
+          type: "oauth-personal",
+          label: "Google account",
+          email: "alice@gmail.com",
+        },
+      }),
+      provider: "antigravity",
+    } as ServerProvider;
+
+    await using screen = await render(
+      <ProviderInstanceCard
+        instanceId={ProviderInstanceId.make("antigravity")}
+        instance={{ driver: ProviderDriverKind.make("antigravity"), enabled: true }}
+        driverOption={undefined}
+        liveProvider={antigravitySignedIn}
+        mode="editor"
+        onUpdate={() => Promise.resolve(true)}
+        hiddenModels={[]}
+        favoriteModels={[]}
+        modelOrder={[]}
+        onHiddenModelsChange={() => {}}
+        onFavoriteModelsChange={() => {}}
+        onToggleFavorite={() => {}}
+        onModelOrderChange={() => {}}
+      />,
+    );
+
+    const toggle = screen.getByRole("button", { name: "Toggle account email visibility" });
+    await expect.element(toggle).toBeVisible();
+    await userEvent.click(toggle);
+    await expect.element(screen.getByText("alice@gmail.com")).toBeVisible();
+
+    await screen.rerender(
+      <ProviderInstanceCard
+        instanceId={ProviderInstanceId.make("antigravity")}
+        instance={{ driver: ProviderDriverKind.make("antigravity"), enabled: true }}
+        driverOption={undefined}
+        liveProvider={{
+          ...antigravitySignedIn,
+          status: "error",
+          auth: {
+            status: "unauthenticated",
+            type: "oauth-personal",
+            label: "Google account",
+            email: "alice@gmail.com",
+          },
+          message:
+            "Antigravity authentication expired or was revoked. Re-authenticate to refresh credentials.",
+        }}
+        mode="editor"
+        onUpdate={() => Promise.resolve(true)}
+        hiddenModels={[]}
+        favoriteModels={[]}
+        modelOrder={[]}
+        onHiddenModelsChange={() => {}}
+        onFavoriteModelsChange={() => {}}
+        onToggleFavorite={() => {}}
+        onModelOrderChange={() => {}}
+      />,
+    );
+
+    await expect
+      .element(screen.getByRole("button", { name: "Toggle account email visibility" }))
+      .toBeVisible();
+  });
 });

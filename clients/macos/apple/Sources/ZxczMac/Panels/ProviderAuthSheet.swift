@@ -4,6 +4,7 @@ import SwiftUI
 /// Native sheet for Provider CLI installation (`provider.install.*`) and authentication (`provider.auth.*`) (#274).
 struct ProviderAuthSheet: View {
     let provider: FfiProviderEntry
+    var autoStartAuth: Bool = false
     @Environment(ClientStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -11,7 +12,7 @@ struct ProviderAuthSheet: View {
     @State private var installStream = ManagedStreamController()
     @State private var authStream = ManagedStreamController()
     @State private var installState: ProviderInstallStateModel?
-    @State private var authState: ProviderAuthStateModel?
+    @State private var authStreamState = ProviderAuthStreamState()
     @State private var selectedMethodId: String = ""
     @State private var callbackUrlInput: String = ""
     @State private var terminalInput: String = ""
@@ -20,20 +21,36 @@ struct ProviderAuthSheet: View {
     @State private var isBusy = false
     @State private var actionError: String?
     @State private var confirmLogout = false
-    @State private var confirmCodexReconnect = false
+    @State private var pendingConfirmation: ProviderAuthConfirmationPrompt? = nil
     @State private var confirmUninstall = false
+    @State private var didConsumeAutoStart = false
+    @State private var boundEnvironmentId: String? = nil
+    @State private var boundConnectionGeneration: UUID? = nil
+    @State private var pendingConfirmedMethodId: String? = nil
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
     private var liveProvider: FfiProviderEntry {
         store.providers.first(where: { $0.instanceId == provider.instanceId }) ?? provider
     }
+    private var reauthRequired: Bool {
+        liveProvider.isReauthRequired
+    }
     private var isSignedIn: Bool {
-        liveProvider.authStatus == "authenticated"
-            || (liveProvider.authStatus == "unknown" && authState?.phase == "succeeded")
+        ProviderAuthHealth.isSignedIn(
+            authStatus: liveProvider.authStatus,
+            reauthRequired: reauthRequired,
+            authFlowPhase: liveAuthState?.phase
+        )
     }
     private var isLive: Bool {
         if case .live = store.connectionState { return true }
         return false
+    }
+    private var isAuthStateReady: Bool {
+        authStreamState.liveSnapshot != nil && authStream.isLiveReady
+    }
+    private var liveAuthState: ProviderAuthStateModel? {
+        isAuthStateReady ? authStreamState.liveSnapshot : nil
     }
 
     var body: some View {
@@ -43,25 +60,62 @@ struct ProviderAuthSheet: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    if let disabledReason = store.providerOperateDisabledReason {
+                        HStack(spacing: 8) {
+                            Image(systemName: "lock.fill")
+                                .foregroundStyle(theme.textSecondary)
+                            Text(disabledReason)
+                                .font(.system(size: 12))
+                                .foregroundStyle(theme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                        }
+                        .padding(10)
+                        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.borderSubtle, lineWidth: 0.75))
+                    }
+
+                    if reauthRequired {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(theme.statusDanger)
+                                .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Authentication Expired")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(theme.statusDangerText)
+                                Text(liveProvider.reauthDetailMessage ?? "Session expired or revoked. Sign in again to resume sessions with \(liveProvider.displayName).")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(theme.textPrimary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                        }
+                        .padding(10)
+                        .background(theme.statusDanger.opacity(0.11), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.statusDanger.opacity(0.32), lineWidth: 0.75))
+                    }
+
                     if let actionError {
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(theme.statusWarning)
                             Text(actionError)
                                 .font(.system(size: 12))
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(theme.statusWarningText)
                                 .textSelection(.enabled)
                             Spacer()
                         }
                         .padding(10)
-                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                        .background(theme.statusWarning.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
                     }
 
                     if liveProvider.canInstall || installState != nil {
                         installSection
                     }
 
-                    if liveProvider.canAuthenticate || liveProvider.canLogout || authState != nil {
+                    if liveProvider.canAuthenticate || liveProvider.canLogout || authStreamState.snapshot != nil || authStream.errorMsg != nil {
                         authSection
                     }
                 }
@@ -83,16 +137,48 @@ struct ProviderAuthSheet: View {
         }
         .frame(width: 540, height: 520)
         .background(theme.bgApp)
-        .onAppear { startStreams() }
+        .onAppear {
+            if boundConnectionGeneration == nil {
+                boundEnvironmentId = store.activeProfile?.environmentId
+                boundConnectionGeneration = store.connectionGeneration
+            }
+            startInstallStreamIfNeeded()
+            syncAuthStreamForPermissions()
+        }
         .onDisappear {
             installStream.stop()
             authStream.stop()
         }
-        .onChange(of: store.connectionGeneration) { _, _ in
-            startStreams()
+        .onChange(of: store.connectionGeneration) { _, newGeneration in
+            // Never retarget an open provider auth sheet to a newly switched environment.
+            if let bound = boundConnectionGeneration, bound != newGeneration {
+                installStream.stop()
+                authStream.stop()
+                dismiss()
+                return
+            }
+            startInstallStreamIfNeeded()
+            syncAuthStreamForPermissions()
         }
         .onChange(of: isLive) { _, live in
-            if live { startStreams() }
+            guard boundConnectionGeneration == store.connectionGeneration,
+                  boundEnvironmentId == store.activeProfile?.environmentId else { return }
+            if live {
+                startInstallStreamIfNeeded()
+                syncAuthStreamForPermissions()
+            } else {
+                installStream.stop()
+                authStream.stop()
+                authStreamState.invalidate()
+                confirmLogout = false
+                pendingConfirmation = nil
+                pendingConfirmedMethodId = nil
+            }
+        }
+        .onChange(of: store.canOperateServerProviders) { _, _ in
+            guard boundConnectionGeneration == store.connectionGeneration,
+                  boundEnvironmentId == store.activeProfile?.environmentId else { return }
+            syncAuthStreamForPermissions()
         }
         .alert("Sign out of \(liveProvider.displayName)?", isPresented: $confirmLogout) {
             Button("Cancel", role: .cancel) {}
@@ -100,13 +186,26 @@ struct ProviderAuthSheet: View {
         } message: {
             Text("Stored provider credentials for \(liveProvider.instanceId) will be cleared on the server.")
         }
-        .alert("Start a new Codex sign-in?", isPresented: $confirmCodexReconnect) {
-            Button("Cancel", role: .cancel) {}
+        .alert(
+            pendingConfirmation?.title ?? "Start a new sign-in?",
+            isPresented: Binding(
+                get: { pendingConfirmation != nil },
+                set: { if !$0 { pendingConfirmation = nil; pendingConfirmedMethodId = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) {
+                pendingConfirmation = nil
+                pendingConfirmedMethodId = nil
+            }
             Button("Continue", role: .destructive) {
-                startAuth(methodId: selectedMethodId.isEmpty ? nil : selectedMethodId)
+                let method = pendingConfirmedMethodId
+                pendingConfirmation = nil
+                pendingConfirmedMethodId = nil
+                guard isAuthStateReady else { return }
+                startAuth(methodId: method)
             }
         } message: {
-            Text("Starting Codex CLI sign-in clears the current login for \(liveProvider.instanceId) even if you cancel.")
+            Text(pendingConfirmation?.message ?? "Running threads sharing this login on the server may be interrupted.")
         }
         .alert("Uninstall \(liveProvider.displayName) CLI?", isPresented: $confirmUninstall) {
             Button("Cancel", role: .cancel) {}
@@ -126,12 +225,23 @@ struct ProviderAuthSheet: View {
                         .font(.system(size: 15, weight: .semibold))
                     statusPill(
                         text: liveProvider.installed ? "Installed" : "Not Installed",
-                        color: liveProvider.installed ? theme.doneGreen : .orange
+                        color: liveProvider.installed ? theme.doneGreen : theme.statusWarning,
+                        textColor: liveProvider.installed ? theme.statusSuccessText : theme.statusWarningText
                     )
-                    if isSignedIn {
-                        statusPill(text: "Signed In", color: theme.doneGreen)
+                    if reauthRequired {
+                        statusPill(
+                            text: "Re-auth Required",
+                            color: theme.statusDanger,
+                            textColor: theme.statusDangerText
+                        )
+                    } else if isSignedIn {
+                        statusPill(
+                            text: "Signed In",
+                            color: theme.doneGreen,
+                            textColor: theme.statusSuccessText
+                        )
                     } else if liveProvider.authStatus == "unauthenticated" {
-                        statusPill(text: "Signed Out", color: .secondary)
+                        statusPill(text: "Signed Out", color: .secondary, textColor: theme.textSecondary)
                     }
                 }
                 if let email = liveProvider.authEmail, !email.isEmpty {
@@ -184,20 +294,20 @@ struct ProviderAuthSheet: View {
                     Button("Cancel") { cancelInstall() }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isBusy)
+                        .disabled(isBusy || !store.canOperateServerProviders)
                 } else {
                     if installState?.canRemove == true {
                         Button("Uninstall", role: .destructive) { confirmUninstall = true }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(isBusy || !store.canManageServerProviders)
+                            .disabled(isBusy || !store.canOperateServerProviders)
                     }
                     Button(liveProvider.installed ? "Reinstall / Update" : "Install CLI") {
                         startInstall()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(isBusy || !store.canManageServerProviders)
+                    .disabled(isBusy || !store.canOperateServerProviders)
                 }
             }
 
@@ -237,44 +347,89 @@ struct ProviderAuthSheet: View {
 
     private var authSection: some View {
         sectionBox("Authentication", icon: "person.badge.key") {
-            let phase = authState?.phase ?? "idle"
-            let active = authState?.isActive == true
-            let methods = authState?.methods ?? []
+            let currentAuthState = liveAuthState
+            let phase = currentAuthState?.phase ?? "idle"
+            let active = currentAuthState?.isActive == true
+            let methods = currentAuthState?.methods ?? []
 
             HStack(spacing: 10) {
+                let authSubscriptionError = (isLive && store.canOperateServerProviders && !isAuthStateReady) ? authStream.errorMsg : nil
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(isSignedIn ? "Authenticated" : (active ? "Sign-in in progress (\(phase))…" : "Not signed in"))
+                    let statusHeadline: String = {
+                        if active { return "Sign-in in progress (\(phase))…" }
+                        if let authSubscriptionError, !authSubscriptionError.isEmpty {
+                            return "Could not sync sign-in status"
+                        }
+                        if !isLive && store.canOperateServerProviders {
+                            return "Waiting for server connection…"
+                        }
+                        if store.canOperateServerProviders && !isAuthStateReady {
+                            return "Loading sign-in methods…"
+                        }
+                        if reauthRequired { return "Session expired or revoked. Re-authenticate to continue." }
+                        if isSignedIn {
+                            if let method = liveProvider.authMethodLabel {
+                                return "Authenticated · \(method)"
+                            }
+                            return "Authenticated"
+                        }
+                        return "Not signed in"
+                    }()
+                    Text(statusHeadline)
                         .font(.system(size: 12.5, weight: .medium))
-                    if let owner = authState?.credentialOwner {
+                        .foregroundStyle(
+                            (authSubscriptionError != nil || (reauthRequired && !active))
+                                ? theme.statusDangerText
+                                : theme.textPrimary
+                        )
+                    if let authSubscriptionError, !authSubscriptionError.isEmpty {
+                        Text(authSubscriptionError)
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.textSecondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if let owner = currentAuthState?.credentialOwner {
                         Text("Credential owner: \(owner)")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.tertiary)
                     }
                 }
                 Spacer()
-                if active, authState?.flowId != nil {
+                if let authSubscriptionError, !authSubscriptionError.isEmpty {
+                    Button("Retry") {
+                        syncAuthStreamForPermissions()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isBusy || !isLive || !store.canOperateServerProviders)
+                }
+                if active, currentAuthState?.flowId != nil {
                     Button("Cancel") { cancelAuth() }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isBusy)
+                        .disabled(isBusy || !isLive || !store.canOperateServerProviders)
                 } else {
-                    if isSignedIn && liveProvider.canLogout {
+                    if authStream.isLiveReady && authStreamState.canSignOut(isSignedIn: isSignedIn, canLogout: liveProvider.canLogout) {
                         Button("Sign Out", role: .destructive) { confirmLogout = true }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(isBusy || !store.canManageServerProviders)
+                            .disabled(isBusy || !isLive || !store.canOperateServerProviders || !isAuthStateReady || active)
                     }
                     if liveProvider.canAuthenticate {
-                        Button(isSignedIn ? "Reconnect" : "Sign In") {
-                            if isSignedIn && liveProvider.driver == "codex" {
-                                confirmCodexReconnect = true
-                            } else {
-                                startAuth(methodId: selectedMethodId.isEmpty ? nil : selectedMethodId)
-                            }
+                        Button(reauthRequired ? "Re-authenticate" : (isSignedIn ? "Reconnect" : "Sign In")) {
+                            guard let readyAuthState = liveAuthState else { return }
+                            let resolvedMethod = ProviderAuthReauthPolicy.resolveManualStartMethodId(
+                                driver: liveProvider.driver,
+                                methods: readyAuthState.methods,
+                                selectedMethodId: selectedMethodId,
+                                credentialOwner: readyAuthState.credentialOwner
+                            )
+                            requestStartAuth(methodId: resolvedMethod, currentAuthState: readyAuthState)
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(reauthRequired ? theme.statusDanger : theme.accent)
                         .controlSize(.small)
-                        .disabled(isBusy || !store.canManageServerProviders)
+                        .disabled(isBusy || !isLive || !store.canOperateServerProviders || !isAuthStateReady)
                     }
                 }
             }
@@ -311,7 +466,7 @@ struct ProviderAuthSheet: View {
                                 }
                                 .buttonStyle(.plain)
                                 .help("Remove saved auth method")
-                                .disabled(isBusy || !store.canManageServerProviders)
+                                .disabled(isBusy || !store.canOperateServerProviders)
                             }
                         }
                         .contentShape(Rectangle())
@@ -320,9 +475,9 @@ struct ProviderAuthSheet: View {
                 }
             }
 
-            if let urlStr = authState?.authorizationUrl,
+            if let urlStr = currentAuthState?.authorizationUrl,
                let validUrl = ProviderInstanceSlug.validatedSignInURL(urlStr),
-               authState?.interaction == nil,
+               currentAuthState?.interaction == nil,
                active {
                 HStack(spacing: 8) {
                     Button {
@@ -341,12 +496,12 @@ struct ProviderAuthSheet: View {
                 }
             }
 
-            if let interaction = authState?.interaction, let flowId = authState?.flowId {
+            if let interaction = currentAuthState?.interaction, let flowId = currentAuthState?.flowId {
                 Divider().opacity(0.45)
                 interactionView(interaction, flowId: flowId)
             }
 
-            if let msg = authState?.message, !msg.isEmpty {
+            if let msg = currentAuthState?.message, !msg.isEmpty {
                 Text(msg)
                     .font(.system(size: 11.5))
                     .foregroundStyle(phase == "failed" ? Color.red : Color.secondary)
@@ -419,13 +574,13 @@ struct ProviderAuthSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(isBusy)
+                        .disabled(isBusy || !store.canOperateServerProviders)
                         Button("Decline", role: .destructive) {
                             respondAuth(flowId: flowId, interactionId: interactionId, response: ["type": "browser", "action": "decline"])
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isBusy)
+                        .disabled(isBusy || !store.canOperateServerProviders)
                     }
                 }
                 if acceptsCallback {
@@ -447,12 +602,13 @@ struct ProviderAuthSheet: View {
                             )
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11.5, design: .monospaced))
+                                .disabled(!store.canOperateServerProviders)
                             Button("Complete") {
                                 completeAuth(flowId: flowId, callbackUrl: callbackUrlInput)
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                            .disabled(isBusy || callbackUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(isBusy || !store.canOperateServerProviders || callbackUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
                 }
@@ -460,7 +616,7 @@ struct ProviderAuthSheet: View {
 
         case .credentials(let interactionId, let fields):
             VStack(alignment: .leading, spacing: 8) {
-                if let urlStr = authState?.authorizationUrl,
+                if let urlStr = liveAuthState?.authorizationUrl,
                    let validUrl = ProviderInstanceSlug.validatedSignInURL(urlStr) {
                     HStack(spacing: 8) {
                         Button {
@@ -499,14 +655,14 @@ struct ProviderAuthSheet: View {
                 }
                 HStack {
                     Spacer()
-                    Button(authState?.authorizationUrl != nil ? "Submit Code" : "Submit Credentials") {
+                    Button(liveAuthState?.authorizationUrl != nil ? "Submit Code" : "Submit Credentials") {
                         var values: [String: String] = [:]
                         for f in fields { values[f.name] = credentialValues[f.name] ?? "" }
                         respondAuth(flowId: flowId, interactionId: interactionId, response: ["type": "credentials", "values": values])
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(isBusy)
+                    .disabled(isBusy || !isLive || !store.canOperateServerProviders || !isAuthStateReady)
                 }
             }
 
@@ -527,11 +683,15 @@ struct ProviderAuthSheet: View {
                     TextField("Send input to CLI…", text: $terminalInput)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5, design: .monospaced))
-                        .onSubmit { sendTerminalInput(flowId: flowId, interactionId: interactionId) }
+                        .disabled(!store.canOperateServerProviders)
+                        .onSubmit {
+                            guard store.canOperateServerProviders && !isBusy else { return }
+                            sendTerminalInput(flowId: flowId, interactionId: interactionId)
+                        }
                     Button("Send") { sendTerminalInput(flowId: flowId, interactionId: interactionId) }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isBusy)
+                        .disabled(isBusy || !store.canOperateServerProviders)
                 }
             }
         }
@@ -549,43 +709,138 @@ struct ProviderAuthSheet: View {
         return String(port)
     }
 
-    private func startStreams() {
+    private func requestStartAuth(methodId: String?, currentAuthState: ProviderAuthStateModel) {
+        guard store.canOperateServerProviders else { return }
+        if let prompt = ProviderAuthReauthPolicy.confirmationPrompt(
+            driver: liveProvider.driver,
+            displayName: liveProvider.displayName,
+            instanceId: liveProvider.instanceId,
+            isSignedIn: isSignedIn,
+            reauthRequired: reauthRequired,
+            authStatus: liveProvider.authStatus,
+            authEmail: liveProvider.authEmail,
+            methods: currentAuthState.methods,
+            credentialOwner: currentAuthState.credentialOwner
+        ) {
+            pendingConfirmedMethodId = methodId
+            pendingConfirmation = prompt
+            return
+        }
+        startAuth(methodId: methodId)
+    }
+
+    /// `provider.install.subscribe` requires only `orchestration:read` on the server,
+    /// so read-only sessions still observe live install status without stale progress.
+    private func startInstallStreamIfNeeded() {
+        guard boundConnectionGeneration == nil || boundConnectionGeneration == store.connectionGeneration,
+              boundEnvironmentId == store.activeProfile?.environmentId,
+              isLive,
+              liveProvider.canInstall else {
+            return
+        }
         let payload = ProviderInstanceSlug.encodeInstancePayload(provider.instanceId)
         let transport = CoreManagedStreamTransport(core: store.core)
-        let envId = store.activeProfile?.environmentId
+        let envId = boundEnvironmentId ?? store.activeProfile?.environmentId
 
-        if liveProvider.canInstall {
-            installStream.start(
-                transport: transport,
-                environmentId: envId,
-                method: "provider.install.subscribe",
-                payloadJson: payload
-            ) { raw in
-                if let next = ProviderInstallStateModel.from(jsonString: raw) {
-                    let prevPhase = installState?.phase
-                    installState = next
-                    if next.phase == "succeeded" && prevPhase != "succeeded" {
-                        store.refreshServerProviders()
-                    }
+        installStream.start(
+            transport: transport,
+            environmentId: envId,
+            method: "provider.install.subscribe",
+            payloadJson: payload
+        ) { raw in
+            guard boundConnectionGeneration == store.connectionGeneration,
+                  boundEnvironmentId == store.activeProfile?.environmentId else { return }
+            if let next = ProviderInstallStateModel.from(jsonString: raw) {
+                let prevPhase = installState?.phase
+                installState = next
+                if next.phase == "succeeded" && prevPhase != "succeeded" {
+                    store.refreshServerProviders()
                 }
             }
         }
+    }
 
-        if liveProvider.canAuthenticate || liveProvider.canLogout {
-            authStream.start(
-                transport: transport,
-                environmentId: envId,
-                method: "provider.auth.subscribe",
-                payloadJson: payload
-            ) { raw in
-                if let next = ProviderAuthStateModel.from(jsonString: raw) {
-                    let prevPhase = authState?.phase
-                    authState = next
-                    if selectedMethodId.isEmpty, let first = next.methods.first {
+    /// `provider.auth.subscribe` requires `providers:manage` on the server.
+    private func syncAuthStreamForPermissions() {
+        guard boundConnectionGeneration == nil || boundConnectionGeneration == store.connectionGeneration,
+              boundEnvironmentId == store.activeProfile?.environmentId else {
+            return
+        }
+        guard isLive,
+              store.canOperateServerProviders,
+              (liveProvider.canAuthenticate || liveProvider.canLogout) else {
+            authStream.stop()
+            authStreamState.invalidate()
+            confirmLogout = false
+            pendingConfirmation = nil
+            pendingConfirmedMethodId = nil
+            return
+        }
+        authStreamState.invalidate()
+        confirmLogout = false
+        pendingConfirmation = nil
+        pendingConfirmedMethodId = nil
+        let payload = ProviderInstanceSlug.encodeInstancePayload(provider.instanceId)
+        let transport = CoreManagedStreamTransport(core: store.core)
+        let envId = boundEnvironmentId ?? store.activeProfile?.environmentId
+
+        authStream.start(
+            transport: transport,
+            environmentId: envId,
+            method: "provider.auth.subscribe",
+            payloadJson: payload,
+            onClosed: { _ in
+                guard boundConnectionGeneration == store.connectionGeneration,
+                      boundEnvironmentId == store.activeProfile?.environmentId else { return }
+                authStreamState.invalidate()
+                confirmLogout = false
+                pendingConfirmation = nil
+                pendingConfirmedMethodId = nil
+            }
+        ) { raw in
+            guard boundConnectionGeneration == store.connectionGeneration,
+                  boundEnvironmentId == store.activeProfile?.environmentId else { return }
+            if let next = ProviderAuthStateModel.from(jsonString: raw) {
+                let prevPhase = authStreamState.snapshot?.phase
+                authStreamState.applySubscriptionSnapshot(next)
+                if next.isActive {
+                    confirmLogout = false
+                }
+                if selectedMethodId.isEmpty {
+                    if let resolvedDefault = ProviderAuthReauthPolicy.resolveManualStartMethodId(
+                        driver: liveProvider.driver,
+                        methods: next.methods,
+                        selectedMethodId: "",
+                        credentialOwner: next.credentialOwner
+                    ) {
+                        selectedMethodId = resolvedDefault
+                    } else if let first = next.methods.first {
                         selectedMethodId = first.id
                     }
-                    if next.phase == "succeeded" && prevPhase != "succeeded" {
-                        store.refreshServerProviders()
+                }
+                if next.phase == "succeeded" && prevPhase != "succeeded" {
+                    store.refreshServerProviders()
+                }
+                // Consume auto-start intent on the very first auth-state snapshot so canceling
+                // an already-active flow or multi-method selection never restarts auth unexpectedly.
+                if autoStartAuth && !didConsumeAutoStart {
+                    didConsumeAutoStart = true
+                    if !next.isActive,
+                       !isSignedIn,
+                       liveProvider.canAuthenticate,
+                       store.canOperateServerProviders {
+                        let resolution = ProviderAuthReauthPolicy.resolveAutoStartMethodId(
+                            driver: liveProvider.driver,
+                            methods: next.methods,
+                            selectedMethodId: selectedMethodId,
+                            credentialOwner: next.credentialOwner
+                        )
+                        if resolution.shouldStart {
+                            if let resolvedId = resolution.methodId {
+                                selectedMethodId = resolvedId
+                            }
+                            requestStartAuth(methodId: resolution.methodId, currentAuthState: next)
+                        }
                     }
                 }
             }
@@ -627,16 +882,18 @@ struct ProviderAuthSheet: View {
         }
     }
 
+    // Live `provider.auth.subscribe` is the sole authoritative source for `authStreamState`;
+    // mutation RPC responses must not overwrite it so late responses cannot clobber newer flows.
     private func startAuth(methodId: String?) {
+        guard isAuthStateReady else { return }
         let instanceId = provider.instanceId
         runTypedProviderAction({ core, env in
             try core.providerAuthStart(environmentId: env, instanceId: instanceId, methodId: methodId)
-        }) { raw in
-            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
-        }
+        }) { _ in }
     }
 
     private func respondAuth(flowId: String, interactionId: String, response: [String: Any]) {
+        guard isAuthStateReady else { return }
         guard let data = try? JSONSerialization.data(withJSONObject: response),
               let responseJson = String(data: data, encoding: .utf8) else {
             actionError = "Could not encode provider auth response."
@@ -651,12 +908,11 @@ struct ProviderAuthSheet: View {
                 interactionId: interactionId,
                 responseJson: responseJson
             )
-        }) { raw in
-            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
-        }
+        }) { _ in }
     }
 
     private func completeAuth(flowId: String, callbackUrl: String) {
+        guard isAuthStateReady else { return }
         let trimmed = callbackUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let instanceId = provider.instanceId
@@ -667,39 +923,39 @@ struct ProviderAuthSheet: View {
                 flowId: flowId,
                 callbackUrl: trimmed
             )
-        }) { raw in
+        }) { _ in
             callbackUrlInput = ""
-            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
             store.refreshServerProviders()
         }
     }
 
     private func cancelAuth() {
-        guard let flowId = authState?.flowId else { return }
+        guard let flowId = liveAuthState?.flowId else { return }
         let instanceId = provider.instanceId
         runTypedProviderAction({ core, env in
             try core.providerAuthCancel(environmentId: env, instanceId: instanceId, flowId: flowId)
-        }) { raw in
-            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
-        }
+        }) { _ in }
     }
 
     private func performLogout() {
+        guard authStream.isLiveReady,
+              authStreamState.canSignOut(isSignedIn: isSignedIn, canLogout: liveProvider.canLogout) else {
+            return
+        }
         let instanceId = provider.instanceId
         runTypedProviderAction({ core, env in
             try core.providerAuthLogout(environmentId: env, instanceId: instanceId)
-        }) { raw in
-            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+        }) { _ in
             store.refreshServerProviders()
         }
     }
 
     private func removeAuthMethod(methodId: String) {
+        guard isAuthStateReady else { return }
         let instanceId = provider.instanceId
         runTypedProviderAction({ core, env in
             try core.providerAuthRemoveMethod(environmentId: env, instanceId: instanceId, methodId: methodId)
-        }) { raw in
-            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+        }) { _ in
             store.refreshServerProviders()
         }
     }
@@ -708,8 +964,16 @@ struct ProviderAuthSheet: View {
         _ work: @escaping @Sendable (ZxczClientCore, String) throws -> String,
         onSuccess: @escaping ([String: Any]) -> Void
     ) {
-        let targetEnv = store.activeProfile?.environmentId
-        let gen = store.connectionGeneration
+        let targetEnv = boundEnvironmentId ?? store.activeProfile?.environmentId
+        let gen = boundConnectionGeneration ?? store.connectionGeneration
+        guard store.connectionGeneration == gen, store.activeProfile?.environmentId == targetEnv else {
+            dismiss()
+            return
+        }
+        guard store.canOperateServerProviders else {
+            actionError = store.providerOperateDisabledReason ?? "Missing providers:manage permission."
+            return
+        }
         isBusy = true
         actionError = nil
         Task {
@@ -742,13 +1006,13 @@ struct ProviderAuthSheet: View {
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.75))
     }
 
-    private func statusPill(text: String, color: Color) -> some View {
+    private func statusPill(text: String, color: Color, textColor: Color? = nil) -> some View {
         Text(text)
             .font(.system(size: 10, weight: .medium))
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(color.opacity(0.14), in: Capsule())
-            .foregroundStyle(color)
+            .foregroundStyle(textColor ?? color)
     }
 }
 

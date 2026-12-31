@@ -1,39 +1,167 @@
 import AppKit
 import SwiftUI
 
-private struct UncheckedNSEventBox: @unchecked Sendable {
-    let event: NSEvent?
+private struct UncheckedMonitorToken: @unchecked Sendable {
+    let value: Any
+}
+
+private struct ApprovalHostWindowAnchor: NSViewRepresentable {
+    let onWindowChange: (NSWindow?, NSView?) -> Void
+
+    func makeNSView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.onWindowChange = onWindowChange
+        return view
+    }
+
+    func updateNSView(_ nsView: AnchorView, context: Context) {
+        nsView.onWindowChange = onWindowChange
+        onWindowChange(nsView.window, nsView)
+    }
+
+    final class AnchorView: NSView {
+        var onWindowChange: ((NSWindow?, NSView?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChange?(window, self)
+        }
+    }
 }
 
 @MainActor
 private final class PromptKeyMonitorBox {
-    private var monitor: Any?
-    var handler: ((NSEvent) -> NSEvent?)?
+    nonisolated(unsafe) private var keyMonitor: Any?
+    nonisolated(unsafe) private var mouseMonitor: Any?
+    weak var hostWindow: NSWindow?
+    weak var hostView: NSView?
+    var cardId: String = ""
+    var focusState = PromptCardFocusState()
+    var onDefocus: (() -> Void)?
+    var handler: ((PromptKeyInput) -> Bool)?
+
+    var isCardFocused: Bool {
+        get { focusState.isFocused(cardId) }
+        set {
+            if newValue {
+                focusState.focus(cardId: cardId)
+            } else {
+                focusState.clearFocus(cardId: cardId)
+            }
+        }
+    }
 
     func installIfNeeded() {
-        guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            // NSEvent local monitors always execute synchronously on the main thread.
-            let input = UncheckedNSEventBox(event: event)
-            let output = MainActor.assumeIsolated {
-                guard let incoming = input.event else { return UncheckedNSEventBox(event: nil) }
-                return UncheckedNSEventBox(event: self?.handler?(incoming) ?? incoming)
+        if keyMonitor == nil {
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                // AppKit invokes local monitors synchronously on the main thread; extract
+                // window/focus/key metadata into Sendable scalars before entering @MainActor.
+                let keyCode = event.keyCode
+                let hasModifiers = !event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+                let chars = event.charactersIgnoringModifiers
+                let eventWindowId = event.window.map(ObjectIdentifier.init)
+                let consumed = MainActor.assumeIsolated {
+                    guard let self else { return false }
+                    let resolvedHost = self.hostWindow ?? self.hostView?.window
+                    let isVisibleInHierarchy = self.hostView.map {
+                        !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty
+                    } ?? (resolvedHost != nil)
+                    let hostMatchesEvent: Bool = {
+                        guard let resolvedHost, let eventWindowId else { return false }
+                        return ObjectIdentifier(resolvedHost) == eventWindowId && resolvedHost.isKeyWindow
+                    }()
+                    let hasModalOrPopoverOverlay: Bool = {
+                        guard let resolvedHost else { return true }
+                        if resolvedHost.attachedSheet != nil { return true }
+                        // Popovers and auxiliary floating panels attach as visible child windows of the host window.
+                        if let children = resolvedHost.childWindows,
+                           children.contains(where: { $0.isVisible && $0 !== resolvedHost }) {
+                            return true
+                        }
+                        return false
+                    }()
+                    let input = PromptKeyInput(
+                        keyCode: keyCode,
+                        hasModifiers: hasModifiers,
+                        charactersIgnoringModifiers: chars,
+                        isHostWindowKey: hostMatchesEvent && isVisibleInHierarchy,
+                        hasModalOrPopoverOverlay: hasModalOrPopoverOverlay,
+                        isCardFocused: self.isCardFocused
+                    )
+                    return self.handler?(input) ?? false
+                }
+                return consumed ? nil : event
             }
-            return output.event
+        }
+
+        if mouseMonitor == nil {
+            // TranscriptTableView refuses first responder, so clicking empty transcript space does not move
+            // AppKit's firstResponder. Monitor all mouse-down buttons and defocus whenever a click lands
+            // outside this card's clipped visible viewport (`visibleRect`) or in another window.
+            mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+                let eventWindowId = event.window.map(ObjectIdentifier.init)
+                let locationInWindow = event.locationInWindow
+                MainActor.assumeIsolated {
+                    guard let self, self.isCardFocused else { return }
+                    let resolvedHost = self.hostWindow ?? self.hostView?.window
+                    let inHostWindow: Bool = {
+                        guard let resolvedHost, let eventWindowId else { return false }
+                        return ObjectIdentifier(resolvedHost) == eventWindowId
+                    }()
+                    let cardVisibleInViewport: Bool = {
+                        guard inHostWindow, let hostView = self.hostView, !hostView.isHiddenOrHasHiddenAncestor else {
+                            return false
+                        }
+                        return !hostView.visibleRect.isEmpty
+                    }()
+                    let insideCardBounds: Bool = {
+                        guard cardVisibleInViewport, let hostView = self.hostView else {
+                            return false
+                        }
+                        let localPoint = hostView.convert(locationInWindow, from: nil)
+                        return hostView.visibleRect.contains(localPoint)
+                    }()
+                    if self.focusState.handlePointerDown(
+                        forCardId: self.cardId,
+                        inHostWindow: inHostWindow,
+                        cardVisibleInViewport: cardVisibleInViewport,
+                        insideCardBounds: insideCardBounds
+                    ) {
+                        self.onDefocus?()
+                    }
+                }
+                return event
+            }
         }
     }
 
     func remove() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        if let mouseMonitor {
+            NSEvent.removeMonitor(mouseMonitor)
+            self.mouseMonitor = nil
         }
         handler = nil
+        onDefocus = nil
     }
 
     deinit {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
+        let monitors = [keyMonitor, mouseMonitor].compactMap { $0 }
+        guard !monitors.isEmpty else { return }
+        if Thread.isMainThread {
+            for monitor in monitors {
+                NSEvent.removeMonitor(monitor)
+            }
+        } else {
+            let boxed = monitors.map(UncheckedMonitorToken.init)
+            DispatchQueue.main.async {
+                for item in boxed {
+                    NSEvent.removeMonitor(item.value)
+                }
+            }
         }
     }
 }
@@ -54,6 +182,7 @@ struct ApprovalBannerView: View {
     @State private var hasReviewedLongPrompt = false
     @State private var hoveredOptionIndex: Int?
     @State private var keyMonitor = PromptKeyMonitorBox()
+    @FocusState private var isCardFocused: Bool
 
     init(
         request: FfiPendingRequestCard,
@@ -132,6 +261,9 @@ struct ApprovalBannerView: View {
     private var cardBorderColor: Color {
         if isApproval {
             return theme.statusWarning.opacity(colorScheme == .dark ? 0.34 : 0.38)
+        }
+        if isCardFocused {
+            return theme.accent.opacity(colorScheme == .dark ? 0.58 : 0.50)
         }
         return theme.strongBorder
     }
@@ -231,11 +363,28 @@ struct ApprovalBannerView: View {
             radius: 14,
             y: 5
         )
-        .onAppear {
-            if !isApproval && canRespond {
-                keyMonitor.installIfNeeded()
-                updateKeyMonitorHandler()
+        .background(
+            ApprovalHostWindowAnchor { window, view in
+                keyMonitor.hostWindow = window
+                keyMonitor.hostView = view
             }
+            .allowsHitTesting(false)
+        )
+        .focusable(!isApproval && canRespond)
+        .focusEffectDisabled()
+        .focused($isCardFocused)
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                if !isApproval && canRespond {
+                    isCardFocused = true
+                }
+            }
+        )
+        .onChange(of: isCardFocused) { _, focused in
+            keyMonitor.isCardFocused = focused
+        }
+        .onAppear {
+            syncKeyMonitorLifecycle()
         }
         .onDisappear {
             keyMonitor.remove()
@@ -246,7 +395,13 @@ struct ApprovalBannerView: View {
             latchedAskIdentity = nil
             hasReviewedLongPrompt = false
             hoveredOptionIndex = nil
+            isCardFocused = false
+            keyMonitor.focusState.clearFocus()
             form.reset(questions: Self.questionSpecs(for: request))
+            syncKeyMonitorLifecycle()
+        }
+        .onChange(of: canRespond) { _, _ in
+            syncKeyMonitorLifecycle()
         }
         .onChange(of: request.questions) { _, _ in
             form.syncQuestions(Self.questionSpecs(for: request))
@@ -631,52 +786,75 @@ struct ApprovalBannerView: View {
 
     private func selectOption(_ wireValue: String, for question: UserInputQuestionSpec) {
         guard controlsEnabled else { return }
-        // Resign any NSTextView (e.g. chat composer) focus so pressing Return confirms immediately.
+        // Resign any NSTextView (e.g. chat composer) focus and focus this specific card so Return confirms it.
         if NSApp.keyWindow?.firstResponder is NSTextView {
             NSApp.keyWindow?.makeFirstResponder(nil)
         }
+        isCardFocused = true
         withAnimation(.easeInOut(duration: 0.14)) {
             _ = form.selectOptionAndAdvanceIfAppropriate(wireValue, for: question.id)
         }
     }
 
+    private func syncKeyMonitorLifecycle() {
+        if !isApproval && canRespond {
+            keyMonitor.installIfNeeded()
+            updateKeyMonitorHandler()
+        } else {
+            isCardFocused = false
+            keyMonitor.isCardFocused = false
+            keyMonitor.remove()
+        }
+    }
+
     private func updateKeyMonitorHandler() {
-        keyMonitor.handler = { event in
-            guard !isApproval, canRespond, controlsEnabled else { return event }
-            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            guard mods.isEmpty else { return event }
-            // Never intercept keys while typing inside an editable text view (composer or custom answer field).
-            if let textView = NSApp.keyWindow?.firstResponder as? NSTextView, textView.isEditable {
-                return event
+        keyMonitor.cardId = request.requestId
+        keyMonitor.isCardFocused = isCardFocused
+        keyMonitor.onDefocus = {
+            if isCardFocused {
+                isCardFocused = false
             }
-
-            // Return / Numpad Enter: advance to next step or confirm/submit.
-            if event.keyCode == 36 || event.keyCode == 76 {
-                if !form.isLastQuestion && form.canGoNext {
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        form.goNext()
-                    }
-                    return nil
+        }
+        keyMonitor.handler = { input in
+            let firstResponder = keyMonitor.hostWindow?.firstResponder ?? NSApp.keyWindow?.firstResponder
+            let isEditingText: Bool = {
+                if let textView = firstResponder as? NSTextView, textView.isEditable {
+                    return true
                 }
-                if form.canSubmit {
-                    submitUserInput()
-                    return nil
+                if firstResponder is NSTextField
+                    || firstResponder is NSSearchField
+                    || firstResponder is NSButton
+                    || firstResponder is NSTableView
+                    || firstResponder is NSOutlineView {
+                    return true
                 }
-                return event
+                return false
+            }()
+            let action = form.resolvePromptKey(
+                input,
+                isApproval: isApproval,
+                canRespond: canRespond,
+                controlsEnabled: controlsEnabled,
+                isEditingText: isEditingText
+            )
+            switch action {
+            case .none:
+                return false
+            case .goNext:
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    form.goNext()
+                }
+                return true
+            case .submit:
+                submitUserInput()
+                return true
+            case .selectOption(let index):
+                guard let active = form.activeQuestion, index >= 0, index < active.options.count else {
+                    return false
+                }
+                selectOption(active.options[index].wireValue, for: active)
+                return true
             }
-
-            // Number keys 1..9 quick-select an option on the active question.
-            if let chars = event.charactersIgnoringModifiers,
-               chars.count == 1,
-               let digit = Int(chars),
-               digit >= 1, digit <= 9,
-               let active = form.activeQuestion,
-               digit <= active.options.count {
-                selectOption(active.options[digit - 1].wireValue, for: active)
-                return nil
-            }
-
-            return event
         }
     }
 

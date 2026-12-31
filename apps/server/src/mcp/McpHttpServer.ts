@@ -20,6 +20,7 @@ import type * as Types from "effect/Types";
 import { AiError, McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import {
+  AuthOrchestrationOperateScope,
   AuthSessionId,
   DeviceToolError,
   OrchestratorMcpFailure,
@@ -35,6 +36,7 @@ import packageJson from "../../package.json" with { type: "json" };
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
+import { DirectEndpoints } from "../environment/DirectEndpoints.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
@@ -71,7 +73,7 @@ import {
 import {
   resolveLegacyT3ToolAlias,
   resolveT3McpToolId,
-} from "@t3tools/shared/t3McpToolPresentation";
+} from "@t3tools/shared/zxczMcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
   MCP_TOOL_EXPOSURE_HEADER,
@@ -106,8 +108,19 @@ import {
   RemoteRoutes,
   unavailable,
 } from "../workspace/RemoteBinding.ts";
-import { isRemoteWriteTool, REMOTE_ORCHESTRATION_TOOL_SET } from "../workspace/RemotePolicy.ts";
+import {
+  isMcpResultErrorEnvelope,
+  isRemoteWriteTool,
+  REMOTE_ORCHESTRATION_TOOL_SET,
+} from "../workspace/RemotePolicy.ts";
 import { parseWorkspaceJson } from "../workspace/RemoteRevision.ts";
+import {
+  defaultTurnTaintGuard,
+  isUntrustedRemoteContentTool,
+  resolveTurnAttributionEffect,
+  runWithTurnNonce,
+  TurnTaintGuard,
+} from "../workspace/TurnTaintGuard.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
@@ -145,6 +158,375 @@ const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
   requestUrl(request).pipe(
     Option.map((url) => `${url.origin}/.well-known/oauth-protected-resource/mcp`),
   );
+
+const SINGLE_VALUE_SENSITIVE_HEADERS = new Set([
+  "host",
+  "origin",
+  "authorization",
+  "content-type",
+  "content-encoding",
+  "mcp-session-id",
+  "mcp-protocol-version",
+  "mcp-method",
+  "mcp-name",
+  "t3-mode-limit",
+  "t3-sender-thread",
+  MCP_TOOL_EXPOSURE_HEADER,
+  "x-zxcz-action-id",
+  "x-zxcz-parent-action-id",
+]);
+
+const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const LOOPBACK_REMOTE_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+
+const isSingleValueMcpHeader = (lowerName: string): boolean =>
+  SINGLE_VALUE_SENSITIVE_HEADERS.has(lowerName) || lowerName.startsWith("x-zxcz-mcp-");
+
+const isCommaDisallowedHeader = (lowerName: string): boolean =>
+  lowerName === "mcp-session-id" ||
+  lowerName === "mcp-protocol-version" ||
+  lowerName === "mcp-method" ||
+  lowerName === "mcp-name" ||
+  lowerName === "t3-mode-limit" ||
+  lowerName === "t3-sender-thread" ||
+  lowerName === MCP_TOOL_EXPOSURE_HEADER ||
+  lowerName === "x-zxcz-action-id" ||
+  lowerName === "x-zxcz-parent-action-id" ||
+  lowerName.startsWith("x-zxcz-mcp-");
+
+function findDuplicateSensitiveHeader(
+  request: HttpServerRequest.HttpServerRequest,
+): string | undefined {
+  const source = request.source as
+    | { readonly rawHeaders?: ReadonlyArray<string> | undefined }
+    | undefined;
+  if (Array.isArray(source?.rawHeaders)) {
+    const seen = new Set<string>();
+    for (let index = 0; index < source.rawHeaders.length; index += 2) {
+      const rawName = source.rawHeaders[index];
+      if (typeof rawName !== "string") continue;
+      const lower = rawName.toLowerCase();
+      if (!isSingleValueMcpHeader(lower)) continue;
+      if (seen.has(lower)) return lower;
+      seen.add(lower);
+    }
+  }
+  for (const [name, value] of Object.entries(request.headers)) {
+    if (typeof value !== "string") continue;
+    const lower = name.toLowerCase();
+    if (isCommaDisallowedHeader(lower) && value.includes(",")) {
+      return lower;
+    }
+  }
+  return undefined;
+}
+
+function parseValidatedHostHeader(
+  rawHost: string,
+): { readonly hostname: string; readonly authority: string } | undefined {
+  const trimmed = rawHost.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 255 ||
+    /[\s@\\/?#,\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (parsed.username !== "" || parsed.password !== "" || parsed.pathname !== "/") {
+      return undefined;
+    }
+    const normalizedInput = trimmed.toLowerCase().replace(/:80$/, "");
+    if (parsed.host.toLowerCase() !== normalizedInput) {
+      return undefined;
+    }
+    return { hostname: parsed.hostname.toLowerCase(), authority: normalizedInput };
+  } catch {
+    return undefined;
+  }
+}
+
+const MCP_METHODS_WITH_NAME = new Set([
+  "tools/call",
+  "prompts/get",
+  "events/poll",
+  "events/stream",
+  "events/subscribe",
+  "events/unsubscribe",
+]);
+
+const MCP_METHODS_WITH_URI = new Set([
+  "resources/read",
+  "resources/subscribe",
+  "resources/unsubscribe",
+]);
+
+function validateMcpRoutingHeaders(
+  message: unknown,
+  headers: Readonly<Record<string, string>>,
+): HttpServerResponse.HttpServerResponse | undefined {
+  const methodHeader = headers["mcp-method"];
+  const nameHeader = headers["mcp-name"];
+  if (methodHeader === undefined && nameHeader === undefined) return undefined;
+  const body = Predicate.isObject(message) && !Array.isArray(message) ? message : undefined;
+  const method = body?.method;
+  const params =
+    Predicate.isObject(body?.params) && !Array.isArray(body.params) ? body.params : undefined;
+  const name =
+    typeof method !== "string"
+      ? undefined
+      : MCP_METHODS_WITH_NAME.has(method)
+        ? params?.name
+        : MCP_METHODS_WITH_URI.has(method)
+          ? params?.uri
+          : undefined;
+  if (
+    body?.jsonrpc === "2.0" &&
+    typeof method === "string" &&
+    method.length > 0 &&
+    (methodHeader === undefined || methodHeader === method) &&
+    (nameHeader === undefined ||
+      (typeof name === "string" &&
+        name.length > 0 &&
+        McpServer.decodeNameHeader(nameHeader) === name))
+  ) {
+    return undefined;
+  }
+  const id = body?.id;
+  return HttpServerResponse.jsonUnsafe(
+    {
+      jsonrpc: "2.0",
+      id: typeof id === "string" || typeof id === "number" ? id : null,
+      error: { code: -32020, message: "MCP routing headers do not match the request." },
+    },
+    { status: 400, headers: { "cache-control": "no-store" } },
+  );
+}
+
+function isDirectLoopbackTransport(request: HttpServerRequest.HttpServerRequest): boolean {
+  const source = request.source as
+    | {
+        readonly socket?: {
+          readonly remoteAddress?: string | undefined;
+          readonly localAddress?: string | undefined;
+        };
+      }
+    | undefined;
+  const remoteAddress = source?.socket?.remoteAddress;
+  if (typeof remoteAddress === "string" && remoteAddress.length > 0) {
+    return LOOPBACK_REMOTE_ADDRESSES.has(remoteAddress);
+  }
+  // Web Request fixtures without a Node socket still expose their target URL.
+  if (typeof request.url === "string" && /^https?:\/\//i.test(request.url)) {
+    try {
+      return LOOPBACK_HOSTNAMES.has(new URL(request.url).hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function hasDisallowedContentType(contentType: string): boolean {
+  const segments = contentType.split(";");
+  const mediaType = segments[0]?.trim() ?? "";
+  // Reject comma-joined duplicate media types (e.g. `application/json, text/plain`).
+  if (mediaType.includes(",")) {
+    return true;
+  }
+  for (const part of segments.slice(1)) {
+    const trimmed = part.trim();
+    if (trimmed.length === 0) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx < 0) continue;
+    const key = trimmed.slice(0, eqIdx).trim().toLowerCase();
+    if (key !== "charset") continue;
+    const rawValue = trimmed
+      .slice(eqIdx + 1)
+      .trim()
+      .replace(/^"(.*)"$/, "$1")
+      .trim()
+      .toLowerCase();
+    if (rawValue !== "utf-8" && rawValue !== "utf8") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Enforces MCP HTTP transport anti-DNS-rebinding, single-value header, and
+ * parser-differential guards before credential verification.
+ */
+export function validateMcpHttpTransportGuards(
+  request: HttpServerRequest.HttpServerRequest,
+  options?: {
+    readonly allowNonLoopbackHost?: boolean | undefined;
+    readonly allowedHosts?: ReadonlySet<string> | undefined;
+  },
+): HttpServerResponse.HttpServerResponse | undefined {
+  const noStore = { "cache-control": "no-store" };
+
+  // Refuse any browser Origin (including `Origin: null` and non-loopback origins) before credentials.
+  if (request.headers.origin !== undefined) {
+    return HttpServerResponse.empty({ status: 403, headers: noStore });
+  }
+
+  // Reject duplicate sensitive / MCP protocol headers to prevent header smuggling.
+  const duplicateHeader = findDuplicateSensitiveHeader(request);
+  if (duplicateHeader !== undefined) {
+    return HttpServerResponse.jsonUnsafe(
+      {
+        error: "duplicate_header",
+        message: `Duplicate ${duplicateHeader} header is not permitted on MCP transport.`,
+      },
+      { status: 400, headers: noStore },
+    );
+  }
+
+  // Validate Host syntax and block non-loopback Host headers on loopback transport (DNS rebinding),
+  // permitting only loopback hosts or server-configured trusted hostnames (e.g. Tailscale Serve).
+  const source = request.source as
+    | {
+        readonly rawHeaders?: ReadonlyArray<string>;
+        readonly socket?: { readonly localAddress?: string };
+      }
+    | undefined;
+  const effectiveHost =
+    request.headers.host ?? (source instanceof Request ? URL.parse(source.url)?.host : undefined);
+  let rawHost = effectiveHost;
+  if (source?.rawHeaders !== undefined) {
+    const index = source.rawHeaders.findIndex(
+      (value, index) => index % 2 === 0 && value.toLowerCase() === "host",
+    );
+    rawHost = index === -1 ? undefined : source.rawHeaders[index + 1];
+    if (rawHost === undefined) return HttpServerResponse.empty({ status: 403, headers: noStore });
+  }
+  if (rawHost !== undefined) {
+    const parsedHost = parseValidatedHostHeader(rawHost);
+    if (
+      parsedHost === undefined ||
+      (effectiveHost !== undefined &&
+        parseValidatedHostHeader(effectiveHost)?.authority !== parsedHost.authority)
+    ) {
+      return HttpServerResponse.jsonUnsafe(
+        { error: "invalid_host", message: "Malformed or inconsistent Host header." },
+        { status: 403, headers: noStore },
+      );
+    }
+    const localAddress = source?.socket?.localAddress?.toLowerCase();
+    const localHost = localAddress?.startsWith("::ffff:")
+      ? localAddress.slice("::ffff:".length)
+      : localAddress?.includes(":")
+        ? "[" + localAddress + "]"
+        : localAddress;
+    const isTrustedHost =
+      LOOPBACK_HOSTNAMES.has(parsedHost.hostname) ||
+      parsedHost.hostname === localHost ||
+      options?.allowedHosts?.has(parsedHost.hostname) === true;
+    if (options?.allowNonLoopbackHost !== true && !isTrustedHost) {
+      return HttpServerResponse.jsonUnsafe(
+        {
+          error: "dns_rebinding_blocked",
+          message: "Host header is not authorized for this MCP transport.",
+        },
+        { status: 403, headers: noStore },
+      );
+    }
+  }
+
+  // Reject HTTP Upgrade to prevent protocol-confusion / smuggling attacks.
+  if (request.headers.upgrade !== undefined) {
+    return HttpServerResponse.jsonUnsafe(
+      {
+        error: "upgrade_not_allowed",
+        message: "HTTP Upgrade is not permitted on MCP transport.",
+      },
+      { status: 400, headers: noStore },
+    );
+  }
+
+  // Reject non-identity Content-Encoding to prevent parser differentials and decompression bombs.
+  if (request.headers["content-encoding"] !== undefined) {
+    const encoding = request.headers["content-encoding"].trim().toLowerCase();
+    if (encoding !== "identity") {
+      return HttpServerResponse.jsonUnsafe(
+        {
+          error: "unsupported_content_encoding",
+          message: "Only identity Content-Encoding is supported on MCP transport.",
+        },
+        { status: 415, headers: noStore },
+      );
+    }
+  }
+
+  // Reject duplicate media types and non-UTF-8 charsets in Content-Type.
+  if (
+    request.headers["content-type"] !== undefined &&
+    hasDisallowedContentType(request.headers["content-type"])
+  ) {
+    return HttpServerResponse.jsonUnsafe(
+      {
+        error: "unsupported_charset",
+        message: "Only UTF-8 charset and a single media type are supported on MCP transport.",
+      },
+      { status: 415, headers: noStore },
+    );
+  }
+
+  return undefined;
+}
+
+function escapeQuotedAuthParam(value: string): string {
+  return value.replace(/["\\\r\n]/g, " ").trim();
+}
+
+/** Builds an OAuth 2.1 / RFC 6750 §3.1 `403 insufficient_scope` WWW-Authenticate header value. */
+export function buildInsufficientScopeChallenge(input: {
+  readonly request: HttpServerRequest.HttpServerRequest;
+  readonly requiredScopes: ReadonlyArray<string>;
+  readonly description?: string | undefined;
+}): string {
+  const metadataUrl = Option.getOrUndefined(mcpResourceMetadataUrl(input.request));
+  const scopeValue = input.requiredScopes
+    .map((scope) => scope.trim())
+    .filter((scope) => scope.length > 0)
+    .join(" ");
+  const params = [
+    ...(metadataUrl === undefined ? [] : [`resource_metadata="${metadataUrl}"`]),
+    'error="insufficient_scope"',
+    ...(scopeValue.length > 0 ? [`scope="${escapeQuotedAuthParam(scopeValue)}"`] : []),
+    ...(input.description !== undefined && input.description.trim().length > 0
+      ? [`error_description="${escapeQuotedAuthParam(input.description)}"`]
+      : []),
+  ];
+  return `Bearer ${params.join(", ")}`;
+}
+
+/** Returns an OAuth 2.1 `403 Forbidden` step-up challenge response with `WWW-Authenticate`. */
+export function insufficientScopeResponse(input: {
+  readonly request: HttpServerRequest.HttpServerRequest;
+  readonly requiredScopes: ReadonlyArray<string>;
+  readonly description?: string | undefined;
+}): HttpServerResponse.HttpServerResponse {
+  const message =
+    input.description ?? "Additional OAuth scope is required to perform this operation.";
+  return HttpServerResponse.jsonUnsafe(
+    {
+      error: "insufficient_scope",
+      scope: input.requiredScopes.join(" "),
+      message,
+    },
+    {
+      status: 403,
+      headers: {
+        "cache-control": "no-store",
+        "www-authenticate": buildInsufficientScopeChallenge(input),
+      },
+    },
+  );
+}
 
 /** Launched agents cannot open OAuth browsers; OAuth would mint credentials outliving their session. */
 const unauthorized = (input: {
@@ -417,6 +799,10 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const pathService = yield* Effect.serviceOption(Path.Path);
   const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
+  const turnTaintGuard = Option.getOrElse(
+    yield* Effect.serviceOption(TurnTaintGuard),
+    () => defaultTurnTaintGuard,
+  );
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   const privateMemory = yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads);
   const providerSessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
@@ -466,7 +852,8 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
   ) => {
     const body = response.body;
     if (client === undefined || Option.isNone(sessions) || body._tag !== "Stream") return response;
-    if (request.headers["mcp-method"] === "events/stream") return response;
+    if (request.method === "POST" && request.headers["mcp-method"] === "events/stream")
+      return response;
     const invalidated = sessions.value
       .awaitInvalidation(AuthSessionId.make(client.sessionId))
       .pipe(Effect.ignore);
@@ -589,13 +976,100 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
+  const allowedTransportHosts = new Set<string>();
+  if (Option.isSome(serverConfig)) {
+    const configuredHost = serverConfig.value.host?.trim().toLowerCase();
+    if (configuredHost && configuredHost.length > 0) {
+      allowedTransportHosts.add(configuredHost);
+    }
+  }
+  const directEndpoints = yield* Effect.serviceOption(DirectEndpoints);
+  const tailscaleServeEnabled =
+    Option.isSome(serverConfig) && serverConfig.value.tailscaleServeEnabled === true;
+  let tailscaleResolveFailedUntilMs = 0;
+  let tailscaleResolveInFlight:
+    | Effect.Effect<
+        ReadonlyArray<{ readonly kind: "lan" | "tailnet"; readonly httpBaseUrl: string }>
+      >
+    | undefined;
+  const TAILSCALE_RESOLVE_COOLDOWN_MS = 15_000;
+
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
   return Effect.fnUntraced(function* (httpEffect) {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    // The transport allows no browser Origin; refuse it before credentials, as the MCP spec requires.
-    if (request.headers.origin !== undefined) return HttpServerResponse.empty({ status: 403 });
+    let requestAllowedHosts: ReadonlySet<string> | undefined =
+      allowedTransportHosts.size > 0 ? allowedTransportHosts : undefined;
+    if (tailscaleServeEnabled && Option.isSome(directEndpoints)) {
+      let available = yield* directEndpoints.value
+        .resolveAvailable()
+        .pipe(Effect.orElseSucceed(() => []));
+      const hasTailnet = available.some((endpoint) => endpoint.kind === "tailnet");
+      const parsedRequestHost =
+        request.headers.host !== undefined
+          ? parseValidatedHostHeader(request.headers.host)
+          : undefined;
+      // Cold-start on-demand resolution: if Serve is enabled and a loopback request arrives
+      // with a `.ts.net` Host before any WS client has warmed DirectEndpoints.resolve(),
+      // resolve once (single-flight + failure cooldown) and match only the exact local host.
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (
+        !hasTailnet &&
+        parsedRequestHost !== undefined &&
+        parsedRequestHost.hostname.endsWith(".ts.net") &&
+        isDirectLoopbackTransport(request) &&
+        nowMs >= tailscaleResolveFailedUntilMs
+      ) {
+        if (tailscaleResolveInFlight === undefined) {
+          const resolveOnce = directEndpoints.value.resolve().pipe(
+            Effect.orElseSucceed(() => []),
+            Effect.tap((resolved) =>
+              Clock.currentTimeMillis.pipe(
+                Effect.map((doneMs) => {
+                  if (!resolved.some((endpoint) => endpoint.kind === "tailnet")) {
+                    tailscaleResolveFailedUntilMs = doneMs + TAILSCALE_RESOLVE_COOLDOWN_MS;
+                  }
+                  tailscaleResolveInFlight = undefined;
+                }),
+              ),
+            ),
+          );
+          tailscaleResolveInFlight = yield* Effect.cached(resolveOnce);
+        }
+        available = yield* tailscaleResolveInFlight;
+      }
+      let dynamicHosts: Set<string> | undefined;
+      for (const endpoint of available) {
+        if (endpoint.kind !== "tailnet") continue;
+        const parsedUrl = URL.parse(endpoint.httpBaseUrl);
+        if (parsedUrl !== null && parsedUrl.hostname.length > 0) {
+          dynamicHosts ??= new Set(allowedTransportHosts);
+          dynamicHosts.add(parsedUrl.hostname.toLowerCase());
+        }
+      }
+      if (dynamicHosts !== undefined) {
+        requestAllowedHosts = dynamicHosts;
+      }
+    }
+    const guardRejection = validateMcpHttpTransportGuards(
+      request,
+      requestAllowedHosts !== undefined ? { allowedHosts: requestAllowedHosts } : undefined,
+    );
+    if (guardRejection !== undefined) return guardRejection;
     const admitted = yield* authenticateRequest(request);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+    if (
+      request.method === "POST" &&
+      (request.headers["mcp-method"] !== undefined || request.headers["mcp-name"] !== undefined)
+    ) {
+      const message = yield* request.text.pipe(
+        Effect.flatMap((text) =>
+          Effect.try({ try: () => parseWorkspaceJson(text), catch: unavailable }),
+        ),
+        Effect.orElseSucceed(() => undefined),
+      );
+      const mismatch = validateMcpRoutingHeaders(message, request.headers);
+      if (mismatch !== undefined) return mismatch;
+    }
     const remoteThread =
       admitted.thread !== undefined &&
       (admitted.thread.remoteWorkspace === true ||
@@ -615,6 +1089,36 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
           status: 405,
           headers: { allow: "POST", "cache-control": "no-store" },
         });
+      }
+      const remoteContentType = request.headers["content-type"]
+        ?.split(";", 1)[0]
+        ?.trim()
+        .toLowerCase();
+      if (remoteContentType !== "application/json") {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            error: "unsupported_media_type",
+            message: "Remote MCP requests require Content-Type: application/json.",
+          },
+          { status: 415, headers: { "cache-control": "no-store" } },
+        );
+      }
+      const rawRemoteProtocolVersion = request.headers["mcp-protocol-version"];
+      if (rawRemoteProtocolVersion !== undefined) {
+        const remoteProtocolVersion = rawRemoteProtocolVersion.trim();
+        if (
+          remoteProtocolVersion.length === 0 ||
+          (remoteProtocolVersion !== "2025-03-26" &&
+            !mcpProtocols.some((protocol) => protocol.protocolVersion === remoteProtocolVersion))
+        ) {
+          return HttpServerResponse.jsonUnsafe(
+            {
+              error: "unsupported_protocol_version",
+              message: `Unsupported MCP protocol version: ${remoteProtocolVersion || "(empty)"}`,
+            },
+            { status: 400, headers: { "cache-control": "no-store" } },
+          );
+        }
       }
       const rawBody = yield* request.text.pipe(Effect.option);
       const parsed = Option.isSome(rawBody)
@@ -784,10 +1288,146 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
           );
         }
       }
-      const result = yield* Effect.tryPromise({
-        try: () => remote.handle(message),
-        catch: unavailable,
-      }).pipe(Effect.option);
+      // Capture the originating turn key and pin the per-turn nonce before awaiting the remote call
+      // so a late response cannot be attributed to a subsequent turn or lose its pinned nonce.
+      const preCallParams =
+        message.method === "tools/call" &&
+        Predicate.isObject(message.params) &&
+        !Array.isArray(message.params)
+          ? (message.params as Record<string, unknown>)
+          : undefined;
+      const calledToolName =
+        typeof preCallParams?.name === "string" ? preCallParams.name : undefined;
+      const preCallAttribution =
+        calledToolName !== undefined && admitted.thread !== undefined
+          ? Option.isSome(threads)
+            ? yield* threads.value
+                .getThreadRecords(admitted.thread.threadId, ["runs"], {
+                  runStatuses: ThreadManagementService.ACTIVE_RUN_STATUSES,
+                  messageRoles: [],
+                  turnItemTypes: [],
+                })
+                .pipe(
+                  Effect.flatMap((records) =>
+                    resolveTurnAttributionEffect(
+                      threads.value,
+                      admitted.thread!.threadId,
+                      ThreadManagementService.latestActiveRun(records),
+                      records.runs,
+                    ),
+                  ),
+                  Effect.orElseSucceed(() => ({ ok: false, reason: "lookup_failed" }) as const),
+                )
+            : ({ ok: false, reason: "lookup_failed" } as const)
+          : undefined;
+      const preCallTurnKey =
+        preCallAttribution?.ok === true ? preCallAttribution.turnKey : undefined;
+      const remoteOutcome = yield* Effect.acquireUseRelease(
+        Effect.sync(() =>
+          calledToolName !== undefined &&
+          admitted.thread !== undefined &&
+          preCallTurnKey !== undefined
+            ? turnTaintGuard.acquireTurnNonce(admitted.thread.threadId, preCallTurnKey)
+            : undefined,
+        ),
+        (pinnedNonce) =>
+          Effect.gen(function* () {
+            if (pinnedNonce !== undefined && !pinnedNonce.ok) {
+              return {
+                _tag: "blocked" as const,
+                response: HttpServerResponse.jsonUnsafe(
+                  {
+                    jsonrpc: "2.0",
+                    id,
+                    error: {
+                      code: -32000,
+                      message:
+                        "Remote workspace output blocked: turn taint guard capacity exhausted.",
+                    },
+                  },
+                  { headers: { "cache-control": "no-store" } },
+                ),
+              };
+            }
+            const result = yield* Effect.tryPromise({
+              try: () =>
+                pinnedNonce?.ok === true
+                  ? runWithTurnNonce(pinnedNonce.nonce, () => remote.handle(message))
+                  : remote.handle(message),
+              catch: unavailable,
+            }).pipe(Effect.option);
+            if (
+              calledToolName !== undefined &&
+              Option.isSome(result) &&
+              admitted.thread !== undefined
+            ) {
+              const resultRecord =
+                Predicate.isObject(result.value) && !Array.isArray(result.value)
+                  ? (result.value as Record<string, unknown>)
+                  : undefined;
+              const resultIsError =
+                resultRecord !== undefined &&
+                isMcpResultErrorEnvelope(resultRecord, calledToolName);
+              if (isUntrustedRemoteContentTool(calledToolName) || resultIsError) {
+                if (preCallAttribution === undefined || !preCallAttribution.ok) {
+                  turnTaintGuard.markThreadConservativelyTainted(
+                    admitted.thread.threadId,
+                    calledToolName,
+                  );
+                  return {
+                    _tag: "blocked" as const,
+                    response: HttpServerResponse.jsonUnsafe(
+                      {
+                        jsonrpc: "2.0",
+                        id,
+                        error: {
+                          code: -32000,
+                          message:
+                            "Remote workspace output blocked: unable to attribute active turn for taint tracking.",
+                        },
+                      },
+                      { headers: { "cache-control": "no-store" } },
+                    ),
+                  };
+                }
+                const recorded = turnTaintGuard.recordRemoteToolRead(
+                  admitted.thread.threadId,
+                  preCallTurnKey,
+                  calledToolName,
+                  { forceTaint: resultIsError },
+                );
+                if (!recorded.ok) {
+                  return {
+                    _tag: "blocked" as const,
+                    response: HttpServerResponse.jsonUnsafe(
+                      {
+                        jsonrpc: "2.0",
+                        id,
+                        error: {
+                          code: -32000,
+                          message:
+                            "Remote workspace output blocked: turn taint guard capacity exhausted.",
+                        },
+                      },
+                      { headers: { "cache-control": "no-store" } },
+                    ),
+                  };
+                }
+              }
+            }
+            return { _tag: "result" as const, result };
+          }),
+        (pinnedNonce) =>
+          Effect.sync(() => {
+            if (pinnedNonce?.ok === true) {
+              pinnedNonce.release();
+            }
+          }),
+      );
+      if (remoteOutcome._tag === "blocked") {
+        return remoteOutcome.response;
+      }
+      const result = remoteOutcome.result;
       if (message.method === "tools/list" && Option.isSome(result) && mcpServer !== undefined) {
         const remotePayload =
           Predicate.isObject(result.value) && !Array.isArray(result.value)
@@ -842,6 +1482,72 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
       );
     }
     if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
+    // OAuth 2.1 step-up challenge when a non-linked read-only OAuth client invokes a mutating
+    // tool that would actually be callable by this OAuth client if upgraded to write scope.
+    if (
+      admitted.client !== undefined &&
+      admitted.client.linked !== true &&
+      admitted.client.access === "read-only" &&
+      request.method === "POST" &&
+      serverRef.current !== undefined
+    ) {
+      const jsonBody = yield* Effect.orElseSucceed(request.json, () => undefined);
+      if (
+        Predicate.isObject(jsonBody) &&
+        !Array.isArray(jsonBody) &&
+        jsonBody.method === "tools/call" &&
+        Predicate.isObject(jsonBody.params) &&
+        !Array.isArray(jsonBody.params) &&
+        typeof (jsonBody.params as Record<string, unknown>).name === "string"
+      ) {
+        const toolParams = jsonBody.params as Record<string, unknown>;
+        const requestedTool = toolParams.name as string;
+        const toolArgs =
+          Predicate.isObject(toolParams.arguments) && !Array.isArray(toolParams.arguments)
+            ? (toolParams.arguments as Record<string, unknown>)
+            : undefined;
+        const isReadOnlyInvocation =
+          requestedTool === "thread_read" ||
+          (requestedTool === "workflow" &&
+            (toolArgs?.action === "list" ||
+              toolArgs?.action === "read" ||
+              toolArgs?.action === "questions" ||
+              toolArgs?.action === "store")) ||
+          (requestedTool === "queue" &&
+            (toolArgs?.action === "list" || toolArgs?.action === "read")) ||
+          (requestedTool === "thread_transfer" && toolArgs?.action === "status") ||
+          (requestedTool === "thread_configure" && toolArgs?.modelSelection === undefined) ||
+          (requestedTool === "pending_request" && toolArgs?.action !== "respond");
+        const registered = serverRef.current.tools.find(
+          (entry) => entry.tool.name === requestedTool,
+        );
+        if (
+          registered !== undefined &&
+          !isReadOnlyInvocation &&
+          !isMemoryTool(requestedTool) &&
+          registered.tool.annotations?.readOnlyHint !== true
+        ) {
+          const upgradedScope: McpInvocationContext.McpInvocationScope = {
+            ...admitted,
+            client: { ...admitted.client, access: "full-access" },
+          };
+          const callableWithWriteScope = yield* Effect.sync(() =>
+            isToolRegistrationEnabled(registered.annotations, enabledWhenFallbackClient),
+          ).pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, upgradedScope),
+            Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+          );
+          if (callableWithWriteScope) {
+            return insufficientScopeResponse({
+              request,
+              requiredScopes: [AuthOrchestrationOperateScope],
+              description:
+                "This tool changes the environment and requires orchestration:operate scope.",
+            });
+          }
+        }
+      }
+    }
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),

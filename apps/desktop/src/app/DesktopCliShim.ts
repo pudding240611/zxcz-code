@@ -10,7 +10,14 @@ import { makeComponentLogger } from "./DesktopObservability.ts";
 // AppImage mounts change each run; the launcher must mount the image itself.
 const { logInfo, logWarning } = makeComponentLogger("desktop-cli-shim");
 
-export const MARKER = "Written by zxcz Code: runs the desktop app's bundled t3 CLI.";
+export const MARKER = "Written by zxcz Code: runs the desktop app's bundled zxcz CLI.";
+export const LEGACY_MARKERS: ReadonlyArray<string> = [
+  "Written by zxcz Code: runs the desktop app's bundled t3 CLI.",
+  "Written by T3 Code: runs the desktop app's bundled t3 CLI.",
+];
+
+export const isOwnedShimContent = (content: string): boolean =>
+  content.includes(MARKER) || LEGACY_MARKERS.some((marker) => content.includes(marker));
 
 const SERVER_ENTRY = "apps/server/dist/bin.mjs";
 
@@ -37,7 +44,7 @@ export const renderCliShim = (input: {
     const utf8 = [target.executable, target.entry, input.shimPath, input.t3Home].some((value) =>
       [...value].some((character) => character.codePointAt(0)! > 0x7f),
     );
-    const restore = utf8 ? ["chcp %t3_codepage% >nul"] : [];
+    const restore = utf8 ? ["chcp %zxcz_codepage% >nul"] : [];
     return [
       "@echo off",
       `rem ${MARKER}`,
@@ -46,18 +53,18 @@ export const renderCliShim = (input: {
       // Ctrl-C skips codepage restoration, so switch to UTF-8 only for non-ASCII install paths.
       ...(utf8
         ? [
-            `for /f "tokens=2 delims=:." %%c in ('chcp') do set "t3_codepage=%%c"`,
+            `for /f "tokens=2 delims=:." %%c in ('chcp') do set "zxcz_codepage=%%c"`,
             "chcp 65001 >nul",
           ]
         : []),
       `set "ZXCZ_CLI_PATH=${cmdText(input.shimPath)}"`,
-      `set "t3_home=${cmdText(input.t3Home)}"`,
-      'set "t3_check="',
-      'if defined ZXCZ_HOME set "t3_check=%ZXCZ_HOME: =%"',
-      'if defined t3_check set "t3_check=%t3_check:\t=%"',
-      'if defined t3_check set "t3_home=%ZXCZ_HOME%"',
-      'set "t3_check="',
-      'set "ZXCZ_HOME=%t3_home%"',
+      `set "zxcz_home=${cmdText(input.t3Home)}"`,
+      'set "zxcz_check="',
+      'if defined ZXCZ_HOME set "zxcz_check=%ZXCZ_HOME: =%"',
+      'if defined zxcz_check set "zxcz_check=%zxcz_check:\t=%"',
+      'if defined zxcz_check set "zxcz_home=%ZXCZ_HOME%"',
+      'set "zxcz_check="',
+      'set "ZXCZ_HOME=%zxcz_home%"',
       'set "ELECTRON_RUN_AS_NODE=1"',
       // Electron's Windows executable starts without stdin; this tells the CLI to reopen the console.
       'set "ZXCZ_DESKTOP_CLI_LAUNCHER=1"',
@@ -68,9 +75,9 @@ export const renderCliShim = (input: {
       "exit /b 127",
       ":run",
       `${cmdWord(target.executable)} ${cmdWord(target.entry)} %*`,
-      'set "t3_exit=%ERRORLEVEL%"',
+      'set "zxcz_exit=%ERRORLEVEL%"',
       ...restore,
-      "exit /b %t3_exit%",
+      "exit /b %zxcz_exit%",
       "",
     ].join("\r\n");
   }
@@ -148,6 +155,13 @@ export const launcherPath = (environment: DesktopEnvironment.DesktopEnvironment[
   environment.path.join(
     environment.baseDir,
     "bin",
+    environment.platform === "win32" ? "zxcz.cmd" : "zxcz",
+  );
+
+export const legacyLauncherPath = (environment: DesktopEnvironment.DesktopEnvironment["Service"]) =>
+  environment.path.join(
+    environment.baseDir,
+    "bin",
     environment.platform === "win32" ? "t3.cmd" : "t3",
   );
 
@@ -158,6 +172,7 @@ export const install = Effect.gen(function* () {
   const path = environment.path;
   const windows = environment.platform === "win32";
   const shimPath = launcherPath(environment);
+  const legacyShimPath = legacyLauncherPath(environment);
   const entry = path.join(environment.serverRoot, SERVER_ENTRY);
   const target: CliShimTarget = windows
     ? { kind: "windows", executable: process.execPath, entry }
@@ -169,26 +184,37 @@ export const install = Effect.gen(function* () {
         }),
         onNone: () => ({ kind: "direct" as const, executable: process.execPath, entry }),
       });
-  const content = renderCliShim({ target, shimPath, t3Home: environment.baseDir });
-
-  return yield* Effect.gen(function* () {
-    const existing = yield* fs.readFileString(shimPath).pipe(Effect.option);
-    if (Option.isSome(existing) && !existing.value.includes(MARKER)) {
-      yield* logWarning("leaving a t3 launcher the app did not write", { shimPath });
-      return Option.none<string>();
+  const writeShim = Effect.fn("DesktopCliShim.writeShim")(function* (targetPath: string) {
+    const content = renderCliShim({ target, shimPath: targetPath, t3Home: environment.baseDir });
+    const existing = yield* fs.readFileString(targetPath).pipe(Effect.option);
+    if (Option.isSome(existing) && !isOwnedShimContent(existing.value)) {
+      yield* logWarning("leaving a CLI launcher the app did not write", { shimPath: targetPath });
+      return false;
     }
     if (Option.getOrUndefined(existing) !== content) {
-      yield* fs.makeDirectory(path.dirname(shimPath), { recursive: true });
+      yield* fs.makeDirectory(path.dirname(targetPath), { recursive: true });
       // Unique per call: backend startup and the first-launch command install can race here.
-      const staging = `${shimPath}.${process.pid}.${yield* Random.nextIntBetween(0, 0xffffff)}.tmp`;
+      const staging = `${targetPath}.${process.pid}.${yield* Random.nextIntBetween(0, 0xffffff)}.tmp`;
       yield* fs.writeFileString(staging, content, { mode: 0o755 });
-      yield* fs.rename(staging, shimPath);
-      yield* logInfo("installed t3 launcher", { shimPath });
+      yield* fs.rename(staging, targetPath);
+      yield* logInfo("installed CLI launcher", { shimPath: targetPath });
     }
+    return true;
+  });
+
+  return yield* Effect.gen(function* () {
+    const installedPrimary = yield* writeShim(shimPath);
+    const existingLegacy = yield* fs.readFileString(legacyShimPath).pipe(Effect.option);
+    const legacyOwned = Option.isSome(existingLegacy) && isOwnedShimContent(existingLegacy.value);
+    if (installedPrimary || legacyOwned) {
+      // Preserve/refresh the legacy `t3` compatibility shim when primary succeeded or it is already ours.
+      yield* writeShim(legacyShimPath).pipe(Effect.ignore);
+    }
+    if (!installedPrimary) return Option.none<string>();
     return Option.some(shimPath);
   }).pipe(
     Effect.catchCause((cause) =>
-      logWarning("could not install t3 launcher", { shimPath, cause: Cause.pretty(cause) }).pipe(
+      logWarning("could not install zxcz launcher", { shimPath, cause: Cause.pretty(cause) }).pipe(
         Effect.as(Option.none<string>()),
       ),
     ),

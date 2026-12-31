@@ -28,7 +28,11 @@ import {
   type TimelineNavigation,
   type TimelineViewport,
 } from "./timelineViewport";
-import { resolveTimelineIsAtEnd, type MessagesTimelineRow } from "./MessagesTimeline.logic";
+import {
+  resolveTimelineIsAtEnd,
+  shouldScrollForComposerInsetGrowth,
+  type MessagesTimelineRow,
+} from "./MessagesTimeline.logic";
 import { measuredEndOffset, settleListScroll } from "./useTimelinePositionRestore";
 import {
   releaseChatTimelineAnchor,
@@ -74,6 +78,10 @@ function createVisitScrollState(
       readonly offset: number;
     } | null,
     anchorScrollRestoreFrame: null as number | null,
+    pendingScrollToEndFrame: null as number | null,
+    // Set when user navigation releases follow while the list still reports atEnd=true,
+    // so a queued pre-gesture onIsAtEndChange(true) cannot snap the user back to bottom.
+    suppressStaleAtEndRearm: false,
   };
 }
 type VisitScrollState = ReturnType<typeof createVisitScrollState>;
@@ -210,6 +218,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
   const readFollow = () => followStore.read(visit);
   // Async settles outlive their render; this reads the visit shown now.
   const readCurrentFollow = useStableCallback(readFollow);
+  const readCurrentVisit = useStableCallback(() => visit);
   const isTimelineAtLogicalEnd = () => {
     const current = readFollow();
     return (
@@ -239,11 +248,20 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     const { before } = followStore.dispatch(visit, { type: "navigated" });
     if (before.mode === "following") viewportRef.current?.followReleased();
     const scroll = visitScroll();
+    // Only suppress a queued pre-gesture onIsAtEndChange(true) when this
+    // navigation actually disengaged live follow (not when already free-scrolling).
+    if (before.mode === "following") {
+      scroll.suppressStaleAtEndRearm = true;
+    }
     stopAnchorPositioning(scroll);
     scroll.pendingAnchorScrollRestore = null;
     if (scroll.anchorScrollRestoreFrame !== null) {
       cancelAnimationFrame(scroll.anchorScrollRestoreFrame);
       scroll.anchorScrollRestoreFrame = null;
+    }
+    if (scroll.pendingScrollToEndFrame !== null) {
+      cancelAnimationFrame(scroll.pendingScrollToEndFrame);
+      scroll.pendingScrollToEndFrame = null;
     }
     if (before.mode === "following") legendListRef.current?.cancelScroll();
   };
@@ -302,16 +320,20 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     pageScrollControllerRef.current?.releaseActiveKey();
   };
   const onComposerPageScrollReleaseStable = useStableCallback(onComposerPageScrollRelease);
-  const scrollToEnd = (animated: boolean = false) => {
-    // Stops a running position restore; follow itself is re-armed below.
-    viewportRef.current?.navigate({ releasesFollow: false });
-    followStore.dispatch(visit, { type: "followEnd" });
-    visitScroll().showScrollDebouncer.cancel();
-    setShowScrollToBottom(false);
-    setTimelineAnchor(releaseChatTimelineAnchor);
+  const scheduleFollowEndScroll = (animated: boolean) => {
+    const scheduledVisit = visit;
+    const scroll = visitScroll();
+    if (scroll.pendingScrollToEndFrame !== null) {
+      cancelAnimationFrame(scroll.pendingScrollToEndFrame);
+    }
     // The anchored end space must be gone before the scroll measures, or the
-    // list lands short of the real end.
-    requestAnimationFrame(() => {
+    // list lands short of the real end. Re-check visit and follow inside rAF so a
+    // thread switch or user upward scroll before paint is never overridden.
+    scroll.pendingScrollToEndFrame = requestAnimationFrame(() => {
+      scroll.pendingScrollToEndFrame = null;
+      if (readCurrentVisit() !== scheduledVisit || readCurrentFollow().mode !== "following") {
+        return;
+      }
       const list = legendListRef.current;
       if (!list) return;
       void Promise.resolve(
@@ -322,21 +344,51 @@ export function useTimelineFollow(input: TimelineFollowInput) {
         settleListScroll(
           list,
           measuredEndOffset,
-          () => readCurrentFollow().mode !== "following" || legendListRef.current !== list,
+          () =>
+            readCurrentVisit() !== scheduledVisit ||
+            readCurrentFollow().mode !== "following" ||
+            legendListRef.current !== list,
         ),
       );
     });
   };
-  const scrollToEndStable = useStableCallback(scrollToEnd);
+  const scrollToEnd = (animated: boolean = false) => {
+    // Stops a running position restore; follow itself is re-armed below.
+    viewportRef.current?.navigate({ releasesFollow: false });
+    followStore.dispatch(visit, { type: "followEnd" });
+    const scroll = visitScroll();
+    scroll.suppressStaleAtEndRearm = false;
+    scroll.showScrollDebouncer.cancel();
+    setShowScrollToBottom(false);
+    setTimelineAnchor(releaseChatTimelineAnchor);
+    scheduleFollowEndScroll(animated);
+  };
+  const followEndIfFollowing = () => {
+    if (readCurrentFollow().mode !== "following") return;
+    const scroll = visitScroll();
+    scroll.showScrollDebouncer.cancel();
+    setShowScrollToBottom(false);
+    setTimelineAnchor(releaseChatTimelineAnchor);
+    scheduleFollowEndScroll(false);
+  };
+  const followEndIfFollowingStable = useStableCallback(followEndIfFollowing);
   // The list does not follow footer layout, so the resting composer cannot scroll it. Growth
   // above the composer (a new notice) would cover the last rows instead.
   const followedInsetRef = useRef(composerTimelineInset);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls the list after its bottom inset grows
   useLayoutEffect(() => {
-    const grew = composerTimelineInset > followedInsetRef.current;
+    const previousInset = followedInsetRef.current;
     followedInsetRef.current = composerTimelineInset;
-    if (grew && readCurrentFollow().mode === "following") scrollToEndStable();
-  }, [composerTimelineInset, readCurrentFollow, scrollToEndStable]);
+    if (
+      shouldScrollForComposerInsetGrowth({
+        previousInset,
+        nextInset: composerTimelineInset,
+        isFollowing: readCurrentFollow().mode === "following",
+      })
+    ) {
+      followEndIfFollowingStable();
+    }
+  }, [composerTimelineInset, readCurrentFollow, followEndIfFollowingStable]);
 
   const handleNavigation = (navigation: TimelineNavigation) => {
     const awayFromEnd = () => resolveTimelineIsAtEnd(legendListRef.current?.getState()) === false;
@@ -463,15 +515,20 @@ export function useTimelineFollow(input: TimelineFollowInput) {
   // The list ignores footer layout, so a new queued turn or status line there would land
   // under the composer. Follow it when the reader was following the end.
   const onTimelineFooterGrow = () => {
-    if (readFollow().mode === "following") scrollToEndStable();
+    followEndIfFollowingStable();
   };
   const onTimelineFooterGrowStable = useStableCallback(onTimelineFooterGrow);
 
   const onIsAtEndChange = (isAtEnd: boolean) => {
     const scroll = visitScroll();
-    if (!isAtEnd && readFollow().mode === "following") {
-      scroll.showScrollDebouncer.cancel();
-      setShowScrollToBottom(false);
+    if (!isAtEnd) {
+      scroll.suppressStaleAtEndRearm = false;
+      if (readFollow().mode === "following") {
+        scroll.showScrollDebouncer.cancel();
+        setShowScrollToBottom(false);
+        return;
+      }
+    } else if (scroll.suppressStaleAtEndRearm) {
       return;
     }
     const { before, after } = followStore.dispatch(visit, {
@@ -511,12 +568,12 @@ export function useTimelineFollow(input: TimelineFollowInput) {
         timelineEntries,
       })
     ) {
-      scrollToEndStable();
+      followEndIfFollowingStable();
     }
   }, [
     activeRunningTurnId,
+    followEndIfFollowingStable,
     runningTurnHasReasoning,
-    scrollToEndStable,
     timelineAnchorMessageId,
     timelineEntries,
     timelineLiveFollowEnabled,

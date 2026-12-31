@@ -3539,7 +3539,8 @@ describe("CursorAdapterV2", () => {
         const remotePolicy = {
           ...runtimePolicy,
           workspaceInstructions: "Use remote_read_files for target B.",
-          workspaceInstructionsWithoutMcp: "Target changed to B. WebCodex tools are unavailable.",
+          workspaceInstructionsWithoutMcp:
+            "Target changed to B. Remote workspace tools are unavailable.",
         };
         yield* sendTurn(7, remotePolicy);
         assert.deepEqual(

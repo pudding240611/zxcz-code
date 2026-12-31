@@ -36,8 +36,78 @@ const path = require('node:path');
 const os = require('node:os');
 const net = require('node:net');
 const { spawn, spawnSync } = require('node:child_process');
-const root = path.join(os.homedir(), '.t3', 'device');
+const canonicalRoot = path.join(os.homedir(), '.zxcz', 'device');
+const legacyRoot = path.join(os.homedir(), '.t3', 'device');
+const lexists = (p) => { try { fs.lstatSync(p); return true; } catch { return false; } };
+const migrateLegacyRoot = () => {
+  if (lexists(canonicalRoot) || !fs.existsSync(legacyRoot)) return;
+  let legacyStat;
+  try {
+    legacyStat = fs.lstatSync(legacyRoot);
+  } catch {
+    return;
+  }
+  fs.mkdirSync(path.dirname(canonicalRoot), { recursive: true, mode: 0o700 });
+  if (legacyStat.isSymbolicLink()) {
+    let target;
+    try {
+      if (!fs.statSync(legacyRoot).isDirectory()) return;
+      target = fs.realpathSync(legacyRoot);
+    } catch {
+      return;
+    }
+    try {
+      fs.symlinkSync(target, canonicalRoot, 'dir');
+    } catch (linkError) {
+      if ((linkError.code === 'EEXIST' || linkError.code === 'ENOTEMPTY') && fs.existsSync(canonicalRoot)) {
+        return;
+      }
+      throw linkError;
+    }
+    return;
+  }
+  const linkLegacyCompat = () => {
+    try { fs.symlinkSync(canonicalRoot, legacyRoot, 'dir'); } catch {}
+  };
+  try {
+    fs.renameSync(legacyRoot, canonicalRoot);
+    linkLegacyCompat();
+  } catch (error) {
+    if ((error.code === 'EEXIST' || error.code === 'ENOTEMPTY' || error.code === 'ENOENT') && fs.existsSync(canonicalRoot)) {
+      return;
+    }
+    if (error.code !== 'EXDEV') throw error;
+    // Cross-filesystem: link canonicalRoot -> legacyRoot so both paths share the single
+    // live state tree with zero lockless copy/delete window.
+    try {
+      fs.symlinkSync(legacyRoot, canonicalRoot, 'dir');
+    } catch (linkError) {
+      if ((linkError.code === 'EEXIST' || linkError.code === 'ENOTEMPTY') && fs.existsSync(canonicalRoot)) {
+        return;
+      }
+      throw linkError;
+    }
+  }
+};
+if (mode !== 'probe') migrateLegacyRoot();
+const defaultRoot = fs.existsSync(canonicalRoot)
+  ? canonicalRoot
+  : (fs.existsSync(legacyRoot) ? legacyRoot : canonicalRoot);
+const root = fs.existsSync(path.join(canonicalRoot, 'hosts', owner))
+  ? canonicalRoot
+  : (fs.existsSync(path.join(legacyRoot, 'hosts', owner)) ? legacyRoot : defaultRoot);
 const state = path.join(root, 'hosts', owner);
+const resolveAgentEntry = (recordedEntry) => {
+  if (!recordedEntry) {
+    return path.join(root, 'tools', 'agent-device@' + agentVersion, 'node_modules', 'agent-device', 'bin', 'agent-device.mjs');
+  }
+  if (fs.existsSync(recordedEntry)) return recordedEntry;
+  if (recordedEntry.startsWith(legacyRoot + path.sep)) {
+    const migrated = path.join(canonicalRoot, recordedEntry.slice(legacyRoot.length + 1));
+    if (fs.existsSync(migrated)) return migrated;
+  }
+  return recordedEntry;
+};
 const run = (command, args, options = {}) => spawnSync(command, args, { encoding: 'utf8', timeout: 30000, ...options });
 const read = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
 const write = (file, value) => { const tmp = file + '.' + process.pid; fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 }); fs.renameSync(tmp, file); };
@@ -56,9 +126,19 @@ const toolVersions = (name, requiredVersion, entry, record) => {
   let runningVersion = null;
   if (record?.entryPath && record?.pid) {
     const command = run('ps', ['-p', String(record.pid), '-o', 'command=']).stdout || '';
+    const realDir = (() => { try { return fs.realpathSync(directory); } catch { return directory; } })();
+    const samePhysicalToolDirs = [...new Set([
+      directory,
+      realDir,
+      path.join(canonicalRoot, 'tools'),
+      path.join(legacyRoot, 'tools'),
+    ])].filter(dir => {
+      try { return fs.realpathSync(dir) === realDir; } catch { return dir === directory; }
+    });
     runningVersion = installedVersions.find(version => {
-      const install = path.join(directory, prefix + version);
-      return record.entryPath === path.join(install, 'node_modules', name, entry) && command.includes(install + path.sep);
+      const installAliases = samePhysicalToolDirs.map(dir => path.join(dir, prefix + version));
+      return installAliases.some(alias => record.entryPath === path.join(alias, 'node_modules', name, entry))
+        && installAliases.some(alias => command.includes(alias + path.sep));
     }) ?? null;
   }
   return { requiredVersion, installedVersions, runningVersion };
@@ -70,12 +150,43 @@ const versions = () => {
   };
   return result.hub && result.agent ? result : undefined;
 };
-const stopHub = hub => {
-  if (!hub || hub.owner !== owner) return;
-  const command = run('ps', ['-p', String(hub.pid), '-o', 'command=']).stdout || '';
-  if (command.includes(hub.entryPath) && command.includes(String(hub.port))) {
-    try { process.kill(hub.pid, 'SIGTERM'); } catch {}
+const tryRealpath = (p) => { try { return fs.realpathSync(p); } catch { return p; } };
+const samePhysicalToolDirsFor = (baseDir) => {
+  const realDir = tryRealpath(baseDir);
+  return [...new Set([
+    baseDir,
+    realDir,
+    path.join(root, 'tools'),
+    path.join(canonicalRoot, 'tools'),
+    path.join(legacyRoot, 'tools'),
+  ])].filter(dir => {
+    try { return fs.realpathSync(dir) === realDir; } catch { return dir === baseDir; }
+  });
+};
+const entryAliases = (recordedPath) => {
+  if (!recordedPath) return [];
+  const aliases = new Set([recordedPath, tryRealpath(recordedPath)]);
+  for (const baseTools of [path.join(root, 'tools'), path.join(canonicalRoot, 'tools'), path.join(legacyRoot, 'tools')]) {
+    const prefix = baseTools + path.sep;
+    if (recordedPath.startsWith(prefix)) {
+      const rel = recordedPath.slice(prefix.length);
+      for (const dir of samePhysicalToolDirsFor(baseTools)) {
+        aliases.add(path.join(dir, rel));
+      }
+    }
   }
+  return [...aliases];
+};
+const stopHub = (hub) => {
+  if (!hub || hub.owner !== owner) return true;
+  if (!Number.isSafeInteger(hub.pid) || hub.pid <= 0 || !maintenanceAlive(hub.pid)) return true;
+  const ps = run('ps', ['-p', String(hub.pid), '-o', 'command=']);
+  const command = ps.stdout || '';
+  if (entryAliases(hub.entryPath).some(alias => command.includes(alias)) && command.includes(String(hub.port))) {
+    try { process.kill(hub.pid, 'SIGTERM'); } catch (error) { if (error?.code !== 'ESRCH') throw error; }
+    return true;
+  }
+  return !maintenanceAlive(hub.pid);
 };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const healthy = async (port, route) => { try { return (await fetch('http://127.0.0.1:' + port + route, { signal: AbortSignal.timeout(2000) })).ok; } catch { return false; } };
@@ -162,6 +273,7 @@ async function install(name, version, entry) {
     if (run('npm', ['--version']).status !== 0) throw Error('npm is missing from the non-interactive SSH PATH.');
     console.log(JSON.stringify({ nodePath: process.execPath, platforms, tools: versions() })); return;
   }
+  if ((mode === 'stop' || mode === 'stop-agent') && !fs.existsSync(state)) return;
   fs.mkdirSync(state, { recursive: true, mode: 0o700 });
   // Serialize starts and stops for this environment/host owner, including agent startup.
   const hostLock = path.join(state, 'runtime.lock');
@@ -171,7 +283,7 @@ async function install(name, version, entry) {
   const daemonFile = path.join(state, 'daemon.json');
   const agentFile = path.join(state, 'agent.json');
   const stopAgent = () => {
-    const entry = read(agentFile)?.entryPath || path.join(root, 'tools', 'agent-device@' + agentVersion, 'node_modules', 'agent-device', 'bin', 'agent-device.mjs');
+    const entry = resolveAgentEntry(read(agentFile)?.entryPath);
     if (fs.existsSync(entry)) return run(process.execPath, [entry, 'daemon', 'stop', '--state-dir', state]).status === 0;
     // A running daemon outlives its deleted CLI, so without one only a recorded pid that is gone counts as stopped.
     const pid = read(daemonFile)?.pid;
@@ -180,7 +292,7 @@ async function install(name, version, entry) {
   if (mode === 'stop' || mode === 'stop-agent') {
     const hub = read(hubFile);
     if (mode === 'stop' && hub && hub.owner === owner) {
-      stopHub(hub);
+      if (!stopHub(hub)) throw Error('Could not confirm or stop the device hub in ' + state);
       fs.rmSync(hubFile, { force: true });
     }
     stopAgent();
@@ -194,6 +306,7 @@ async function install(name, version, entry) {
     fs.rmSync(daemonFile, { force: true });
   }
   if (!ios && !android) throw Error(platforms.map(p => p.reason).join(' '));
+  if ((mode === 'stop' || mode === 'stop-agent') && !fs.existsSync(state)) return;
   fs.mkdirSync(state, { recursive: true, mode: 0o700 });
   const hubEntry = await install('expo-device-hub', hubVersion, 'dist/server/cli.mjs');
   // Only a Mac can list Apple simulators. Recording the filter replaces hubs started without it.
@@ -208,8 +321,8 @@ async function install(name, version, entry) {
   const emulatorExtraArgs = [cameraArgs.join(' '), process.env.EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS].filter(Boolean).join(' ');
   let hub = read(hubFile);
   // A hub recorded without a token predates --require-token and is replaced.
-  if (!hub || hub.owner !== owner || !hub.token || hub.entryPath !== hubEntry || hub.platform !== hubPlatform || hub.emulatorExtraArgs !== emulatorExtraArgs || !await healthy(hub.port, '/readyz')) {
-    stopHub(hub);
+  if (!hub || hub.owner !== owner || !hub.token || !entryAliases(hub.entryPath).includes(hubEntry) || hub.platform !== hubPlatform || hub.emulatorExtraArgs !== emulatorExtraArgs || !await healthy(hub.port, '/readyz')) {
+    if (!stopHub(hub)) throw Error('Could not confirm or stop the device hub in ' + state);
     for (let attempt = 0; attempt < 5; attempt++) {
       const hubPort = await port();
       // The hub prints the session token it generates, so its log is private and read from here on.
@@ -243,10 +356,11 @@ async function install(name, version, entry) {
   let agentResult = {};
   if (mode === 'agent-start') {
   const agentEntry = await install('agent-device', agentVersion, 'bin/agent-device.mjs');
-  const previousAgent = read(agentFile)?.entryPath;
+  const recordedPreviousAgent = read(agentFile)?.entryPath;
   let daemon = read(daemonFile);
-  if (daemon && (previousAgent !== agentEntry || !await healthy(daemon.httpPort, '/health'))) {
-    const stopped = run(process.execPath, [previousAgent || agentEntry, 'daemon', 'stop', '--state-dir', state]);
+  if (daemon && (recordedPreviousAgent !== agentEntry || !await healthy(daemon.httpPort, '/health'))) {
+    const stopEntry = recordedPreviousAgent ? resolveAgentEntry(recordedPreviousAgent) : agentEntry;
+    const stopped = run(process.execPath, [stopEntry, 'daemon', 'stop', '--state-dir', state]);
     if (stopped.status !== 0) throw Error('Could not stop the previous agent-device version.');
     fs.rmSync(daemonFile, { force: true });
     daemon = null;
@@ -264,7 +378,12 @@ async function install(name, version, entry) {
   }
   const vendor = path.resolve(path.dirname(hubEntry), '../../vendor/serve-sim/dist');
   const optional = file => fs.existsSync(file) ? file : null;
-  await pruneTools(path.join(root, 'tools'), [['expo-device-hub', hubVersion], ...(mode === 'agent-start' ? [['agent-device', agentVersion]] : [])], true).catch(() => {});
+  await pruneTools(
+    path.join(root, 'tools'),
+    [['expo-device-hub', hubVersion], ...(mode === 'agent-start' ? [['agent-device', agentVersion]] : [])],
+    true,
+    [path.join(canonicalRoot, 'tools'), path.join(legacyRoot, 'tools')],
+  ).catch(() => {});
   console.log(JSON.stringify({ nodePath: process.execPath, platforms, tools: versions(), hubPort: hub.port, hubToken: hub.token, ...agentResult,
     helpers: { serveSimAxSettings: optional(path.join(vendor, 'simax/serve-sim-ax-settings')), serveSimCli: optional(path.join(vendor, 'serve-sim.js')) } }));
   } finally { releaseHost(); }

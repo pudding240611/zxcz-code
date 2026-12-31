@@ -26,12 +26,73 @@ export interface RetainedLiveItem<A> {
 // Immutable events are shared across subscribers; cache sizes without retaining events or serialized copies.
 const serializedSizes = new WeakMap<object, number>();
 
-function serializedSize(value: object): number {
-  const cached = serializedSizes.get(value);
+// Bounded sequence -> { eventId, bytes } cache so SQLite replay objects created
+// shortly after EventSink writes still avoid re-running JSON.stringify(), while
+// verifying eventId prevents cross-database collisions within one process.
+const RECENT_EVENT_BYTES_LIMIT = 4_096;
+const recentEventBytesBySequence = new Map<
+  number,
+  { readonly eventId: string; readonly bytes: number }
+>();
+
+export function recordSerializedBytes(value: object, bytes: number): number {
+  const normalized = Number.isFinite(bytes) && bytes >= 0 ? Math.trunc(bytes) : 0;
+  serializedSizes.set(value, normalized);
+  return normalized;
+}
+
+export function recordSerializedEventBytes(
+  sequence: number,
+  eventId: string,
+  event: object,
+  bytes: number,
+): number {
+  const normalized = recordSerializedBytes(event, bytes);
+  if (recentEventBytesBySequence.has(sequence)) {
+    recentEventBytesBySequence.delete(sequence);
+  } else if (recentEventBytesBySequence.size >= RECENT_EVENT_BYTES_LIMIT) {
+    const oldest = recentEventBytesBySequence.keys().next().value;
+    if (oldest !== undefined) {
+      recentEventBytesBySequence.delete(oldest);
+    }
+  }
+  recentEventBytesBySequence.set(sequence, { eventId, bytes: normalized });
+  return normalized;
+}
+
+function getSerializedBytes(value: object): number | undefined {
+  const embedded = (value as { readonly encodedBytes?: unknown }).encodedBytes;
+  if (typeof embedded === "number" && Number.isFinite(embedded) && embedded >= 0) {
+    return embedded;
+  }
+  return serializedSizes.get(value);
+}
+
+export function copySerializedBytes(
+  source: object,
+  target: object,
+  overheadBytes = 0,
+  fallback?: { readonly sequence: number; readonly eventId: string },
+): number | undefined {
+  let bytes = getSerializedBytes(source);
+  if (bytes === undefined && fallback !== undefined) {
+    const cached = recentEventBytesBySequence.get(fallback.sequence);
+    if (cached !== undefined && cached.eventId === fallback.eventId) {
+      bytes = cached.bytes;
+    }
+  }
+  if (bytes === undefined) {
+    return undefined;
+  }
+  return recordSerializedBytes(target, bytes + overheadBytes);
+}
+
+export function serializedSize(value: object): number {
+  const cached = getSerializedBytes(value);
   if (cached !== undefined) {
     return cached;
   }
-  const bytes = Buffer.byteLength(JSON.stringify(value));
+  const bytes = Buffer.byteLength(JSON.stringify(value), "utf8");
   serializedSizes.set(value, bytes);
   return bytes;
 }

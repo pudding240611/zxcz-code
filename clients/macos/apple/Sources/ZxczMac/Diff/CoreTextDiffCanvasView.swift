@@ -135,7 +135,7 @@ private final class CachedCTLineBox: NSObject {
 }
 
 private enum DiffCTLineCache {
-    private static let cache: NSCache<NSString, CachedCTLineBox> = {
+    nonisolated(unsafe) private static let cache: NSCache<NSString, CachedCTLineBox> = {
         let c = NSCache<NSString, CachedCTLineBox>()
         c.countLimit = 4_096
         return c
@@ -211,7 +211,7 @@ final class DiffCanvasContainerView: NSView {
     private var alignedByHunk: [[FfiAlignedDiffRow]] = []
     private var lastAlignmentKey: AlignmentKey?
     private var effectiveSplit: Bool = false
-    private var boundsObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var boundsObserver: NSObjectProtocol?
 
     private struct AlignmentKey: Equatable {
         let path: String

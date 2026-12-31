@@ -186,98 +186,83 @@ expect(
     "custom non-default instance must remain visible"
 )
 
-// 7. Provider auth expiry detection & signature-scoped dismissals (Web/Mobile #468/#476 parity)
-expect(
-    ProviderAuthExpiryDetector.isAuthExpiredMessage("Your refresh_token was revoked; please sign in again."),
-    "revoked refresh_token must trigger auth expiry"
+// 7. Managed Codex auto-start method resolution & Codex/Claude confirmation policy (#468 parity)
+let managedCodexMethods = [
+    ProviderAuthMethodModel(id: "chatgpt", name: "ChatGPT", description: nil, accountEmail: "dev@example.com", type: "agent", canRemove: false),
+    ProviderAuthMethodModel(id: "chatgpt-change-account", name: "Use a different account", description: nil, accountEmail: nil, type: "agent", canRemove: false),
+]
+let managedAuto = ProviderAuthReauthPolicy.resolveAutoStartMethodId(
+    driver: "codex", methods: managedCodexMethods, selectedMethodId: "", credentialOwner: "server"
 )
-expect(
-    ProviderAuthExpiryDetector.isAuthExpiredMessage("OAuth token has expired (invalid_grant)"),
-    "OAuth token expired / invalid_grant must trigger auth expiry"
+expect(managedAuto.shouldStart && managedAuto.methodId == "chatgpt", "managed Codex quick re-auth must default to 'chatgpt' even with multiple methods")
+let managedManualDefault = ProviderAuthReauthPolicy.resolveManualStartMethodId(
+    driver: "codex", methods: managedCodexMethods, selectedMethodId: "", credentialOwner: "server"
 )
-expect(
-    ProviderAuthExpiryDetector.isAuthExpiredMessage("HTTP 401 Unauthorized from upstream provider"),
-    "HTTP 401 Unauthorized must trigger auth expiry"
+expect(managedManualDefault == "chatgpt", "managed Codex manual start with empty selection must default to 'chatgpt'")
+let managedManualChange = ProviderAuthReauthPolicy.resolveManualStartMethodId(
+    driver: "codex", methods: managedCodexMethods, selectedMethodId: "chatgpt-change-account", credentialOwner: "server"
 )
-expect(
-    ProviderAuthExpiryDetector.isAuthExpiredMessage("Unauthorized: session expired"),
-    "plain unauthorized without usage/quota context must trigger auth expiry"
-)
-expect(
-    !ProviderAuthExpiryDetector.isAuthExpiredMessage("HTTP 429 Too Many Requests: token expired retry"),
-    "429 rate-limit must not trigger auth expiry"
-)
-expect(
-    !ProviderAuthExpiryDetector.isAuthExpiredMessage("HTTP 502 Bad Gateway while checking auth"),
-    "502 gateway error must not trigger auth expiry"
-)
-expect(
-    !ProviderAuthExpiryDetector.isAuthExpiredMessage("HTTP 403 Forbidden: organization policy blocked"),
-    "403 forbidden must not trigger auth expiry"
-)
-expect(
-    !ProviderAuthExpiryDetector.isAuthExpiredMessage("Unauthorized to read billing usage quota for this plan"),
-    "unauthorized in usage/quota/billing/plan context must not trigger auth expiry"
-)
-expect(
-    ProviderAuthExpiryDetector.expiryDetail(
-        enabled: true,
-        installed: true,
-        authStatus: "authenticated",
-        statusMessage: "authentication_error: access token expired",
-        usageUnavailableMessage: nil
-    ) == "authentication_error: access token expired",
-    "provider statusMessage expiry must be detected even when authStatus has not flipped yet"
-)
-expect(
-    ProviderAuthExpiryDetector.expiryDetail(
-        enabled: true,
-        installed: true,
-        authStatus: "unauthenticated",
-        statusMessage: nil,
-        usageUnavailableMessage: "HTTP 401 Unauthorized"
-    ) == "HTTP 401 Unauthorized",
-    "unauthenticated provider with 401 usageUnavailableMessage must trigger reauth"
-)
-expect(
-    ProviderAuthExpiryDetector.expiryDetail(
-        enabled: true,
-        installed: true,
-        authStatus: "authenticated",
-        statusMessage: nil,
-        usageUnavailableMessage: "HTTP 401 Unauthorized"
-    ) == nil,
-    "authenticated provider with usage-only 401 must NOT trigger reauth"
-)
-expect(
-    ProviderAuthExpiryDetector.expiryDetail(
-        enabled: false,
-        installed: true,
-        authStatus: "unauthenticated",
-        statusMessage: "invalid_grant",
-        usageUnavailableMessage: nil
-    ) == nil,
-    "disabled provider must never trigger reauth banner"
-)
-expect(
-    ProviderAuthExpiryDetector.expiryDetail(
-        enabled: true,
-        installed: true,
-        authStatus: "authenticated",
-        statusMessage: nil,
-        usageUnavailableMessage: nil,
-        paneError: "Session expired; please re-authenticate"
-    ) == "Session expired; please re-authenticate",
-    "active paneError with session expired must trigger reauth"
-)
+expect(managedManualChange == "chatgpt-change-account", "managed Codex manual start must respect explicit account-switch method selection")
 
-var dismissals = ProviderAuthExpiryDismissals()
-let sig1 = ProviderAuthExpiryDetector.failureSignature(authStatus: "unauthenticated", detail: "invalid_grant")
-let sig2 = ProviderAuthExpiryDetector.failureSignature(authStatus: "unauthenticated", detail: "HTTP 401 Unauthorized")
-expect(!dismissals.isDismissed(environmentId: "env-1", threadId: "t-1", instanceId: "codex", signature: sig1), "fresh signature must not be dismissed")
-dismissals.dismiss(environmentId: "env-1", threadId: "t-1", instanceId: "codex", signature: sig1)
-expect(dismissals.isDismissed(environmentId: "env-1", threadId: "t-1", instanceId: "codex", signature: sig1), "dismissed signature must stay dismissed")
-expect(!dismissals.isDismissed(environmentId: "env-1", threadId: "t-1", instanceId: "codex", signature: sig2), "new failure signature must reappear")
-expect(!dismissals.isDismissed(environmentId: "env-1", threadId: "t-2", instanceId: "codex", signature: sig1), "dismissal must be scoped per thread")
+let multiNonCodex = [
+    ProviderAuthMethodModel(id: "oauth", name: "OAuth", description: nil, accountEmail: nil, type: "agent", canRemove: false),
+    ProviderAuthMethodModel(id: "apikey", name: "API Key", description: nil, accountEmail: nil, type: "agent", canRemove: false),
+]
+let multiAuto = ProviderAuthReauthPolicy.resolveAutoStartMethodId(
+    driver: "claudeAgent", methods: multiNonCodex, selectedMethodId: "", credentialOwner: "provider"
+)
+expect(!multiAuto.shouldStart && multiAuto.methodId == nil, "non-Codex multi-method provider must wait for explicit user method selection")
 
-print("ProviderSetup slug validation, mutation payloads, auth/install decoding, visibility, and auth expiry checks passed.")
+let managedCodexConfirm = ProviderAuthReauthPolicy.confirmationPrompt(
+    driver: "codex", displayName: "Codex", instanceId: "codex",
+    isSignedIn: false, reauthRequired: true, authStatus: "unauthenticated", authEmail: nil,
+    methods: managedCodexMethods, credentialOwner: "server"
+)
+expect(managedCodexConfirm != nil && managedCodexConfirm!.message.contains("Running threads sharing this login"), "managed Codex re-auth must show shared-session interruption warning instead of local CLI clear copy")
+
+let cliCodexConfirm = ProviderAuthReauthPolicy.confirmationPrompt(
+    driver: "codex", displayName: "Codex", instanceId: "codex_cli",
+    isSignedIn: false, reauthRequired: true, authStatus: "unauthenticated", authEmail: nil,
+    methods: [], credentialOwner: "provider"
+)
+expect(cliCodexConfirm != nil && cliCodexConfirm!.message.contains("clears the current login"), "CLI Codex re-auth must warn about clearing current login")
+
+let claudeEmailConfirm = ProviderAuthReauthPolicy.confirmationPrompt(
+    driver: "claudeAgent", displayName: "Claude", instanceId: "claudeAgent",
+    isSignedIn: false, reauthRequired: false, authStatus: "unauthenticated", authEmail: "dev@example.com",
+    methods: [], credentialOwner: "provider"
+)
+expect(claudeEmailConfirm != nil && claudeEmailConfirm!.message.contains("Running threads sharing this login"), "Claude with non-empty authEmail must require interruption confirmation")
+
+let freshClaudeConfirm = ProviderAuthReauthPolicy.confirmationPrompt(
+    driver: "claudeAgent", displayName: "Claude", instanceId: "claudeAgent",
+    isSignedIn: false, reauthRequired: false, authStatus: "unauthenticated", authEmail: nil,
+    methods: [], credentialOwner: "provider"
+)
+expect(freshClaudeConfirm == nil, "fresh unauthenticated Claude without email needs no interruption confirmation")
+
+// 8. Authoritative subscription-only ProviderAuthStreamState & Sign-Out gating
+do {
+    var streamState = ProviderAuthStreamState()
+    expect(streamState.liveSnapshot == nil && !streamState.canSignOut(isSignedIn: true, canLogout: true), "unready auth stream must block sign-out")
+
+    let idleSnap = ProviderAuthStateModel(
+        instanceId: "codex", phase: "idle", flowId: nil, authorizationUrl: nil,
+        expiresAt: nil, message: nil, methods: managedCodexMethods, interaction: nil, credentialOwner: "server"
+    )
+    streamState.applySubscriptionSnapshot(idleSnap)
+    expect(streamState.liveSnapshot == idleSnap && !streamState.hasActiveFlow, "idle live snapshot should mark stream ready")
+    expect(streamState.canSignOut(isSignedIn: true, canLogout: true), "ready idle stream should allow sign-out")
+
+    let activeFlowB = ProviderAuthStateModel(
+        instanceId: "codex", phase: "waiting", flowId: "flow-b", authorizationUrl: "https://example.com/auth",
+        expiresAt: nil, message: nil, methods: managedCodexMethods, interaction: nil, credentialOwner: "server"
+    )
+    streamState.applySubscriptionSnapshot(activeFlowB)
+    expect(streamState.hasActiveFlow && !streamState.canSignOut(isSignedIn: true, canLogout: true), "active flow from live subscription must block sign-out")
+
+    streamState.invalidate()
+    expect(streamState.liveSnapshot == nil && !streamState.hasActiveFlow && !streamState.canSignOut(isSignedIn: true, canLogout: true), "invalidated stream must keep sign-out blocked until fresh snapshot arrives")
+}
+
+print("ProviderSetup slug validation, mutation payloads, auth/install decoding, visibility, stream authority, and re-auth confirmation checks passed.")

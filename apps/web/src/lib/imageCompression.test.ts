@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { stripEncodedImageIccProfile } from "./imageCanvas";
 import {
   compressImageForStash,
   compressImageToByteLimit,
@@ -350,7 +351,7 @@ describe("HEIC attachment preparation", () => {
     expect(result.ok && result.file.name).toBe("IMG_1234.jpg");
     expect(result.ok && result.file.type).toBe("image/jpeg");
     expect(result.ok && result.file.size).toBe(4);
-    expect(result.ok && result.file.lastModified).toBe(123);
+    expect(result.ok && result.file.lastModified).toBe(0);
     expect(result.ok && result.recompressed).toBe(true);
   });
 
@@ -439,17 +440,24 @@ describe("attachment max edge", () => {
   function stubDecoder(bitmapSize: { width: number; height: number }) {
     const decode = vi.fn(async () => ({ ...bitmapSize, close: vi.fn() }));
     const canvases: Array<{ width: number; height: number }> = [];
+    const createdCanvases: Array<{ width: number; height: number }> = [];
+    const contextOptions: Array<unknown> = [];
     const encodes: Array<{ type: string; quality: number }> = [];
     const fillRect = vi.fn();
     vi.stubGlobal("createImageBitmap", decode);
     vi.stubGlobal(
       "OffscreenCanvas",
       class {
-        constructor(width: number, height: number) {
+        constructor(
+          public width: number,
+          public height: number,
+        ) {
           canvases.push({ width, height });
+          createdCanvases.push(this);
         }
-        getContext() {
-          return { fillRect, drawImage: vi.fn() };
+        getContext(_type: string, options?: unknown) {
+          contextOptions.push(options);
+          return { fillStyle: "", fillRect, drawImage: vi.fn() };
         }
         async convertToBlob(options: { type: string; quality: number }) {
           encodes.push(options);
@@ -457,52 +465,99 @@ describe("attachment max edge", () => {
         }
       },
     );
-    return { decode, canvases, encodes, fillRect };
+    return { decode, canvases, createdCanvases, contextOptions, encodes, fillRect };
   }
 
   it("scales a large PNG screenshot under the byte cap to 2000px and keeps it a PNG", async () => {
-    const { decode, canvases, encodes, fillRect } = stubDecoder({ width: 3024, height: 1964 });
+    const { decode, canvases, createdCanvases, contextOptions, encodes, fillRect } = stubDecoder({
+      width: 3024,
+      height: 1964,
+    });
     const original = image(pngHeader(3024, 1964), "shot.png", "image/png");
 
     const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
 
     expect(decode).toHaveBeenCalledExactlyOnceWith(original, { imageOrientation: "from-image" });
     expect(canvases).toEqual([{ width: 2000, height: 1299 }]);
+    expect(contextOptions).toEqual([{ colorSpace: "srgb" }]);
+    expect(createdCanvases.every((canvas) => canvas.width === 0 && canvas.height === 0)).toBe(true);
     expect(encodes.map(({ type }) => type)).toEqual(["image/png"]);
     expect(fillRect).not.toHaveBeenCalled();
     expect(result.ok && result.recompressed).toBe(true);
     expect(result.ok && result.imageSize).toEqual({ width: 2000, height: 1299 });
     expect(result.ok && result.file.name).toBe("shot.png");
     expect(result.ok && result.file.type).toBe("image/png");
+    expect(result.ok && result.file.lastModified).toBe(0);
   });
 
   it("scales a rotated JPEG by its displayed size and keeps it a JPEG", async () => {
-    const { canvases, encodes } = stubDecoder({ width: 3024, height: 4032 });
+    const { canvases, createdCanvases, contextOptions, encodes } = stubDecoder({
+      width: 3024,
+      height: 4032,
+    });
     const original = image(jpegHeader(4032, 3024), "photo.jpg", "image/jpeg");
 
     const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
 
     expect(canvases).toEqual([{ width: 1500, height: 2000 }]);
+    expect(contextOptions).toEqual([{ colorSpace: "srgb" }]);
+    expect(createdCanvases.every((canvas) => canvas.width === 0 && canvas.height === 0)).toBe(true);
     expect(encodes).toEqual([{ type: "image/jpeg", quality: 0.92 }]);
     expect(result.ok && result.file.type).toBe("image/jpeg");
+    expect(result.ok && result.file.lastModified).toBe(0);
     expect(result.ok && result.imageSize).toEqual({ width: 1500, height: 2000 });
   });
 
-  it.each([
-    { label: "a 2000px PNG", header: pngHeader(2000, 1200), type: "image/png" },
-    {
-      label: "a 3000px GIF",
-      header: [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0xb8, 0x0b, 0x10, 0x04],
-      type: "image/gif",
-    },
-  ])("passes $label through without decoding it", async ({ header, type }) => {
-    const { decode } = stubDecoder({ width: 3000, height: 1040 });
-    const original = image(header, "image", type);
+  it("forces sRGB canvas re-encoding for static images already within the max edge", async () => {
+    const { decode, canvases, createdCanvases, contextOptions, encodes } = stubDecoder({
+      width: 1200,
+      height: 800,
+    });
+    const original = new File(
+      [new Uint8Array([...pngHeader(1200, 800), ...new Uint8Array(2048).fill(7)])],
+      "small.png",
+      { type: "image/png", lastModified: 1_700_000_000_000 },
+    );
 
     const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
 
-    expect(result.ok && result.file).toBe(original);
+    expect(decode).toHaveBeenCalledExactlyOnceWith(original, { imageOrientation: "from-image" });
+    expect(canvases).toEqual([{ width: 1200, height: 800 }]);
+    expect(contextOptions).toEqual([{ colorSpace: "srgb" }]);
+    expect(createdCanvases.every((canvas) => canvas.width === 0 && canvas.height === 0)).toBe(true);
+    expect(encodes.map(({ type }) => type)).toEqual(["image/png"]);
+    expect(result.ok && result.recompressed).toBe(true);
+    expect(result.ok && result.file.lastModified).toBe(0);
+    expect(result.ok && result.imageSize).toEqual({ width: 1200, height: 800 });
+  });
+
+  it("passes animated GIFs through without canvas decode while zeroing lastModified", async () => {
+    const { decode } = stubDecoder({ width: 3000, height: 1040 });
+    const original = new File(
+      [
+        new Uint8Array([
+          0x47,
+          0x49,
+          0x46,
+          0x38,
+          0x39,
+          0x61,
+          0xb8,
+          0x0b,
+          0x10,
+          0x04,
+          ...new Uint8Array(2048).fill(7),
+        ]),
+      ],
+      "anim.gif",
+      { type: "image/gif", lastModified: 1_700_000_000_000 },
+    );
+
+    const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
+
     expect(result.ok && result.recompressed).toBe(false);
+    expect(result.ok && result.file.type).toBe("image/gif");
+    expect(result.ok && result.file.lastModified).toBe(0);
     expect(decode).not.toHaveBeenCalled();
   });
 });
@@ -580,4 +635,58 @@ describe("snapshot coordinates after compression", () => {
       expect(source.accessibility).toMatchObject({ imageSize: { width: 2560, height: 1600 } });
     },
   );
+});
+
+describe("stripEncodedImageIccProfile", () => {
+  it("strips APP2 ICC_PROFILE segments from JPEG while preserving SOS entropy stream", () => {
+    const iccPayload = new TextEncoder().encode("ICC_PROFILE\0\x01\x01SkiaSRGB");
+    const app2 = new Uint8Array(4 + iccPayload.length);
+    app2[0] = 0xff;
+    app2[1] = 0xe2;
+    app2[2] = ((iccPayload.length + 2) >> 8) & 0xff;
+    app2[3] = (iccPayload.length + 2) & 0xff;
+    app2.set(iccPayload, 4);
+
+    const sos = new Uint8Array([0xff, 0xda, 0x00, 0x04, 0x01, 0x02, 0xaa, 0xbb, 0xff, 0xd9]);
+    const jpeg = new Uint8Array(2 + app2.length + sos.length);
+    jpeg[0] = 0xff;
+    jpeg[1] = 0xd8;
+    jpeg.set(app2, 2);
+    jpeg.set(sos, 2 + app2.length);
+
+    const stripped = stripEncodedImageIccProfile(jpeg, "image/jpeg");
+    expect(stripped).not.toBeNull();
+    expect(new TextDecoder("latin1").decode(stripped!)).not.toContain("ICC_PROFILE\0");
+    expect(Array.from(stripped!)).toEqual([0xff, 0xd8, ...sos]);
+  });
+
+  it("strips ICCP chunk from WebP, updates RIFF length, and clears VP8X ICC flag", () => {
+    const makeChunk = (fourcc: string, payload: Uint8Array) => {
+      const pad = payload.length % 2;
+      const out = new Uint8Array(8 + payload.length + pad);
+      out.set(new TextEncoder().encode(fourcc), 0);
+      new DataView(out.buffer).setUint32(4, payload.length, true);
+      out.set(payload, 8);
+      return out;
+    };
+    const vp8x = makeChunk("VP8X", new Uint8Array([0x30, 0, 0, 0, 1, 0, 0, 1, 0, 0])); // ICC(0x20) | ALPH(0x10)
+    const iccp = makeChunk("ICCP", new TextEncoder().encode("SkiaSRGB"));
+    const vp8 = makeChunk("VP8 ", new Uint8Array([1, 2, 3]));
+    const bodyLen = 4 + vp8x.length + iccp.length + vp8.length;
+    const webp = new Uint8Array(8 + bodyLen);
+    webp.set(new TextEncoder().encode("RIFF"), 0);
+    new DataView(webp.buffer).setUint32(4, bodyLen, true);
+    webp.set(new TextEncoder().encode("WEBP"), 8);
+    webp.set(vp8x, 12);
+    webp.set(iccp, 12 + vp8x.length);
+    webp.set(vp8, 12 + vp8x.length + iccp.length);
+
+    const stripped = stripEncodedImageIccProfile(webp, "image/webp");
+    expect(stripped).not.toBeNull();
+    expect(new TextDecoder("latin1").decode(stripped!)).not.toContain("ICCP");
+    const view = new DataView(stripped!.buffer, stripped!.byteOffset, stripped!.byteLength);
+    expect(view.getUint32(4, true)).toBe(stripped!.length - 8);
+    // VP8X flags: ICC(0x20) cleared, ALPH(0x10) preserved.
+    expect(stripped![20]).toBe(0x10);
+  });
 });

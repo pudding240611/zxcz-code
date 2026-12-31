@@ -1,7 +1,7 @@
 import { mediaFileReference, mediaUrlReference } from "@t3tools/client-runtime/media-reference";
 import type { AssetResource, EnvironmentId, SOURCE_CONTROL_MEDIA_ASSET } from "@t3tools/contracts";
 import { msg, useGT, useMessages } from "gt-react";
-import { TriangleAlertIcon } from "lucide-react";
+import { ShieldAlertIcon, TriangleAlertIcon } from "lucide-react";
 import {
   createContext,
   memo,
@@ -11,6 +11,7 @@ import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type ReactNode,
 } from "react";
 
 import { useAssetUrlRefresh, useAssetUrlState } from "../../assets/assetUrls";
@@ -33,6 +34,73 @@ const CHAT_MARKDOWN_IMAGE_SIZE_CLASS_NAME = cn(
   "h-auto w-auto object-contain",
   CHAT_MARKDOWN_MEDIA_BOUNDS_CLASS_NAME,
 );
+
+/** Returns true for external remote http(s) or protocol-relative URLs that would leak client IP on auto-fetch. */
+export function isExternalRemoteMediaUrl(src: string | null | undefined): boolean {
+  if (!src) return false;
+  return /^(?:https?:)?\/\//i.test(src.trim());
+}
+
+function externalMediaHost(url: string): string {
+  const normalized = url.trim().startsWith("//") ? `https:${url.trim()}` : url.trim();
+  try {
+    return new URL(normalized).hostname;
+  } catch {
+    return "";
+  }
+}
+
+export function ChatMarkdownExternalMediaGate(props: {
+  readonly kind: "image" | "video" | "audio";
+  readonly url: string;
+  readonly alt: string;
+  readonly copyMarkdown?: string | undefined;
+  readonly children: () => ReactNode;
+}) {
+  const gt = useGT();
+  const [approvedUrl, setApprovedUrl] = useState<string | null>(null);
+  if (approvedUrl === props.url) {
+    return <>{props.children()}</>;
+  }
+  const host = externalMediaHost(props.url);
+  const label =
+    props.kind === "audio"
+      ? host
+        ? gt("Load external audio from {host}", { host })
+        : gt("Load external audio")
+      : props.kind === "video"
+        ? host
+          ? gt("Load external video from {host}", { host })
+          : gt("Load external video")
+        : host
+          ? gt("Load external image from {host}", { host })
+          : gt("Load external image");
+  return (
+    <span
+      data-external-media-gate={props.kind}
+      data-external-media-host={host || undefined}
+      data-markdown-copy={props.copyMarkdown}
+      className={cn(
+        CHAT_MARKDOWN_MEDIA_LAYOUT_CLASS_NAME,
+        "inline-flex flex-wrap items-center gap-2 rounded-md border border-border/50 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground",
+      )}
+    >
+      <ShieldAlertIcon aria-hidden className="size-3.5 shrink-0" />
+      <span className="truncate">{props.alt.trim() || host || props.url}</span>
+      <button
+        type="button"
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          setApprovedUrl(props.url);
+        }}
+        className="cursor-pointer rounded border border-border/70 bg-background px-2 py-0.5 font-medium text-foreground hover:bg-accent"
+      >
+        {label}
+      </button>
+    </span>
+  );
+}
 
 export function markdownImageCopy(alt: string, src: string, title: string | undefined): string {
   const escapedAlt = alt.replaceAll("\\", "\\\\").replaceAll("[", "\\[").replaceAll("]", "\\]");
@@ -240,6 +308,7 @@ export function ChatMarkdownImage(props: {
           ref={markLoadedIfComplete}
           src={src}
           alt={props.alt}
+          referrerPolicy="no-referrer"
           data-markdown-copy={props.copyMarkdown}
           decoding="async"
           loading="lazy"
@@ -298,6 +367,7 @@ export function ChatMarkdownImage(props: {
             ref={markLoadedIfComplete}
             src={src}
             alt={props.alt}
+            referrerPolicy="no-referrer"
             decoding="async"
             loading="lazy"
             draggable={false}
@@ -423,7 +493,6 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
     | undefined;
   readonly originalUrl?: string | undefined;
   readonly framed?: boolean | undefined;
-  readonly fallbackSrc?: string | undefined;
   readonly workspaceRoot?: string | undefined;
   readonly workspaceMutationId?: string | null | undefined;
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
@@ -442,23 +511,15 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
       : undefined,
   );
   const refreshAssetUrl = useAssetUrlRefresh(props.environmentId, resource);
-  const fallbackSrc = assetUrl._tag === "Failure" ? props.fallbackSrc : undefined;
   const missingFileAccess =
-    assetUrl._tag === "Failure" &&
-    assetUrl.reason === "missing-file-access" &&
-    fallbackSrc === undefined;
+    assetUrl._tag === "Failure" && assetUrl.reason === "missing-file-access";
   const unavailableDetail = missingFileAccess
     ? gt("This connection cannot read host files. Pair again with a new link to view it.")
     : undefined;
-  const src =
-    assetUrl._tag === "Success"
-      ? assetUrl.url + (props.srcFragment ?? "")
-      : fallbackSrc === undefined
-        ? null
-        : fallbackSrc + (props.srcFragment ?? "");
+  const src = assetUrl._tag === "Success" ? assetUrl.url + (props.srcFragment ?? "") : null;
   const knownSize = assetUrl._tag === "Success" ? assetUrl.imageDimensions : undefined;
   const maxHeightRem = props.maxHeightRem ?? 30;
-  const unavailable = assetUrl._tag === "Failure" && fallbackSrc === undefined;
+  const unavailable = assetUrl._tag === "Failure";
   const style =
     props.style ??
     (knownSize
@@ -476,7 +537,7 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
     src,
     workspaceRoot: props.workspaceRoot,
     originalUrl: props.originalUrl,
-    downloadable: fallbackSrc === undefined,
+    downloadable: true,
     pending: props.pending,
   });
 

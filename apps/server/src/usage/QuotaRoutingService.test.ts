@@ -8,13 +8,20 @@ import {
   type ServerProviderUsageWindow,
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as QuotaRoutingService from "./QuotaRoutingService.ts";
@@ -2810,6 +2817,1692 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
             }),
           );
         }).pipe(Effect.provide(dualLayer));
+      }),
+  );
+
+  it.effect(
+    "persists quota_account_health across SQLite restarts, clamps 2h clock skew, and clears auth failure on tokenFingerprint change",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-quota-health-sqlite-" });
+        const dbPath = path.join(tempDir, "statev2.sqlite");
+        const sqliteLayer = NodeSqliteClient.layer({ filename: dbPath });
+
+        // Run migrations including 135_QuotaAccountHealth.
+        yield* runMigrations().pipe(Effect.provide(sqliteLayer));
+
+        const acctA = makeProvider({
+          id: "codex_a",
+          driver: codexDriver,
+          email: "a@example.com",
+          fingerprint: "fp-a-v1",
+          models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "primary", kind: "session", label: "5h", usedPercent: 10, resetsAt: iso(5) },
+          ],
+        });
+        const acctB = makeProvider({
+          id: "codex_b",
+          driver: codexDriver,
+          email: "b@example.com",
+          fingerprint: "fp-b-v1",
+          models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "primary", kind: "session", label: "5h", usedPercent: 10, resetsAt: iso(5) },
+          ],
+        });
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([acctA, acctB]);
+        const settings = {
+          providerInstances: {
+            [acctA.instanceId]: { driver: codexDriver, enabled: true },
+            [acctB.instanceId]: { driver: codexDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+
+        const makeRouterLayer = () =>
+          QuotaRoutingService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                sqliteLayer,
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: Ref.get(providersRef),
+                }),
+                Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+                ServerSettings.layerTest(settings),
+                Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                  list: () => Effect.succeed([acctA.instanceId, acctB.instanceId]),
+                }),
+              ),
+            ),
+          );
+
+        // Session 1: record a 10h cooldown on acctA (to test 2h startup clamp) and an auth failure on acctB.
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          yield* router.recordFailure({
+            instanceId: acctA.instanceId,
+            model: "gpt-6.2-sol",
+            resetAt: iso(10),
+            failedAtMs: NOW,
+          });
+          yield* router.recordFailure({
+            instanceId: acctB.instanceId,
+            accountWide: true,
+            failureKind: "auth",
+            failedAtMs: NOW,
+          });
+        }).pipe(Effect.provide(makeRouterLayer()));
+
+        // Verify rows exist in SQLite.
+        const rowCount = yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql`SELECT entity_key, scope, failure_kind FROM quota_account_health`;
+          return rows.length;
+        }).pipe(Effect.provide(sqliteLayer));
+        assert.isAbove(rowCount, 0);
+
+        // Session 2 (simulated server restart): acctA cooldown survives but is clamped to <= 2h from boot;
+        // acctB auth failure persists until tokenFingerprint changes.
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const statusA = yield* router.getCooldownStatus(acctA.instanceId, NOW + 60_000);
+          assert.equal(statusA.scopedCooldowns.length, 1);
+          const untilMs = Date.parse(statusA.scopedCooldowns[0]!.until);
+          assert.isAtMost(untilMs, NOW + 2 * 3_600_000);
+          assert.isAbove(untilMs, NOW + 3_600_000);
+
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: acctB.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 60_000,
+            }),
+          );
+
+          // Rotating acctB's credential fingerprint automatically clears the old auth failure.
+          yield* Ref.set(providersRef, [
+            acctA,
+            makeProvider({
+              id: "codex_b",
+              driver: codexDriver,
+              email: "b@example.com",
+              fingerprint: "fp-b-v2-reauthed",
+              models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+              windows: [
+                { id: "primary", kind: "session", label: "5h", usedPercent: 10, resetsAt: iso(5) },
+              ],
+            }),
+          ]);
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: acctB.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 61_000,
+            }),
+          );
+        }).pipe(Effect.provide(makeRouterLayer()));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "opens account circuit breaker after 3 transient 5xx failures, allows a single half-open probe, and closes on success",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const acctA = makeProvider({
+          id: "claude_a",
+          driver: claudeDriver,
+          email: "a@example.com",
+          models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "five_hour", kind: "session", label: "5h", usedPercent: 10, resetsAt: iso(5) },
+          ],
+        });
+        const acctB = makeProvider({
+          id: "claude_b",
+          driver: claudeDriver,
+          email: "b@example.com",
+          models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "five_hour", kind: "session", label: "5h", usedPercent: 50, resetsAt: iso(5) },
+          ],
+        });
+        const settings = {
+          providerInstances: {
+            [acctA.instanceId]: { driver: claudeDriver, enabled: true },
+            [acctB.instanceId]: { driver: claudeDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([acctA, acctB]),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([acctA.instanceId, acctB.instanceId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const s1 = yield* router.recordTransientFailure({
+            instanceId: acctA.instanceId,
+            failedAtMs: NOW,
+          });
+          assert.equal(s1.state, "closed");
+          const s2 = yield* router.recordTransientFailure({
+            instanceId: acctA.instanceId,
+            failedAtMs: NOW + 5_000,
+          });
+          assert.equal(s2.state, "closed");
+          const s3 = yield* router.recordTransientFailure({
+            instanceId: acctA.instanceId,
+            failedAtMs: NOW + 10_000,
+          });
+          assert.equal(s3.state, "open");
+
+          // While open, traffic skips acctA and routes to acctB.
+          const duringOpen = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            projectId,
+            balanceAccounts: false,
+            nowMs: NOW + 20_000,
+          });
+          assert.equal(Option.getOrThrow(duringOpen).modelSelection.instanceId, acctB.instanceId);
+
+          // After 60s open duration, acctA enters half_open and allows exactly 1 probe request.
+          const afterOpen = NOW + 10_000 + QuotaRoutingService.CIRCUIT_OPEN_DURATION_MS + 1_000;
+          assert.equal(
+            (yield* router.getCircuitState(acctA.instanceId, afterOpen)).state,
+            "half_open",
+          );
+          const probe = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            projectId,
+            balanceAccounts: false,
+            nowMs: afterOpen,
+          });
+          assert.equal(Option.getOrThrow(probe).modelSelection.instanceId, acctA.instanceId);
+
+          // Second concurrent request while probe is in flight skips acctA.
+          const secondWhileProbing = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            projectId,
+            balanceAccounts: false,
+            nowMs: afterOpen + 1_000,
+          });
+          assert.equal(
+            Option.getOrThrow(secondWhileProbing).modelSelection.instanceId,
+            acctB.instanceId,
+          );
+
+          // Probe success closes circuit.
+          yield* router.recordSuccess({ instanceId: acctA.instanceId });
+          assert.equal(
+            (yield* router.getCircuitState(acctA.instanceId, afterOpen + 2_000)).state,
+            "closed",
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "enforces gentle per-native-account concurrency cap (default 2 active turns) and lazily refreshes stale candidates",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const refreshed = yield* Ref.make<ReadonlyArray<ProviderInstanceId>>([]);
+        const staleA = makeProvider({
+          id: "agy_stale",
+          driver: agyDriver,
+          email: "a@example.com",
+          checkedAtOffsetHours: -2,
+          models: [{ slug: "gemini-4-neon", name: "Neon", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "gemini-5h", kind: "session", label: "5h", usedPercent: 10, resetsAt: iso(5) },
+          ],
+        });
+        const freshB = makeProvider({
+          id: "agy_fresh",
+          driver: agyDriver,
+          email: "b@example.com",
+          checkedAtOffsetHours: 0,
+          models: [{ slug: "gemini-4-neon", name: "Neon", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "gemini-5h", kind: "session", label: "5h", usedPercent: 30, resetsAt: iso(5) },
+          ],
+        });
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([staleA, freshB]);
+        const settings = {
+          providerInstances: {
+            [staleA.instanceId]: { driver: agyDriver, enabled: true },
+            [freshB.instanceId]: { driver: agyDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Ref.get(providersRef),
+                refreshUsageLimits: (id) =>
+                  Effect.gen(function* () {
+                    if (id !== undefined) {
+                      yield* Ref.update(refreshed, (list) => [...list, id]);
+                      yield* Ref.update(providersRef, (list) =>
+                        list.map((p) =>
+                          p.instanceId === id
+                            ? {
+                                ...p,
+                                usageLimits: {
+                                  checkedAt: iso(0),
+                                  windows: [
+                                    {
+                                      id: "gemini-5h",
+                                      kind: "session",
+                                      label: "5h",
+                                      usedPercent: 10,
+                                      resetsAt: iso(5),
+                                    },
+                                  ],
+                                },
+                              }
+                            : p,
+                        ),
+                      );
+                    }
+                  }),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([staleA.instanceId, freshB.instanceId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          // First selectForModel lazily refreshes ONLY staleA (not freshB).
+          const pick1 = yield* router.selectForModel({
+            model: "gemini-4-neon",
+            projectId,
+            balanceAccounts: false,
+            nowMs: NOW,
+          });
+          assert.equal(Option.getOrThrow(pick1).modelSelection.instanceId, staleA.instanceId);
+          assert.deepEqual(yield* Ref.get(refreshed), [staleA.instanceId]);
+
+          // Register 2 active turns on staleA -> cap reached, next selection spills over to freshB.
+          yield* router.registerActiveTurn({ instanceId: staleA.instanceId, runId: "run:1" });
+          yield* router.registerActiveTurn({ instanceId: staleA.instanceId, runId: "run:2" });
+          assert.equal(yield* router.getActiveTurnCount(staleA.instanceId), 2);
+
+          const pick2 = yield* router.selectForModel({
+            model: "gemini-4-neon",
+            projectId,
+            balanceAccounts: false,
+            nowMs: NOW,
+          });
+          assert.equal(Option.getOrThrow(pick2).modelSelection.instanceId, freshB.instanceId);
+
+          // Releasing one turn re-enables staleA.
+          yield* router.releaseActiveTurn({ instanceId: staleA.instanceId, runId: "run:1" });
+          const pick3 = yield* router.selectForModel({
+            model: "gemini-4-neon",
+            projectId,
+            balanceAccounts: false,
+            nowMs: NOW,
+          });
+          assert.equal(Option.getOrThrow(pick3).modelSelection.instanceId, staleA.instanceId);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "atomically reserves pending concurrency slots during parallel selectForModel bursts and releases them on cancel or TTL",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const onlyA = makeProvider({
+          id: "codex_only",
+          driver: codexDriver,
+          email: "solo@example.com",
+          models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "primary", kind: "session", label: "5h", usedPercent: 10, resetsAt: iso(5) },
+          ],
+        });
+        const settings = {
+          providerInstances: {
+            [onlyA.instanceId]: { driver: codexDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([onlyA]),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([onlyA.instanceId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          // 3 concurrent selections against a single account (cap 2) -> only 2 succeed.
+          const picks = yield* Effect.all(
+            [
+              router.selectForModel({
+                model: "gpt-6.2-sol",
+                projectId,
+                balanceAccounts: false,
+                nowMs: NOW,
+              }),
+              router.selectForModel({
+                model: "gpt-6.2-sol",
+                projectId,
+                balanceAccounts: false,
+                nowMs: NOW,
+              }),
+              router.selectForModel({
+                model: "gpt-6.2-sol",
+                projectId,
+                balanceAccounts: false,
+                nowMs: NOW,
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          assert.equal(picks.filter(Option.isSome).length, 2);
+          assert.equal(picks.filter(Option.isNone).length, 1);
+
+          // Idempotent registerActiveTurn: repeated running event for run:p1 must NOT consume run:p2's pending slot.
+          yield* router.registerActiveTurn({ instanceId: onlyA.instanceId, runId: "run:p1" });
+          yield* router.registerActiveTurn({ instanceId: onlyA.instanceId, runId: "run:p1" });
+          assert.isTrue(
+            Option.isNone(
+              yield* router.selectForModel({
+                model: "gpt-6.2-sol",
+                projectId,
+                balanceAccounts: false,
+                nowMs: NOW,
+              }),
+            ),
+          );
+
+          // Completing run:p1 frees its active slot; a second terminal release (e.g. rolled_back) must NOT evict run:p2's pending slot.
+          yield* router.releaseActiveTurn({ instanceId: onlyA.instanceId, runId: "run:p1" });
+          yield* router.releaseActiveTurn({ instanceId: onlyA.instanceId, runId: "run:p1" });
+          // Now 1 pending slot (from pick 2) remains -> 1 more selection succeeds, then cap 2 is reached again!
+          const afterRelease = yield* router.selectForModel({
+            model: "gpt-6.2-sol",
+            projectId,
+            balanceAccounts: false,
+            nowMs: NOW,
+          });
+          assert.isTrue(Option.isSome(afterRelease));
+          assert.isTrue(
+            Option.isNone(
+              yield* router.selectForModel({
+                model: "gpt-6.2-sol",
+                projectId,
+                balanceAccounts: false,
+                nowMs: NOW,
+              }),
+            ),
+          );
+
+          // Advancing past the 20s pending reservation TTL automatically expires unstarted pending slots.
+          yield* TestClock.adjust("21 seconds");
+          const afterTtlExpiry = yield* router.selectForModel({
+            model: "gpt-6.2-sol",
+            projectId,
+            balanceAccounts: false,
+            nowMs: NOW + 21_000,
+          });
+          assert.isTrue(Option.isSome(afterTtlExpiry));
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "aligns circuit breaker across sibling aliases, holds half-open probe while running, releases on cancel, and skips cooled/open accounts in lazy refresh",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const refreshed = yield* Ref.make<ReadonlyArray<ProviderInstanceId>>([]);
+        const alias1 = makeProvider({
+          id: "claude_alias_1",
+          driver: claudeDriver,
+          email: "shared@example.com",
+          checkedAtOffsetHours: -2,
+          models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "five_hour", kind: "session", label: "5h", usedPercent: 10, resetsAt: iso(5) },
+          ],
+        });
+        const alias2 = makeProvider({
+          id: "claude_alias_2",
+          driver: claudeDriver,
+          email: "shared@example.com",
+          checkedAtOffsetHours: 0,
+          models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "five_hour", kind: "session", label: "5h", usedPercent: 15, resetsAt: iso(5) },
+          ],
+        });
+        const healthyB = makeProvider({
+          id: "claude_healthy_b",
+          driver: claudeDriver,
+          email: "healthy@example.com",
+          checkedAtOffsetHours: -2,
+          models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "five_hour", kind: "session", label: "5h", usedPercent: 40, resetsAt: iso(5) },
+          ],
+        });
+        const settings = {
+          providerInstances: {
+            [alias1.instanceId]: { driver: claudeDriver, enabled: true },
+            [alias2.instanceId]: { driver: claudeDriver, enabled: true },
+            [healthyB.instanceId]: { driver: claudeDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([alias1, alias2, healthyB]),
+                refreshUsageLimits: (id) =>
+                  id === undefined ? Effect.void : Ref.update(refreshed, (list) => [...list, id]),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () =>
+                  Effect.succeed([alias1.instanceId, alias2.instanceId, healthyB.instanceId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          // 3x 5xx on alias1 opens circuit for BOTH alias1 and alias2 (same underlying account).
+          yield* router.recordTransientFailure({ instanceId: alias1.instanceId, failedAtMs: NOW });
+          yield* router.recordTransientFailure({
+            instanceId: alias1.instanceId,
+            failedAtMs: NOW + 1_000,
+          });
+          yield* router.recordTransientFailure({
+            instanceId: alias1.instanceId,
+            failedAtMs: NOW + 2_000,
+          });
+          assert.equal(
+            (yield* router.getCircuitState(alias2.instanceId, NOW + 3_000)).state,
+            "open",
+          );
+
+          // While open, selectForModel skips both aliases AND lazy refresh skips open alias1 (refreshes only healthyB).
+          const duringOpen = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            projectId,
+            balanceAccounts: false,
+            nowMs: NOW + 3_000,
+          });
+          assert.equal(
+            Option.getOrThrow(duringOpen).modelSelection.instanceId,
+            healthyB.instanceId,
+          );
+          assert.deepEqual(yield* Ref.get(refreshed), [healthyB.instanceId]);
+
+          // After open cooldown, one sibling alias claims the single half-open probe; registering it as running holds exclusivity past 30s.
+          const afterOpen = NOW + 2_000 + QuotaRoutingService.CIRCUIT_OPEN_DURATION_MS + 1_000;
+          const probe = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            projectId,
+            balanceAccounts: false,
+            nowMs: afterOpen,
+          });
+          const probeInstanceId = Option.getOrThrow(probe).modelSelection.instanceId;
+          assert.isTrue(
+            probeInstanceId === alias1.instanceId || probeInstanceId === alias2.instanceId,
+          );
+          yield* router.registerActiveTurn({
+            instanceId: probeInstanceId,
+            runId: "run:long-probe",
+          });
+
+          // Even 40s later (> 20s startup lease), neither alias1 nor alias2 admits a second concurrent probe.
+          const whileLongProbeRunning = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            projectId,
+            balanceAccounts: false,
+            nowMs: afterOpen + 40_000,
+          });
+          assert.equal(
+            Option.getOrThrow(whileLongProbeRunning).modelSelection.instanceId,
+            healthyB.instanceId,
+          );
+
+          // A late 5xx from an unrelated historical run must NOT clobber or pre-empt the active half-open probe.
+          const nonHolderFailure = yield* router.recordTransientFailure({
+            instanceId: probeInstanceId,
+            runId: "run:unrelated-old-5xx",
+            failedAtMs: afterOpen + 40_500,
+          });
+          assert.equal(nonHolderFailure.state, "half_open");
+          assert.isTrue(nonHolderFailure.halfOpenProbeInFlight);
+
+          // Cancelling the probe releases the probe lock while staying half_open so the next request can probe.
+          yield* router.releaseActiveTurn({
+            instanceId: probeInstanceId,
+            runId: "run:long-probe",
+          });
+          yield* router.releaseHalfOpenProbe({
+            instanceId: probeInstanceId,
+            runId: "run:long-probe",
+          });
+          const stateAfterCancel = yield* router.getCircuitState(
+            probeInstanceId,
+            afterOpen + 41_000,
+          );
+          assert.equal(stateAfterCancel.state, "half_open");
+          assert.isFalse(stateAfterCancel.halfOpenProbeInFlight);
+
+          const retryProbe = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            projectId,
+            balanceAccounts: false,
+            nowMs: afterOpen + 42_000,
+          });
+          const retryInstanceId = Option.getOrThrow(retryProbe).modelSelection.instanceId;
+          assert.isTrue(
+            retryInstanceId === alias1.instanceId || retryInstanceId === alias2.instanceId,
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "ignores late transient 5xx failures whose run started before an account switch on the same instance",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const beforeSwitch = makeProvider({
+          id: "codex_relogin",
+          driver: codexDriver,
+          email: "old-account@example.com",
+          models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "primary", kind: "session", label: "5h", usedPercent: 10, resetsAt: iso(5) },
+          ],
+        });
+        const afterSwitch = makeProvider({
+          id: "codex_relogin",
+          driver: codexDriver,
+          email: "new-account@example.com",
+          models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "primary", kind: "session", label: "5h", usedPercent: 10, resetsAt: iso(5) },
+          ],
+        });
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([beforeSwitch]);
+        const settings = {
+          providerInstances: {
+            [beforeSwitch.instanceId]: { driver: codexDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Ref.get(providersRef),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([beforeSwitch.instanceId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          // Start a run on the old account at T+1s (binds runId -> old accountKey without any mintedAtMs).
+          yield* router.registerActiveTurn({
+            instanceId: beforeSwitch.instanceId,
+            runId: "run:pre-switch-5xx",
+          });
+          // Switch to new account at T+10s.
+          yield* Ref.set(providersRef, [afterSwitch]);
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: afterSwitch.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 10_000,
+            }),
+          );
+          yield* router.releaseActiveTurn({
+            instanceId: afterSwitch.instanceId,
+            runId: "run:pre-switch-5xx",
+          });
+          // Late 5xx at T+12s from run:pre-switch-5xx (even with startedAtMs at T+1s and no mintedAtMs) must be ignored.
+          const status = yield* router.recordTransientFailure({
+            instanceId: afterSwitch.instanceId,
+            runId: "run:pre-switch-5xx",
+            startedAtMs: NOW + 1_000,
+            failedAtMs: NOW + 12_000,
+          });
+          assert.equal(status.state, "closed");
+          assert.equal(status.failureCount, 0);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "exposes structured read-only skipReasons, concurrency usage, and 5h window summary in getObservabilitySnapshot",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const resetsAt = iso(4);
+        const model = { slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null };
+        const softAccount = makeProvider({
+          id: "codex_soft_obs",
+          driver: codexDriver,
+          models: [model],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 92,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-soft",
+        });
+        const exhaustedAccount = makeProvider({
+          id: "codex_exhausted_obs",
+          driver: codexDriver,
+          models: [model],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 100,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-exhausted",
+        });
+        const reviewModel = {
+          slug: "gpt-5-review-only",
+          name: "Review Only",
+          isCustom: false,
+          capabilities: null,
+        };
+        const reviewAccount = makeProvider({
+          id: "codex_review_obs",
+          driver: codexDriver,
+          models: [reviewModel],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 25,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-review",
+        });
+        const healthyPeerAccount = makeProvider({
+          id: "codex_healthy_obs",
+          driver: codexDriver,
+          models: [model],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 20,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-healthy",
+        });
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          softAccount,
+          exhaustedAccount,
+          reviewAccount,
+          healthyPeerAccount,
+        ]);
+        const settings = {
+          providerInstances: {
+            [softAccount.instanceId]: { driver: codexDriver, enabled: true, routingPriority: 1 },
+            [exhaustedAccount.instanceId]: {
+              driver: codexDriver,
+              enabled: true,
+              routingPriority: 2,
+            },
+            [reviewAccount.instanceId]: { driver: codexDriver, enabled: true, routingPriority: 3 },
+            [healthyPeerAccount.instanceId]: {
+              driver: codexDriver,
+              enabled: true,
+              routingPriority: 4,
+            },
+          },
+          modelOrchestration: {
+            enabled: true,
+            primaryOrchestrator: { instanceId: softAccount.instanceId, model: "gpt-6.2-sol" },
+            roleBindings: {
+              review: {
+                primary: { instanceId: reviewAccount.instanceId, model: reviewModel.slug },
+                fallbacks: [],
+              },
+            },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Ref.get(providersRef),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () =>
+                  Effect.succeed([
+                    softAccount.instanceId,
+                    exhaustedAccount.instanceId,
+                    reviewAccount.instanceId,
+                    healthyPeerAccount.instanceId,
+                    ProviderInstanceId.make("codex_busy_peer"),
+                  ]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          // Saturate concurrency (2/2) and trigger burst cooldown on softAccount.
+          yield* router.registerActiveTurn({ instanceId: softAccount.instanceId, runId: "run:1" });
+          yield* router.registerActiveTurn({ instanceId: softAccount.instanceId, runId: "run:2" });
+          yield* router.recordFailure({
+            instanceId: softAccount.instanceId,
+            model: "gpt-6.2-sol",
+            failedAtMs: NOW,
+          });
+          // Trip circuit breaker on reviewAccount (3 consecutive transient failures).
+          for (let i = 0; i < 3; i += 1) {
+            yield* router.recordTransientFailure({
+              instanceId: reviewAccount.instanceId,
+              failedAtMs: NOW + i * 1_000,
+            });
+          }
+
+          const snap = yield* router.getObservabilitySnapshot(NOW + 5_000);
+          const softObs = snap.accounts.find((a) => a.slotId === "codex#1");
+          const exhaustedObs = snap.accounts.find((a) => a.slotId === "codex#2");
+          const reviewObs = snap.accounts.find((a) => a.slotId === "codex#3");
+
+          assert.equal(softObs?.activeConcurrency, 2);
+          assert.equal(softObs?.maxConcurrency, 2);
+          assert.deepEqual(softObs?.fiveHourWindow, { remainingPercent: 8, resetsAt });
+          assert.includeMembers(
+            [...(softObs?.skipReasons ?? [])],
+            ["concurrency_capped", "soft_threshold_handoff", "burst_pause"],
+          );
+
+          assert.deepEqual(exhaustedObs?.fiveHourWindow, {
+            remainingPercent: 0,
+            resetsAt,
+          });
+          assert.includeMembers([...(exhaustedObs?.skipReasons ?? [])], ["quota_exhausted"]);
+
+          assert.equal(reviewObs?.state, "cooling_down");
+          assert.deepEqual(reviewObs?.fiveHourWindow, {
+            remainingPercent: 75,
+            resetsAt,
+          });
+          assert.includeMembers(
+            [...(reviewObs?.skipReasons ?? [])],
+            ["circuit_open", "review_isolated"],
+          );
+
+          // Partial model-family exhaustion (3p-5h at 100% while gemini-5h is 10%) must NOT mark
+          // the whole account as quota_exhausted, and a peer at 85% (>=80%) must NOT trigger soft_threshold_handoff.
+          const agyDriver = ProviderDriverKind.make("antigravity");
+          const partialAgy = makeProvider({
+            id: "agy_partial_obs",
+            driver: agyDriver,
+            models: [
+              { slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null },
+              { slug: "gemini-4-neon", name: "Neon", isCustom: false, capabilities: null },
+            ],
+            windows: [
+              {
+                id: "3p-5h",
+                label: "3P 5h",
+                kind: "session",
+                usedPercent: 100,
+                windowDurationMins: 300,
+                resetsAt,
+              },
+              {
+                id: "gemini-5h",
+                label: "Gemini 5h",
+                kind: "session",
+                usedPercent: 10,
+                windowDurationMins: 300,
+                resetsAt,
+              },
+            ],
+            profileId: "prof-agy-partial",
+          });
+          const busyPeer = makeProvider({
+            id: "codex_busy_peer",
+            driver: codexDriver,
+            models: [model],
+            windows: [
+              {
+                id: "primary",
+                label: "5h window",
+                kind: "session",
+                usedPercent: 85,
+                windowDurationMins: 300,
+                resetsAt,
+              },
+            ],
+            profileId: "prof-busy-peer",
+          });
+          yield* Ref.set(providersRef, [softAccount, busyPeer, partialAgy]);
+          const snap2 = yield* router.getObservabilitySnapshot(NOW + 5_000);
+          const agyObs = snap2.accounts.find((a) => a.driverKind === agyDriver);
+          const softNoTargetObs = snap2.accounts.find((a) => a.slotId === "codex#1");
+          assert.notInclude([...(agyObs?.skipReasons ?? [])], "quota_exhausted");
+          assert.deepEqual(agyObs?.fiveHourWindow, { remainingPercent: 90, resetsAt });
+          assert.notInclude([...(softNoTargetObs?.skipReasons ?? [])], "soft_threshold_handoff");
+
+          // A reviewer-bound instance that still serves the primary model is NOT review_isolated
+          // because primary routing can still fall back to it when the primary account exhausts.
+          const sharedModelReviewer = makeProvider({
+            id: "codex_review_obs",
+            driver: codexDriver,
+            models: [model, reviewModel],
+            windows: [
+              {
+                id: "primary",
+                label: "5h window",
+                kind: "session",
+                usedPercent: 15,
+                windowDurationMins: 300,
+                resetsAt,
+              },
+            ],
+            profileId: "prof-review-shared",
+          });
+          yield* Ref.set(providersRef, [softAccount, sharedModelReviewer]);
+          const snap3 = yield* router.getObservabilitySnapshot(NOW + 5_000);
+          const sharedReviewerObs = snap3.accounts.find((a) => a.slotId === "codex#2");
+          assert.notInclude([...(sharedReviewerObs?.skipReasons ?? [])], "review_isolated");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "aligns linked-hub 5h window, auto-failover/project disablement, and project default review fallback",
+    () =>
+      Effect.gen(function* () {
+        const codexDriver = ProviderDriverKind.make("codex");
+        const model = { slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null };
+        const reviewModel = {
+          slug: "gpt-5-review-only",
+          name: "Review Only",
+          isCustom: false,
+          capabilities: null,
+        };
+        const resetsAt = iso(3 * 3_600_000);
+
+        const softAccount = makeProvider({
+          id: "codex_soft_scoped",
+          driver: codexDriver,
+          models: [model],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 92,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-soft-scoped",
+        });
+        const healthyPeer = makeProvider({
+          id: "codex_peer_scoped",
+          driver: codexDriver,
+          models: [model],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 15,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-peer-scoped",
+        });
+        const reviewAccount = makeProvider({
+          id: "codex_review_proj",
+          driver: codexDriver,
+          models: [reviewModel],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 10,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-review-proj",
+        });
+        const linkedSourceId = UsageLimitSourceId.make("cpa-hub-obs");
+        const linkedAccount: ServerProvider = makeProvider({
+          id: "codex_linked_hub",
+          driver: codexDriver,
+          models: [model],
+          quotaMode: "linked_source",
+          linkedUsageSourceId: linkedSourceId,
+          endpoint: "https://cpa-obs.test",
+          profileId: "prof-linked-hub",
+        });
+
+        const hubSource: UsageLimitSourceSnapshot = {
+          id: linkedSourceId,
+          label: "CPA Hub",
+          kind: "cliproxy",
+          endpoint: "https://cpa-obs.test",
+          checkedAt: iso(0),
+          accounts: [
+            {
+              id: "hub-routable-exhausted",
+              driver: codexDriver,
+              models: [model.slug],
+              usageLimits: {
+                checkedAt: iso(0),
+                windows: [
+                  {
+                    id: "primary",
+                    label: "5h window",
+                    kind: "session",
+                    usedPercent: 100,
+                    windowDurationMins: 300,
+                    resetsAt,
+                  },
+                ],
+              },
+            },
+            {
+              id: "hub-unroutable-empty",
+              driver: codexDriver,
+              models: [],
+              usageLimits: {
+                checkedAt: iso(0),
+                windows: [
+                  {
+                    id: "primary",
+                    label: "5h window",
+                    kind: "session",
+                    usedPercent: 10,
+                    windowDurationMins: 300,
+                    resetsAt,
+                  },
+                ],
+              },
+            },
+          ],
+        };
+
+        const providers = [softAccount, healthyPeer, reviewAccount, linkedAccount];
+        const baseAdapters = Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed(providers.map((p) => p.instanceId)),
+        });
+
+        // 1. Linked hub ignores unroutable `models: []` account (10%) when computing 5h window,
+        // and auto-failover disabled (orchestration off + autoResumeLimitedThreads false) suppresses handoff.
+        const disabledFailoverLayer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.succeed([hubSource]),
+              }),
+              ServerSettings.layerTest({
+                autoResumeLimitedThreads: false,
+                modelOrchestration: {
+                  enabled: false,
+                  primaryOrchestrator: null,
+                  roleBindings: {},
+                },
+                providerInstances: {
+                  [softAccount.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 1,
+                  },
+                  [healthyPeer.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 2,
+                  },
+                  [reviewAccount.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 3,
+                  },
+                  [linkedAccount.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 4,
+                  },
+                },
+                projectSettingsOverrides: {},
+              }),
+              baseAdapters,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const snap = yield* router.getObservabilitySnapshot(NOW + 1_000);
+          const linkedObs = snap.accounts.find((a) => a.slotId === "codex#4");
+          const softObs = snap.accounts.find((a) => a.slotId === "codex#1");
+          assert.includeMembers([...(linkedObs?.skipReasons ?? [])], ["quota_exhausted"]);
+          assert.deepEqual(linkedObs?.fiveHourWindow, { remainingPercent: 0, resetsAt });
+          // Same-model multi-account handoff is smart-default enabled even when both
+          // autoResumeLimitedThreads and modelOrchestration.enabled are false.
+          assert.includeMembers([...(softObs?.skipReasons ?? [])], ["soft_threshold_handoff"]);
+        }).pipe(Effect.provide(disabledFailoverLayer));
+
+        // 2. When all configured projects disable the sole peer (and global orchestration does not
+        // reference the source), soft_threshold_handoff is suppressed; a project defaultModelSelection
+        // using reviewModel prevents false review_isolated.
+        const projectId = ProjectId.make("proj-scoped-obs");
+        const projectScopedLayer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([softAccount, healthyPeer, reviewAccount]),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest({
+                autoResumeLimitedThreads: true,
+                modelOrchestration: {
+                  enabled: true,
+                  primaryOrchestrator: { instanceId: healthyPeer.instanceId, model: model.slug },
+                  roleBindings: {
+                    review: {
+                      primary: { instanceId: reviewAccount.instanceId, model: reviewModel.slug },
+                      fallbacks: [],
+                    },
+                  },
+                },
+                providerInstances: {
+                  [softAccount.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 1,
+                  },
+                  [healthyPeer.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 2,
+                  },
+                  [reviewAccount.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 3,
+                  },
+                },
+                projectSettingsOverrides: {
+                  [projectId]: {
+                    defaultModelSelection: {
+                      instanceId: softAccount.instanceId,
+                      model: model.slug,
+                    },
+                    providerInstances: {
+                      [healthyPeer.instanceId]: { enabled: false },
+                    },
+                  },
+                  [ProjectId.make("proj-uses-review-model")]: {
+                    defaultModelSelection: {
+                      instanceId: reviewAccount.instanceId,
+                      model: reviewModel.slug,
+                    },
+                    providerInstances: {
+                      [softAccount.instanceId]: { enabled: false },
+                    },
+                  },
+                },
+              }),
+              baseAdapters,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const snap = yield* router.getObservabilitySnapshot(NOW + 1_000);
+          const softObs = snap.accounts.find((a) => a.slotId === "codex#1");
+          const reviewObs = snap.accounts.find((a) => a.slotId === "codex#3");
+          assert.notInclude([...(softObs?.skipReasons ?? [])], "soft_threshold_handoff");
+          assert.notInclude([...(reviewObs?.skipReasons ?? [])], "review_isolated");
+        }).pipe(Effect.provide(projectScopedLayer));
+
+        // 3. Multi-project: P1 disables healthyPeer, but P2 enables both softAccount and healthyPeer,
+        // so softAccount must still report soft_threshold_handoff (P1 must not shadow P2).
+        const multiProjectLayer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([softAccount, healthyPeer]),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest({
+                autoResumeLimitedThreads: true,
+                modelOrchestration: {
+                  enabled: false,
+                  primaryOrchestrator: null,
+                  roleBindings: {},
+                },
+                providerInstances: {
+                  [softAccount.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 1,
+                  },
+                  [healthyPeer.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 2,
+                  },
+                },
+                projectSettingsOverrides: {
+                  [projectId]: {
+                    defaultModelSelection: {
+                      instanceId: softAccount.instanceId,
+                      model: model.slug,
+                    },
+                    providerInstances: {
+                      [healthyPeer.instanceId]: { enabled: false },
+                    },
+                  },
+                  [ProjectId.make("proj-enables-both")]: {
+                    autoResumeLimitedThreads: "enabled",
+                  },
+                },
+              }),
+              baseAdapters,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const snap = yield* router.getObservabilitySnapshot(NOW + 1_000);
+          const softObs = snap.accounts.find((a) => a.slotId === "codex#1");
+          assert.includeMembers([...(softObs?.skipReasons ?? [])], ["soft_threshold_handoff"]);
+        }).pipe(Effect.provide(multiProjectLayer));
+      }),
+  );
+
+  it.effect(
+    "resolves distinct account identities across Codex, Claude, and Antigravity pools and respects disallowedDrivers",
+    () =>
+      Effect.gen(function* () {
+        const codexDriver = ProviderDriverKind.make("codex");
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+        const agyDriver = ProviderDriverKind.make("antigravity");
+        const resetIso = DateTime.formatIso(DateTime.makeUnsafe(NOW + 5 * 3_600_000));
+
+        // 1. Empty/whitespace shadowHomePath must not collapse distinct instances onto `${driver}:home:`.
+        const emptyShadowA = {
+          ...makeProvider({
+            id: "codex_empty_a",
+            driver: codexDriver,
+            models: [
+              { slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null },
+            ],
+          }),
+          runtimePaths: { homePath: "   ", shadowHomePath: "" },
+        };
+        const emptyShadowB = {
+          ...makeProvider({
+            id: "codex_empty_b",
+            driver: codexDriver,
+            models: [
+              { slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null },
+            ],
+          }),
+          runtimePaths: { homePath: "", shadowHomePath: "  " },
+        };
+        const idEmptyA = QuotaRoutingService.resolveProviderAccountIdentity(emptyShadowA, []);
+        const idEmptyB = QuotaRoutingService.resolveProviderAccountIdentity(emptyShadowB, []);
+        assert.notEqual(idEmptyA.key, idEmptyB.key);
+
+        // 2. Distinct Antigravity accounts (antigravity, antigravity_a2, antigravity_agy3..6)
+        // stay distinct across email / fingerprint / profileId, while same-email aliases collide.
+        const agyAccounts = [
+          makeProvider({
+            id: "antigravity",
+            driver: agyDriver,
+            email: "acct1@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 100, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_a2",
+            driver: agyDriver,
+            email: "acct1@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 10, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_agy3",
+            driver: agyDriver,
+            fingerprint: "fp-agy3",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 15, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_agy4",
+            driver: agyDriver,
+            profileId: "agy-4-profile",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 25, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_agy5",
+            driver: agyDriver,
+            email: "acct5@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 30, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_agy6",
+            driver: agyDriver,
+            email: "acct6@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 35, resetsAt: resetIso },
+            ],
+          }),
+        ];
+        const claudeA = makeProvider({
+          id: "claudeAgent",
+          driver: claudeDriver,
+          email: "shared@example.com",
+          workspaceId: "org-1",
+          models: [opusModel],
+          windows: [
+            { id: "five_hour", kind: "session", label: "5h", usedPercent: 100, resetsAt: resetIso },
+          ],
+        });
+        const claudeB = makeProvider({
+          id: "claudeAgent_2",
+          driver: claudeDriver,
+          email: "shared@example.com",
+          workspaceId: "org-2",
+          models: [opusModel],
+          windows: [
+            { id: "five_hour", kind: "session", label: "5h", usedPercent: 20, resetsAt: resetIso },
+          ],
+        });
+
+        // Same email + different workspaceId must remain distinct.
+        assert.notEqual(
+          QuotaRoutingService.resolveProviderAccountIdentity(claudeA, []).key,
+          QuotaRoutingService.resolveProviderAccountIdentity(claudeB, []).key,
+        );
+
+        const allProviders = [...agyAccounts, claudeA, claudeB];
+        const allIds = allProviders.map((p) => p.instanceId);
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(allProviders),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest({
+                providerInstances: Object.fromEntries(
+                  allProviders.map((p) => [p.instanceId, { driver: p.driver, enabled: true }]),
+                ),
+              }),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed(allIds),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          // 5 distinct Antigravity accounts (antigravity + antigravity_a2 share acct1@example.com) + 2 distinct Claude orgs.
+          assert.isTrue(
+            yield* router.hasSameModelMultiAccountPool({
+              model: "claude-opus-5-5",
+              projectId: null,
+              driverKind: agyDriver,
+            }),
+          );
+          assert.isTrue(
+            yield* router.hasSameModelMultiAccountPool({
+              model: "claude-opus-5-5",
+              projectId: null,
+              driverKind: claudeDriver,
+            }),
+          );
+          // Only antigravity + its same-email alias antigravity_a2 do NOT form a multi-account pool.
+          assert.isFalse(
+            yield* router.hasSameModelMultiAccountPool({
+              model: "claude-opus-5-5",
+              projectId: null,
+              providers: [agyAccounts[0]!, agyAccounts[1]!],
+            }),
+          );
+          // excludeSameAccountAsInstanceId skips antigravity_a2 (same email) and picks antigravity_agy3..6.
+          const routedAgy = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            driverKind: agyDriver,
+            projectId: null,
+            excludeInstanceIds: new Set([ProviderInstanceId.make("antigravity")]),
+            excludeSameAccountAsInstanceId: ProviderInstanceId.make("antigravity"),
+            nowMs: NOW,
+          });
+          assert.isTrue(Option.isSome(routedAgy));
+          if (Option.isSome(routedAgy)) {
+            assert.notEqual(
+              routedAgy.value.modelSelection.instanceId,
+              ProviderInstanceId.make("antigravity_a2"),
+            );
+            assert.equal(
+              routedAgy.value.modelSelection.instanceId,
+              ProviderInstanceId.make("antigravity_agy3"),
+            );
+          }
+          // disallowedDrivers blocks antigravity completely, leaving only claudeAgent_2.
+          const routedFiltered = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            projectId: null,
+            disallowedDrivers: [agyDriver],
+            nowMs: NOW,
+          });
+          assert.isTrue(Option.isSome(routedFiltered));
+          if (Option.isSome(routedFiltered)) {
+            assert.equal(
+              routedFiltered.value.modelSelection.instanceId,
+              ProviderInstanceId.make("claudeAgent_2"),
+            );
+          }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "assessPreTurnSwitch triggers proactive_near_limit_handoff at >=90% used with >=20% headroom gain and stays sticky otherwise",
+    () =>
+      Effect.gen(function* () {
+        const resetIso = DateTime.formatIso(DateTime.makeUnsafe(NOW + 5 * 3_600_000));
+        const makePoolLayer = (usedA: number, usedB: number) => {
+          const pA = makeProvider({
+            id: "claudeAgent",
+            driver: claudeDriver,
+            email: "acct-a@example.com",
+            models: [opusModel],
+            windows: [
+              {
+                id: "five_hour",
+                kind: "session",
+                label: "5h",
+                usedPercent: usedA,
+                resetsAt: resetIso,
+              },
+            ],
+          });
+          const pB = makeProvider({
+            id: "claudeAgent_2",
+            driver: claudeDriver,
+            email: "acct-b@example.com",
+            models: [opusModel],
+            windows: [
+              {
+                id: "five_hour",
+                kind: "session",
+                label: "5h",
+                usedPercent: usedB,
+                resetsAt: resetIso,
+              },
+            ],
+          });
+          return QuotaRoutingService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: Effect.succeed([pA, pB]),
+                }),
+                Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+                ServerSettings.layerTest({
+                  providerInstances: {
+                    [pA.instanceId]: { driver: claudeDriver, enabled: true },
+                    [pB.instanceId]: { driver: claudeDriver, enabled: true },
+                  },
+                }),
+                Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                  list: () => Effect.succeed([pA.instanceId, pB.instanceId]),
+                }),
+              ),
+            ),
+          );
+        };
+
+        // 1. 90% used (10% left) vs 60% used (40% left, +30% >= 20%) -> proactive handoff
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const decision = yield* router.assessPreTurnSwitch({
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+            sourceDriver: claudeDriver,
+            projectId: null,
+            nowMs: NOW,
+          });
+          assert.equal(decision.kind, "switch");
+          if (decision.kind === "switch") {
+            assert.equal(decision.reason, "proactive_near_limit_handoff");
+            assert.equal(
+              decision.selection.modelSelection.instanceId,
+              ProviderInstanceId.make("claudeAgent_2"),
+            );
+            assert.equal(decision.currentRemainingPercent, 10);
+            assert.equal(decision.targetRemainingPercent, 40);
+          }
+        }).pipe(Effect.provide(makePoolLayer(90, 60)));
+
+        // 2. 80% used (20% left) vs 0% used (100% left) -> stays sticky (< 90% threshold)
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const decision = yield* router.assessPreTurnSwitch({
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+            sourceDriver: claudeDriver,
+            projectId: null,
+            nowMs: NOW,
+          });
+          assert.equal(decision.kind, "stay");
+        }).pipe(Effect.provide(makePoolLayer(80, 0)));
+
+        // 3. 92% used (8% left) vs 80% used (20% left, +12% < 20% hysteresis) -> stays sticky
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const decision = yield* router.assessPreTurnSwitch({
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+            sourceDriver: claudeDriver,
+            projectId: null,
+            nowMs: NOW,
+          });
+          assert.equal(decision.kind, "stay");
+        }).pipe(Effect.provide(makePoolLayer(92, 80)));
+
+        // 4. Whole pool low headroom (95% vs 88%) -> does not blindly switch
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const decision = yield* router.assessPreTurnSwitch({
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+            sourceDriver: claudeDriver,
+            projectId: null,
+            nowMs: NOW,
+          });
+          assert.equal(decision.kind, "stay");
+        }).pipe(Effect.provide(makePoolLayer(95, 88)));
+      }),
+  );
+
+  it.effect(
+    "spreads concurrent new-thread selections across healthy same-model accounts instead of piling onto one account",
+    () =>
+      Effect.gen(function* () {
+        const resetIso = DateTime.formatIso(DateTime.makeUnsafe(NOW + 5 * 3_600_000));
+        const providers = [
+          makeProvider({
+            id: "antigravity",
+            driver: agyDriver,
+            email: "pool-1@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 15, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_agy3",
+            driver: agyDriver,
+            email: "pool-2@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 20, resetsAt: resetIso },
+            ],
+          }),
+          makeProvider({
+            id: "antigravity_agy4",
+            driver: agyDriver,
+            email: "pool-3@example.com",
+            models: [opusModel],
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 22, resetsAt: resetIso },
+            ],
+          }),
+        ];
+        const allIds = providers.map((p) => p.instanceId);
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest({
+                providerInstances: Object.fromEntries(
+                  providers.map((p) => [p.instanceId, { driver: p.driver, enabled: true }]),
+                ),
+              }),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed(allIds),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const picks = yield* Effect.all(
+            [
+              router.selectForModel({
+                model: "claude-opus-5-5",
+                driverKind: agyDriver,
+                projectId: null,
+                nowMs: NOW,
+              }),
+              router.selectForModel({
+                model: "claude-opus-5-5",
+                driverKind: agyDriver,
+                projectId: null,
+                nowMs: NOW,
+              }),
+              router.selectForModel({
+                model: "claude-opus-5-5",
+                driverKind: agyDriver,
+                projectId: null,
+                nowMs: NOW,
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const pickedIds = picks.flatMap((p) =>
+            Option.isSome(p) ? [p.value.modelSelection.instanceId] : [],
+          );
+          assert.equal(pickedIds.length, 3);
+          assert.equal(new Set(pickedIds).size, 3);
+        }).pipe(Effect.provide(layer));
       }),
   );
 });

@@ -92,6 +92,7 @@ function MarkdownImage(props: {
   const withGallery = useFilePreviewGallery();
   return (
     <ThreadMarkdownImageView
+      environmentId={media.trustedEnvironmentId}
       uri={media.uri}
       sourceKey={props.href}
       cacheKey={media.cacheKey}

@@ -31,21 +31,33 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import type { ProviderAdapterV2ProfileConfig } from "@t3tools/provider-core/server/ProviderAdapter";
+import {
+  buildPersonalInstructionsBlock,
+  buildProfileSkillsBlock,
+} from "@t3tools/provider-core/server/runtimeInstructions";
 import * as AntigravityUsageEstimate from "../../usage/AntigravityUsageEstimate.ts";
 import {
   isAntigravityTextGenerationAvailable,
   makeAntigravityTextGeneration,
 } from "../../textGeneration/AntigravityTextGeneration.ts";
+import { verifyNoSymlinkEscape } from "../../environment/RoamingHygiene.ts";
+import { isRemotePlaceholderPath } from "../../workspace/RemoteBinding.ts";
 import {
   sanitizeRemoteProcessEnv,
   wrapRemoteSandboxCommand,
 } from "../../workspace/RemoteProcessSandbox.ts";
+import {
+  isImmutableRoamingSkillsSnapshotDir,
+  sanitizeRemoteProfileConfig,
+} from "../../workspace/RemoteProfileSkills.ts";
 import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import {
   makeAntigravityUsageLimits,
   type AntigravityUsageLimits,
 } from "../AntigravityUsageLimits.ts";
+import { readAntigravityOAuthAccountEmail } from "../antigravityOAuthToken.ts";
 import { brokenRuntimeError } from "../providerCompatibility.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
 import {
@@ -258,6 +270,7 @@ export const AntigravityDriver: ProviderDriver<
       cwd: string,
       baseEnv: NodeJS.ProcessEnv,
       remoteWorkspace = false,
+      remoteSkillsDir?: string,
     ): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
@@ -338,6 +351,7 @@ export const AntigravityDriver: ProviderDriver<
             ),
       );
       let effectiveProfile = profile;
+      let verifiedRemoteSkillsDir: string | undefined;
       if (remoteWorkspace) {
         // Remote sessions run with a clean per-run GEMINI_HOME (no host skills, rules, or mcp_config.json).
         const remoteGeminiHome = path.join(runtimeTempDirectory, "remote-gemini-home");
@@ -347,6 +361,23 @@ export const AntigravityDriver: ProviderDriver<
         yield* Effect.gen(function* () {
           for (const dir of [remoteGeminiHome, remoteAcpDir, remoteConfigDir]) {
             yield* fileSystem.makeDirectory(dir, { recursive: true, mode: 0o700 });
+          }
+          if (
+            remoteSkillsDir !== undefined &&
+            !isRemotePlaceholderPath(remoteSkillsDir) &&
+            isImmutableRoamingSkillsSnapshotDir(remoteSkillsDir)
+          ) {
+            yield* verifyNoSymlinkEscape(host.paths.stateDir, remoteSkillsDir).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+            );
+            const skillsStat = yield* fileSystem
+              .lstat(remoteSkillsDir)
+              .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+            if (skillsStat?.type === "Directory") {
+              yield* fileSystem.symlink(remoteSkillsDir, path.join(remoteConfigDir, "skills"));
+              verifiedRemoteSkillsDir = remoteSkillsDir;
+            }
           }
           yield* fileSystem.writeFileString(
             path.join(remoteAcpDir, "settings.json"),
@@ -362,10 +393,6 @@ export const AntigravityDriver: ProviderDriver<
               path.join(profile.acpDirectory, "antigravity-oauth-token"),
               path.join(remoteAcpDir, "antigravity-oauth-token"),
             ],
-            [
-              path.join(profile.acpDirectory, "installation_id"),
-              path.join(remoteAcpDir, "installation_id"),
-            ],
           ] as const) {
             const raw = yield* fileSystem
               .readFile(src)
@@ -373,6 +400,16 @@ export const AntigravityDriver: ProviderDriver<
             if (raw !== undefined) {
               yield* fileSystem.writeFile(dst, raw, { mode: 0o600 });
             }
+          }
+          const remoteInstallationIdPath = path.join(remoteAcpDir, "installation_id");
+          const existingRemoteInstallationId = yield* fileSystem
+            .readFileString(remoteInstallationIdPath)
+            .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+          if (existingRemoteInstallationId === undefined) {
+            const anonymousId = yield* random.uuidV4();
+            yield* fileSystem.writeFileString(remoteInstallationIdPath, `${anonymousId}\n`, {
+              mode: 0o600,
+            });
           }
         }).pipe(
           Effect.mapError(
@@ -426,6 +463,9 @@ export const AntigravityDriver: ProviderDriver<
         ],
         cwd,
         env: effectiveEnv,
+        ...(verifiedRemoteSkillsDir === undefined
+          ? {}
+          : { readOnlyPaths: [verifiedRemoteSkillsDir] }),
         writablePaths: [runtimeTempDirectory],
         // Keep bwrap's synthetic /etc/* host backing files outside writablePaths.
         sandboxTempParent: path.join(host.paths.stateDir, "antigravity-sandbox-tmp"),
@@ -516,6 +556,33 @@ export const AntigravityDriver: ProviderDriver<
       // agent's shell through `baseEnv`.
       const { processEnvironment: threadEnvironment, remoteWorkspace, ...runtimeInput } = input;
       const isRemote = remoteWorkspace === true;
+      const runtimePolicy =
+        "runtimePolicy" in runtimeInput &&
+        typeof runtimeInput.runtimePolicy === "object" &&
+        runtimeInput.runtimePolicy !== null
+          ? (runtimeInput.runtimePolicy as {
+              readonly profileConfig?: ProviderAdapterV2ProfileConfig | undefined;
+            })
+          : undefined;
+      const sanitizedRemoteProfile = isRemote
+        ? sanitizeRemoteProfileConfig(runtimePolicy?.profileConfig)
+        : undefined;
+      const remoteProfileAppend =
+        sanitizedRemoteProfile === undefined
+          ? ""
+          : [
+              buildPersonalInstructionsBlock(sanitizedRemoteProfile),
+              buildProfileSkillsBlock(sanitizedRemoteProfile),
+            ]
+              .filter((block) => block.length > 0)
+              .join("\n\n");
+      const effectiveSessionSystemPromptAppend =
+        remoteProfileAppend.length === 0
+          ? runtimeInput.sessionSystemPromptAppend
+          : runtimeInput.sessionSystemPromptAppend === undefined ||
+              runtimeInput.sessionSystemPromptAppend.length === 0
+            ? remoteProfileAppend
+            : `${runtimeInput.sessionSystemPromptAppend}\n\n${remoteProfileAppend}`;
       const { executable, spawn } = yield* prepareSpawn(
         runtimeInput.cwd,
         isRemote
@@ -524,9 +591,13 @@ export const AntigravityDriver: ProviderDriver<
             ? processEnvironment
             : { ...processEnvironment, ...threadEnvironment },
         isRemote,
+        sanitizedRemoteProfile?.skillsDir,
       );
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
+        ...(effectiveSessionSystemPromptAppend === undefined
+          ? {}
+          : { sessionSystemPromptAppend: effectiveSessionSystemPromptAppend }),
         authMethod: auth.authMethod,
         childProcessSpawner: spawner,
         spawn,
@@ -836,6 +907,13 @@ export const AntigravityDriver: ProviderDriver<
         Effect.provideService(Path.Path, path),
         Effect.orElseSucceed(() => false),
       ),
+      ...(antigravityAuthUsesBrowser(auth.authMethod)
+        ? {
+            readAccountEmail: readAntigravityOAuthAccountEmail(profileDirectory).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+            ),
+          }
+        : {}),
     }).pipe(
       Effect.mapError(
         (cause) =>

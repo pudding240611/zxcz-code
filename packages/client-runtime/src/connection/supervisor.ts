@@ -143,6 +143,7 @@ type AttemptOutcome =
       readonly established: boolean;
       readonly stable: boolean;
       readonly failure: TracedAttemptFailure;
+      readonly retryAfterMs?: number;
     };
 
 type EstablishmentEvent =
@@ -739,7 +740,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       yield* Ref.set(preferredRouteId, Option.some(next.routeId));
       return "reset" as const;
     }
-    // Only a session over T3 Connect holds the old account's credential.
+    // Only a session over zxcz Connect holds the old account's credential.
     if (next._tag === "Wakeup" && next.reason === "credentials-changed" && isRelayLease(lease)) {
       yield* logManagedRelayAccountChange;
       return "end" as const;
@@ -1164,27 +1165,50 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       refusedRouteIds,
     });
 
-    const connectedExit = yield* Effect.raceFirst(
+    const connectedExit = yield* Effect.raceAllFirst([
       connectedLease.session.closed.pipe(
         Effect.mapError((error): TracedAttemptFailure => ({
           error,
           attemptSpan: active.attemptSpan,
         })),
+        Effect.map(
+          (never): { readonly _tag: "Interrupted"; readonly resetRetry: boolean } => never,
+        ),
+      ),
+      (connectedLease.session.draining ?? Effect.never).pipe(
+        Effect.map((frame) => ({ _tag: "Draining" as const, frame })),
       ),
       monitorConnectedLease(connectedLease).pipe(
+        Effect.map((resetRetry) => ({ _tag: "Interrupted" as const, resetRetry })),
         Effect.mapError((error): TracedAttemptFailure => ({
           error,
           attemptSpan: active.attemptSpan,
         })),
       ),
-    ).pipe(Effect.exit);
+    ]).pipe(Effect.exit);
     const connectedForMs = (yield* Clock.currentTimeMillis) - connectedAt;
     if (Exit.isSuccess(connectedExit)) {
+      if (connectedExit.value._tag === "Draining") {
+        const { frame } = connectedExit.value;
+        return {
+          _tag: "Failure",
+          established: true,
+          stable: connectedForMs >= BACKOFF_RESET_AFTER_MS,
+          ...(frame.retryAfterMs === undefined ? {} : { retryAfterMs: frame.retryAfterMs }),
+          failure: {
+            error: new ConnectionTransientError({
+              reason: "remote-unavailable",
+              ...translatableDetail(msg("{host} disconnected.", { host: target.label })),
+            }),
+            attemptSpan: active.attemptSpan,
+          },
+        } satisfies AttemptOutcome;
+      }
       return {
         _tag: "Interrupted",
         established: true,
         stable: connectedForMs >= BACKOFF_RESET_AFTER_MS,
-        resetRetry: connectedExit.value,
+        resetRetry: connectedExit.value.resetRetry,
       } satisfies AttemptOutcome;
     }
     yield* logUnexpectedFailure("attempt", connectedExit.cause);
@@ -1382,7 +1406,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       const awaitingApproval =
         error.reason === "approval-pending" && approvalWaits <= APPROVAL_PENDING_FAST_RETRIES;
       if (!awaitingApproval) backoffFailures += 1;
-      const delayMs = awaitingApproval
+      const normalDelayMs = awaitingApproval
         ? APPROVAL_PENDING_RETRY_DELAY_MS
         : firstLoss
           ? Math.round(SESSION_LOSS_RETRY_DELAY_MS * (0.5 + (yield* Random.next) / 2))
@@ -1392,6 +1416,20 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                 retryDelayMs(backoffFailures - 1, yield* Random.next),
               )
             : retryDelayMs(backoffFailures - 1, yield* Random.next);
+      // Treat server.draining retryAfterMs only as a floor, and spread positive random
+      // jitter across remaining headroom below RETRY_MAX_DELAY_MS so clients do not clump at the cap.
+      const clampedRetryFloor =
+        outcome.retryAfterMs !== undefined && Number.isFinite(outcome.retryAfterMs)
+          ? Math.min(RETRY_MAX_DELAY_MS, Math.max(0, Math.round(outcome.retryAfterMs)))
+          : undefined;
+      let delayMs = normalDelayMs;
+      if (clampedRetryFloor !== undefined && clampedRetryFloor > normalDelayMs) {
+        const availableSpan = Math.min(
+          clampedRetryFloor * 0.5,
+          RETRY_MAX_DELAY_MS - clampedRetryFloor,
+        );
+        delayMs = Math.round(clampedRetryFloor + (yield* Random.next) * availableSpan);
+      }
       pendingRetry = Option.map(attemptSpan, (previousAttempt) => ({
         previousAttempt,
         failureCount,
