@@ -14,7 +14,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { HttpClient } from "effect/http";
+import { HttpClient, HttpClientRequest } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import {
@@ -54,7 +54,8 @@ export const BACKEND_QUIT_STOP_TIMEOUT = Duration.sum(
   Duration.seconds(2),
 );
 const DEFAULT_BACKEND_OUTPUT_DRAIN_TIMEOUT = Duration.seconds(5);
-const BACKEND_READINESS_PATH = "/.well-known/t3/environment";
+const BACKEND_READINESS_PATH = "/.well-known/zxcz/environment";
+const LEGACY_BACKEND_READINESS_PATH = "/.well-known/t3/environment";
 // Three restarts without readiness is about 2 s of backoff: past a blip, early enough to help.
 const STARTUP_FAILURE_RESTART_ATTEMPTS = 3;
 const STARTUP_FAILURE_OUTPUT_CHARS = 4_000;
@@ -387,13 +388,32 @@ const waitForHttpReady = (
   );
 };
 
+const withLegacyReadinessFallback = (client: HttpClient.HttpClient): HttpClient.HttpClient =>
+  HttpClient.makeWith(
+    (requestEffect: Effect.Effect<HttpClientRequest.HttpClientRequest>) =>
+      Effect.flatMap(requestEffect, (request) =>
+        Effect.flatMap(client.execute(request), (response) => {
+          const mediaType =
+            response.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+          const shouldFallback =
+            response.status === 404 || (response.status === 200 && mediaType === "text/html");
+          if (!shouldFallback) {
+            return Effect.succeed(response);
+          }
+          const legacyUrl = new URL(LEGACY_BACKEND_READINESS_PATH, request.url).toString();
+          return client.execute(HttpClientRequest.setUrl(request, legacyUrl));
+        }),
+      ),
+    (request) => Effect.succeed(request),
+  );
+
 const pollHttpReady = Effect.fnUntraced(function* (
   options: HttpReadinessOptions,
 ): Effect.fn.Return<void, BackendReadinessTimeoutError, HttpClient.HttpClient> {
   const probe = options.readinessProbe === undefined ? undefined : yield* options.readinessProbe;
   const path = probe?.path ?? BACKEND_READINESS_PATH;
   const readinessUrl = new URL(path, options.httpBaseUrl);
-  return yield* waitForHttpReadyShared({
+  const wait = waitForHttpReadyShared({
     baseUrl: options.httpBaseUrl.href,
     path,
     ...(probe === undefined ? {} : { accept: probe.accept }),
@@ -411,6 +431,13 @@ const pollHttpReady = Effect.fnUntraced(function* (
         cause,
       }),
   });
+  if (probe !== undefined) {
+    return yield* wait;
+  }
+  const client = yield* HttpClient.HttpClient;
+  return yield* wait.pipe(
+    Effect.provideService(HttpClient.HttpClient, withLegacyReadinessFallback(client)),
+  );
 });
 
 function drainBackendOutput(

@@ -8,11 +8,11 @@ import {
   buildTailscaleHttpsBaseUrl,
   isTailscaleIpv4Address,
   parseTailscaleStatus,
-  probeTailscaleHttpsEndpoint,
   readTailscaleStatus,
   type TailscaleStatus,
 } from "@t3tools/tailscale";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -76,12 +76,62 @@ function resolveTailscaleIpAdvertisedEndpoints(input: {
   return endpoints;
 }
 
+const ZXCZ_ENVIRONMENT_DESCRIPTOR_PATH = "/.well-known/zxcz/environment";
+const LEGACY_T3_ENVIRONMENT_DESCRIPTOR_PATH = "/.well-known/t3/environment";
+const LOCAL_DESCRIPTOR_TIMEOUT_MS = 5_000;
+const TAILSCALE_HTTPS_PROBE_TIMEOUT_MS = 2_500;
+
+class FallbackableDescriptorError extends Schema.TaggedError<FallbackableDescriptorError>()(
+  "FallbackableDescriptorError",
+  {},
+) {}
+class NonFallbackableDescriptorError extends Schema.TaggedError<NonFallbackableDescriptorError>()(
+  "NonFallbackableDescriptorError",
+  {},
+) {}
+
+function isHtmlMediaType(contentTypeHeader: string | undefined): boolean {
+  const mediaType = contentTypeHeader?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  return mediaType === "text/html";
+}
+
+const fetchDescriptorAt = Effect.fn("tailscaleEndpointProvider.fetchDescriptorAt")(function* (
+  url: URL,
+) {
+  const response = yield* HttpClient.get(url);
+  if (response.status === 404) {
+    return yield* new FallbackableDescriptorError();
+  }
+  if (response.status !== 200) {
+    return yield* new NonFallbackableDescriptorError();
+  }
+  if (isHtmlMediaType(response.headers["content-type"])) {
+    return yield* new FallbackableDescriptorError();
+  }
+  return yield* HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)(response).pipe(
+    Effect.mapError(() => new NonFallbackableDescriptorError()),
+  );
+});
+
+const fetchDescriptorWithFallback = (baseUrl: string, timeoutMs: number) =>
+  fetchDescriptorAt(new URL(ZXCZ_ENVIRONMENT_DESCRIPTOR_PATH, baseUrl)).pipe(
+    Effect.catchTags({
+      FallbackableDescriptorError: () =>
+        fetchDescriptorAt(new URL(LEGACY_T3_ENVIRONMENT_DESCRIPTOR_PATH, baseUrl)),
+    }),
+    Effect.timeout(timeoutMs),
+  );
+
+const probeTailscaleHttpsDescriptor = (baseUrl: string, expectedEnvironmentId: string) =>
+  fetchDescriptorWithFallback(baseUrl, TAILSCALE_HTTPS_PROBE_TIMEOUT_MS).pipe(
+    Effect.map(({ environmentId }) => environmentId === expectedEnvironmentId),
+    Effect.orElseSucceed(() => false),
+  );
+
 // The backend may run elsewhere (WSL), so ask it for its id instead of reading the state dir.
 const probeServesThisBackend = (localHttpUrl: string) => (baseUrl: string) =>
-  HttpClient.get(new URL("/.well-known/t3/environment", localHttpUrl)).pipe(
-    Effect.flatMap(HttpClientResponse.filterStatusOk),
-    Effect.flatMap(HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)),
-    Effect.flatMap(({ environmentId }) => probeTailscaleHttpsEndpoint({ baseUrl, environmentId })),
+  fetchDescriptorWithFallback(localHttpUrl, LOCAL_DESCRIPTOR_TIMEOUT_MS).pipe(
+    Effect.flatMap(({ environmentId }) => probeTailscaleHttpsDescriptor(baseUrl, environmentId)),
     Effect.orElseSucceed(() => false),
   );
 
