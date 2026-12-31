@@ -48,23 +48,169 @@ const sameWindowsPath = (left: string, right: string) =>
 const WINDOWS_USER_PATH_SCRIPT = `
 $ErrorActionPreference = 'Stop'
 if ($env:ZXCZ_SET -eq '1') {
-  $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
-  $hasPath = $key.GetValueNames() -contains 'Path'
-  $currentRaw = if ($hasPath) { [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
-  $currentKind = if ($hasPath -and $key.GetValueKind('Path') -eq 'String') { 'String' } else { 'ExpandString' }
-  if ($env:ZXCZ_EXPECT_CHECK -eq '1') {
-    if ($currentRaw -ne [string]$env:ZXCZ_EXPECT_RAW -or $currentKind -ne [string]$env:ZXCZ_EXPECT_KIND) {
-      exit 42
+  Add-Type -Namespace Zxcz -Name Env -MemberDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32;
+
+public static class Env {
+  private static readonly IntPtr HKEY_CURRENT_USER = new IntPtr(unchecked((int)0x80000001));
+  private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+  private const uint KEY_QUERY_VALUE = 0x0001;
+  private const uint KEY_SET_VALUE = 0x0002;
+  private const uint REG_SZ = 1;
+  private const uint REG_EXPAND_SZ = 2;
+  private const int ERROR_FILE_NOT_FOUND = 2;
+  private const int ERROR_NOT_SUPPORTED = 50;
+  private const int ERROR_CALL_NOT_IMPLEMENTED = 120;
+
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+
+  [DllImport("ktmw32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern IntPtr CreateTransaction(IntPtr lpTransactionAttributes, IntPtr UOW, uint CreateOptions, uint IsolationLevel, uint IsolationFlags, uint Timeout, string Description);
+
+  [DllImport("ktmw32.dll", SetLastError = true)]
+  [return: MarshalAs(UnmanagedType.Bool)]
+  private static extern bool CommitTransaction(IntPtr TransactionHandle);
+
+  [DllImport("ktmw32.dll", SetLastError = true)]
+  [return: MarshalAs(UnmanagedType.Bool)]
+  private static extern bool RollbackTransaction(IntPtr TransactionHandle);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  [return: MarshalAs(UnmanagedType.Bool)]
+  private static extern bool CloseHandle(IntPtr hObject);
+
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+  private static extern int RegCreateKeyTransactedW(IntPtr hKey, string lpSubKey, uint Reserved, string lpClass, uint dwOptions, uint samDesired, IntPtr lpSecurityAttributes, out IntPtr phkResult, out uint lpdwDisposition, IntPtr hTransaction, IntPtr pExtendedParemeter);
+
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+  private static extern int RegQueryValueExW(IntPtr hKey, string lpValueName, IntPtr lpReserved, out uint lpType, byte[] lpData, ref uint lpcbData);
+
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+  private static extern int RegSetValueExW(IntPtr hKey, string lpValueName, uint Reserved, uint dwType, byte[] lpData, uint cbData);
+
+  [DllImport("advapi32.dll")]
+  private static extern int RegCloseKey(IntPtr hKey);
+
+  private static bool IsTxConflict(int code) {
+    return code >= 6800 && code <= 6850;
+  }
+
+  private static int FallbackMutexCas(string nextPath, string writeKind, bool expectCheck, string expectRaw, string expectKind) {
+    using (var mutex = new Mutex(false, @"Local\ZxczDesktopCliUserPath")) {
+      bool acquired = false;
+      try {
+        try {
+          acquired = mutex.WaitOne(5000);
+        } catch (AbandonedMutexException) {
+          acquired = true;
+        }
+        if (!acquired) return 42;
+        using (var key = Registry.CurrentUser.CreateSubKey("Environment")) {
+          if (key == null) return 1;
+          bool hasPath = Array.IndexOf(key.GetValueNames(), "Path") >= 0;
+          string currentRaw = hasPath ? Convert.ToString(key.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames)) ?? "" : "";
+          string currentKind = !hasPath ? "Missing" : (key.GetValueKind("Path") == RegistryValueKind.String ? "String" : "ExpandString");
+          if (expectCheck) {
+            if (!string.Equals(currentKind, expectKind, StringComparison.Ordinal) || !string.Equals(currentRaw, expectRaw, StringComparison.Ordinal)) {
+              return 42;
+            }
+          }
+          var kind = string.Equals(writeKind, "String", StringComparison.Ordinal) ? RegistryValueKind.String : RegistryValueKind.ExpandString;
+          key.SetValue("Path", nextPath, kind);
+          return 0;
+        }
+      } finally {
+        if (acquired) mutex.ReleaseMutex();
+      }
     }
   }
-  $kindName = if ($env:ZXCZ_EXPECT_CHECK -eq '1') { [string]$env:ZXCZ_EXPECT_KIND } else { $currentKind }
-  $kind = if ($kindName -eq 'String') { [Microsoft.Win32.RegistryValueKind]::String } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
-  $key.SetValue('Path', $env:ZXCZ_PATH, $kind)
-  Add-Type -Namespace Zxcz -Name Env -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);'
+
+  public static int SetUserPathTransacted(string nextPath, string writeKind, bool expectCheck, string expectRaw, string expectKind) {
+    IntPtr hTx = CreateTransaction(IntPtr.Zero, IntPtr.Zero, 0, 0, 0, 5000, "zxcz-user-path");
+    if (hTx == IntPtr.Zero || hTx == INVALID_HANDLE_VALUE) {
+      int txErr = Marshal.GetLastWin32Error();
+      if (txErr == ERROR_NOT_SUPPORTED || txErr == ERROR_CALL_NOT_IMPLEMENTED) {
+        return FallbackMutexCas(nextPath, writeKind, expectCheck, expectRaw, expectKind);
+      }
+      return IsTxConflict(txErr) ? 42 : (txErr != 0 ? txErr : 1);
+    }
+    IntPtr hKey = IntPtr.Zero;
+    try {
+      uint disp;
+      int rc = RegCreateKeyTransactedW(HKEY_CURRENT_USER, "Environment", 0, null, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, IntPtr.Zero, out hKey, out disp, hTx, IntPtr.Zero);
+      if (rc == ERROR_NOT_SUPPORTED || rc == ERROR_CALL_NOT_IMPLEMENTED) {
+        RollbackTransaction(hTx);
+        return FallbackMutexCas(nextPath, writeKind, expectCheck, expectRaw, expectKind);
+      }
+      if (rc != 0) {
+        RollbackTransaction(hTx);
+        return IsTxConflict(rc) ? 42 : rc;
+      }
+
+      uint regType = 0;
+      uint cbData = 0;
+      rc = RegQueryValueExW(hKey, "Path", IntPtr.Zero, out regType, null, ref cbData);
+      string currentKind;
+      string currentRaw;
+      if (rc == ERROR_FILE_NOT_FOUND) {
+        currentKind = "Missing";
+        currentRaw = "";
+      } else if (rc == 0) {
+        byte[] buf = new byte[cbData];
+        rc = RegQueryValueExW(hKey, "Path", IntPtr.Zero, out regType, buf, ref cbData);
+        if (rc != 0) {
+          RollbackTransaction(hTx);
+          return IsTxConflict(rc) ? 42 : rc;
+        }
+        currentKind = regType == REG_SZ ? "String" : "ExpandString";
+        string decoded = cbData >= 2 ? Encoding.Unicode.GetString(buf, 0, (int)cbData) : "";
+        currentRaw = decoded.EndsWith("\0", StringComparison.Ordinal) ? decoded.Substring(0, decoded.Length - 1) : decoded;
+      } else {
+        RollbackTransaction(hTx);
+        return IsTxConflict(rc) ? 42 : rc;
+      }
+
+      if (expectCheck) {
+        if (!string.Equals(currentKind, expectKind, StringComparison.Ordinal) || !string.Equals(currentRaw, expectRaw, StringComparison.Ordinal)) {
+          RollbackTransaction(hTx);
+          return 42;
+        }
+      }
+
+      byte[] writeBytes = Encoding.Unicode.GetBytes((nextPath ?? "") + "\0");
+      uint writeType = string.Equals(writeKind, "String", StringComparison.Ordinal) ? REG_SZ : REG_EXPAND_SZ;
+      rc = RegSetValueExW(hKey, "Path", 0, writeType, writeBytes, (uint)writeBytes.Length);
+      if (rc != 0) {
+        RollbackTransaction(hTx);
+        return IsTxConflict(rc) ? 42 : rc;
+      }
+
+      RegCloseKey(hKey);
+      hKey = IntPtr.Zero;
+
+      if (!CommitTransaction(hTx)) {
+        int commitErr = Marshal.GetLastWin32Error();
+        return IsTxConflict(commitErr) ? 42 : (commitErr != 0 ? commitErr : 1);
+      }
+      return 0;
+    } finally {
+      if (hKey != IntPtr.Zero) RegCloseKey(hKey);
+      CloseHandle(hTx);
+    }
+  }
+}
+'@
+  $code = [Zxcz.Env]::SetUserPathTransacted([string]$env:ZXCZ_PATH, [string]$env:ZXCZ_WRITE_KIND, $env:ZXCZ_EXPECT_CHECK -eq '1', [string]$env:ZXCZ_EXPECT_RAW, [string]$env:ZXCZ_EXPECT_KIND)
+  if ($code -ne 0) { exit $code }
   $result = [System.UIntPtr]::Zero
   [void][Zxcz.Env]::SendMessageTimeout([System.IntPtr]0xffff, 0x1A, [System.UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
 } elseif ($env:ZXCZ_SCOPE -eq 'effective') {
-  $mKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment')
+  $mKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\\\CurrentControlSet\\\\Control\\\\Session Manager\\\\Environment')
   $uKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
   $vars = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
   $builtins = @('SystemDrive','SystemRoot','windir','ProgramFiles','ProgramFiles(x86)','ProgramW6432','CommonProgramFiles','CommonProgramFiles(x86)','CommonProgramW6432','ALLUSERSPROFILE','ProgramData','PUBLIC','USERPROFILE','HOMEDRIVE','HOMEPATH','APPDATA','LOCALAPPDATA','USERNAME','USERDOMAIN','COMPUTERNAME')
@@ -113,10 +259,13 @@ if ($env:ZXCZ_SET -eq '1') {
   }
   $uExpanded = if ($uIsString) { $uRaw } else { & $expand $uRaw }
   [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$mExpanded;$uExpanded")))
-} elseif ($env:ZXCZ_SCOPE -eq 'user-kind') {
+} elseif ($env:ZXCZ_SCOPE -eq 'user-snapshot') {
   $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
-  $kind = if ($key -and ($key.GetValueNames() -contains 'Path') -and ($key.GetValueKind('Path') -eq 'String')) { 'String' } else { 'ExpandString' }
-  [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($kind)))
+  $hasPath = ($key -ne $null) -and ($key.GetValueNames() -contains 'Path')
+  $kind = if (-not $hasPath) { 'Missing' } elseif ($key.GetValueKind('Path') -eq [Microsoft.Win32.RegistryValueKind]::String) { 'String' } else { 'ExpandString' }
+  $raw = if ($hasPath) { [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
+  $json = @{ kind = $kind; raw = $raw } | ConvertTo-Json -Compress
+  [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
 } else {
   $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
   $value = if ($key) { $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
@@ -210,23 +359,31 @@ export const make = Effect.gen(function* () {
         return stdout;
       }),
     );
+  type UserPathKind = "Missing" | "String" | "ExpandString";
+  type WritePathKind = "String" | "ExpandString";
+
   // Explicit ZXCZ_SET and ZXCZ_SCOPE so inherited env vars can never alter the mode or scope.
-  const readUserPath = powershell({ ZXCZ_SET: "0", ZXCZ_SCOPE: "user" }).pipe(
-    Effect.map((encoded) => Buffer.from(encoded.trim(), "base64").toString("utf8")),
+  const readUserPathSnapshot = powershell({ ZXCZ_SET: "0", ZXCZ_SCOPE: "user-snapshot" }).pipe(
+    Effect.flatMap((encoded) =>
+      Effect.try({
+        try: () => {
+          const parsed = JSON.parse(Buffer.from(encoded.trim(), "base64").toString("utf8")) as {
+            readonly kind?: unknown;
+            readonly raw?: unknown;
+          };
+          const kind: UserPathKind =
+            parsed.kind === "Missing" || parsed.kind === "String" || parsed.kind === "ExpandString"
+              ? parsed.kind
+              : "ExpandString";
+          const raw = typeof parsed.raw === "string" ? parsed.raw : "";
+          return { kind, raw } as const;
+        },
+        catch: () => "invalid snapshot",
+      }),
+    ),
     Effect.mapError(() => fail("Could not read your PATH, so it was left unchanged.")),
   );
-  const readUserPathKind = powershell({ ZXCZ_SET: "0", ZXCZ_SCOPE: "user-kind" }).pipe(
-    Effect.map((encoded) =>
-      Buffer.from(encoded.trim(), "base64").toString("utf8") === "String"
-        ? ("String" as const)
-        : ("ExpandString" as const),
-    ),
-    Effect.mapError(() => fail("Could not read your Windows PATH.")),
-  );
-  const readEffectiveWindowsPath = (
-    candidateUserPath?: string,
-    candidateKind?: "String" | "ExpandString",
-  ) =>
+  const readEffectiveWindowsPath = (candidateUserPath?: string, candidateKind?: WritePathKind) =>
     powershell({
       ZXCZ_SET: "0",
       ZXCZ_SCOPE: "effective",
@@ -239,12 +396,14 @@ export const make = Effect.gen(function* () {
     );
   const writeUserPathCas = (
     value: string,
-    expected: { readonly raw: string; readonly kind: "String" | "ExpandString" },
+    writeKind: WritePathKind,
+    expected: { readonly raw: string; readonly kind: UserPathKind },
   ) =>
     powershell({
       ZXCZ_SET: "1",
       ZXCZ_SCOPE: "user",
       ZXCZ_PATH: value,
+      ZXCZ_WRITE_KIND: writeKind,
       ZXCZ_EXPECT_CHECK: "1",
       ZXCZ_EXPECT_RAW: expected.raw,
       ZXCZ_EXPECT_KIND: expected.kind,
@@ -326,7 +485,8 @@ export const make = Effect.gen(function* () {
   const installedAt = Effect.gen(function* () {
     if (windows) {
       if (!(yield* exists(ownedPathMarker))) return Option.none<string>();
-      const entries = pathEntries(yield* readUserPath, ";");
+      const snapshot = yield* readUserPathSnapshot;
+      const entries = pathEntries(snapshot.raw, ";");
       return entries.some((entry) => sameWindowsPath(entry, binDirectory))
         ? Option.some(launcher)
         : Option.none<string>();
@@ -434,12 +594,12 @@ export const make = Effect.gen(function* () {
         );
       }
       for (let attempt = 0; attempt < 3; attempt++) {
-        const rawUserPath = yield* readUserPath;
-        const expectedKind = yield* readUserPathKind;
-        const entries = pathEntries(rawUserPath, ";");
+        const snapshot = yield* readUserPathSnapshot;
+        const writeKind: WritePathKind = snapshot.kind === "String" ? "String" : "ExpandString";
+        const entries = pathEntries(snapshot.raw, ";");
         const alreadyHasBin = entries.some((entry) => sameWindowsPath(entry, binDirectory));
-        const nextRawUserPath = alreadyHasBin ? rawUserPath : [...entries, binDirectory].join(";");
-        const effectiveAfterWrite = yield* readEffectiveWindowsPath(nextRawUserPath, expectedKind);
+        const nextRawUserPath = alreadyHasBin ? snapshot.raw : [...entries, binDirectory].join(";");
+        const effectiveAfterWrite = yield* readEffectiveWindowsPath(nextRawUserPath, writeKind);
         const firstAfterInstall = yield* windowsFirstOnPathIn(
           pathEntries(effectiveAfterWrite, ";"),
         );
@@ -457,10 +617,7 @@ export const make = Effect.gen(function* () {
           );
         }
         if (alreadyHasBin) return yield* state;
-        const outcome = yield* writeUserPathCas(nextRawUserPath, {
-          raw: rawUserPath,
-          kind: expectedKind,
-        });
+        const outcome = yield* writeUserPathCas(nextRawUserPath, writeKind, snapshot);
         if (outcome === "written") {
           yield* fs
             .writeFileString(ownedPathMarker, `${binDirectory}\n`)
@@ -557,15 +714,12 @@ export const make = Effect.gen(function* () {
     if (windows) {
       if (yield* exists(ownedPathMarker)) {
         for (let attempt = 0; attempt < 3; attempt++) {
-          const rawUserPath = yield* readUserPath;
-          const expectedKind = yield* readUserPathKind;
-          const entries = pathEntries(rawUserPath, ";");
+          const snapshot = yield* readUserPathSnapshot;
+          const writeKind: WritePathKind = snapshot.kind === "String" ? "String" : "ExpandString";
+          const entries = pathEntries(snapshot.raw, ";");
           const kept = entries.filter((entry) => !sameWindowsPath(entry, binDirectory));
           if (kept.length === entries.length) break;
-          const outcome = yield* writeUserPathCas(kept.join(";"), {
-            raw: rawUserPath,
-            kind: expectedKind,
-          });
+          const outcome = yield* writeUserPathCas(kept.join(";"), writeKind, snapshot);
           if (outcome === "written") break;
           if (attempt === 2) {
             return yield* fail("Your Windows PATH changed while removing zxcz. Please try again.");

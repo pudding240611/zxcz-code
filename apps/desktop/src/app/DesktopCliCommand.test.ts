@@ -69,6 +69,7 @@ const fakePowerShell = (
 ) => {
   const registry = {
     path: initial,
+    hasPath: true,
     machinePath: options?.machinePath ?? "",
     machineVars: { ...options?.machineVars },
     userVars: { ...options?.userVars },
@@ -76,6 +77,7 @@ const fakePowerShell = (
     failReads: false,
     failEffective: false,
     onBeforeWrite: undefined as undefined | (() => void),
+    onAfterCompareBeforeCommit: undefined as undefined | (() => void),
     writes: 0,
   };
   const builtinNames = new Set([
@@ -115,15 +117,36 @@ const fakePowerShell = (
       let stdout = "";
       if (env.ZXCZ_SET === "1") {
         registry.onBeforeWrite?.();
+        const currentKind = registry.hasPath ? registry.userPathKind : "Missing";
+        const currentRaw = registry.hasPath ? registry.path : "";
         if (
           env.ZXCZ_EXPECT_CHECK === "1" &&
-          (registry.path !== (env.ZXCZ_EXPECT_RAW ?? "") ||
-            registry.userPathKind !== (env.ZXCZ_EXPECT_KIND ?? ""))
+          (currentRaw !== (env.ZXCZ_EXPECT_RAW ?? "") ||
+            currentKind !== (env.ZXCZ_EXPECT_KIND ?? ""))
         ) {
           exitCode = 42;
         } else {
-          registry.path = env.ZXCZ_PATH ?? "";
-          registry.writes += 1;
+          const snapBeforeCommit = {
+            path: registry.path,
+            hasPath: registry.hasPath,
+            kind: registry.userPathKind,
+          };
+          registry.onAfterCompareBeforeCommit?.();
+          if (
+            registry.path !== snapBeforeCommit.path ||
+            registry.hasPath !== snapBeforeCommit.hasPath ||
+            registry.userPathKind !== snapBeforeCommit.kind
+          ) {
+            // Simulate KTM CommitTransaction returning ERROR_TRANSACTIONAL_CONFLICT (6800..6850).
+            exitCode = 42;
+          } else {
+            registry.hasPath = true;
+            registry.path = env.ZXCZ_PATH ?? "";
+            if (env.ZXCZ_WRITE_KIND === "String" || env.ZXCZ_WRITE_KIND === "ExpandString") {
+              registry.userPathKind = env.ZXCZ_WRITE_KIND;
+            }
+            registry.writes += 1;
+          }
         }
       } else if (registry.failReads || (env.ZXCZ_SCOPE === "effective" && registry.failEffective)) {
         exitCode = 1;
@@ -134,17 +157,27 @@ const fakePowerShell = (
         const vars = { ...builtinVars, ...registry.machineVars, ...registry.userVars };
         const mExpanded = expandWith(registry.machinePath, vars);
         const uRaw =
-          env.ZXCZ_HAS_CANDIDATE === "1" ? (env.ZXCZ_CANDIDATE_PATH ?? "") : registry.path;
+          env.ZXCZ_HAS_CANDIDATE === "1"
+            ? (env.ZXCZ_CANDIDATE_PATH ?? "")
+            : registry.hasPath
+              ? registry.path
+              : "";
         const uKind =
           env.ZXCZ_HAS_CANDIDATE === "1" && env.ZXCZ_CANDIDATE_KIND
             ? env.ZXCZ_CANDIDATE_KIND
-            : registry.userPathKind;
+            : registry.hasPath
+              ? registry.userPathKind
+              : "ExpandString";
         const uExpanded = uKind === "String" ? uRaw : expandWith(uRaw, vars);
         stdout = Buffer.from(`${mExpanded};${uExpanded}`, "utf8").toString("base64");
-      } else if (env.ZXCZ_SCOPE === "user-kind") {
-        stdout = Buffer.from(registry.userPathKind, "utf8").toString("base64");
+      } else if (env.ZXCZ_SCOPE === "user-snapshot") {
+        const snap = {
+          kind: registry.hasPath ? registry.userPathKind : "Missing",
+          raw: registry.hasPath ? registry.path : "",
+        };
+        stdout = Buffer.from(JSON.stringify(snap), "utf8").toString("base64");
       } else {
-        stdout = Buffer.from(registry.path, "utf8").toString("base64");
+        stdout = Buffer.from(registry.hasPath ? registry.path : "", "utf8").toString("base64");
       }
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
@@ -796,6 +829,67 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
         const casErr = yield* Effect.flip(casCmd.install);
         expect(casErr.message).toContain(multiDirExe);
         expect(casReg.registry.writes).toBe(0);
+
+        // 8. Missing Path vs empty ExpandString triggers conflict, and case-only change triggers Ordinal conflict.
+        const missingReg = fakePowerShell("");
+        missingReg.registry.hasPath = false;
+        let flippedMissing = false;
+        missingReg.registry.onBeforeWrite = () => {
+          if (!flippedMissing) {
+            flippedMissing = true;
+            missingReg.registry.hasPath = true;
+            missingReg.registry.path = "";
+          }
+        };
+        const missingCmd = yield* commandIn(
+          { home, platform: "win32", env: {} },
+          missingReg.spawner,
+        );
+        yield* missingCmd.install;
+        expect(flippedMissing).toBe(true);
+        expect(missingReg.registry.writes).toBe(1);
+
+        const caseReg = fakePowerShell("C:\\UserTools");
+        let flippedCase = false;
+        caseReg.registry.onBeforeWrite = () => {
+          if (!flippedCase) {
+            flippedCase = true;
+            caseReg.registry.path = "c:\\usertools";
+          }
+        };
+        const caseCmd = yield* commandIn({ home, platform: "win32", env: {} }, caseReg.spawner);
+        yield* caseCmd.install;
+        expect(flippedCase).toBe(true);
+        expect(caseReg.registry.path).toBe(`c:\\usertools;${binDir}`);
+
+        // 9. Post-compare, pre-commit KTM transaction conflict aborts both install and uninstall without blind overwrite.
+        const txInstallReg = fakePowerShell("C:\\UserTools");
+        let txInstallTick = 0;
+        txInstallReg.registry.onAfterCompareBeforeCommit = () => {
+          txInstallTick += 1;
+          txInstallReg.registry.path = `C:\\Concurrent${txInstallTick}`;
+        };
+        const txInstallCmd = yield* commandIn(
+          { home, platform: "win32", env: {} },
+          txInstallReg.spawner,
+        );
+        const txInstallErr = yield* Effect.flip(txInstallCmd.install);
+        expect(txInstallErr.message).toContain("Your Windows PATH changed while installing zxcz.");
+        expect(txInstallReg.registry.writes).toBe(0);
+
+        const txUninstallReg = fakePowerShell(`C:\\UserTools;${binDir}`);
+        const txUninstallCmd = yield* commandIn(
+          { home, platform: "win32", env: {} },
+          txUninstallReg.spawner,
+        );
+        yield* txUninstallCmd.install;
+        let txUninstallTick = 0;
+        txUninstallReg.registry.onAfterCompareBeforeCommit = () => {
+          txUninstallTick += 1;
+          txUninstallReg.registry.path = `C:\\Concurrent${txUninstallTick};${binDir}`;
+        };
+        const txUninstallErr = yield* Effect.flip(txUninstallCmd.uninstall);
+        expect(txUninstallErr.message).toContain("Your Windows PATH changed while removing zxcz.");
       }),
   );
 });
