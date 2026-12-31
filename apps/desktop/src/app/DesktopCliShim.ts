@@ -37,7 +37,7 @@ export const renderCliShim = (input: {
     const utf8 = [target.executable, target.entry, input.shimPath, input.t3Home].some((value) =>
       [...value].some((character) => character.codePointAt(0)! > 0x7f),
     );
-    const restore = utf8 ? ["chcp %t3_codepage% >nul"] : [];
+    const restore = utf8 ? ["chcp %zxcz_codepage% >nul"] : [];
     return [
       "@echo off",
       `rem ${MARKER}`,
@@ -46,18 +46,18 @@ export const renderCliShim = (input: {
       // Ctrl-C skips codepage restoration, so switch to UTF-8 only for non-ASCII install paths.
       ...(utf8
         ? [
-            `for /f "tokens=2 delims=:." %%c in ('chcp') do set "t3_codepage=%%c"`,
+            `for /f "tokens=2 delims=:." %%c in ('chcp') do set "zxcz_codepage=%%c"`,
             "chcp 65001 >nul",
           ]
         : []),
       `set "ZXCZ_CLI_PATH=${cmdText(input.shimPath)}"`,
-      `set "t3_home=${cmdText(input.t3Home)}"`,
-      'set "t3_check="',
-      'if defined ZXCZ_HOME set "t3_check=%ZXCZ_HOME: =%"',
-      'if defined t3_check set "t3_check=%t3_check:\t=%"',
-      'if defined t3_check set "t3_home=%ZXCZ_HOME%"',
-      'set "t3_check="',
-      'set "ZXCZ_HOME=%t3_home%"',
+      `set "zxcz_home=${cmdText(input.t3Home)}"`,
+      'set "zxcz_check="',
+      'if defined ZXCZ_HOME set "zxcz_check=%ZXCZ_HOME: =%"',
+      'if defined zxcz_check set "zxcz_check=%zxcz_check:\t=%"',
+      'if defined zxcz_check set "zxcz_home=%ZXCZ_HOME%"',
+      'set "zxcz_check="',
+      'set "ZXCZ_HOME=%zxcz_home%"',
       'set "ELECTRON_RUN_AS_NODE=1"',
       // Electron's Windows executable starts without stdin; this tells the CLI to reopen the console.
       'set "ZXCZ_DESKTOP_CLI_LAUNCHER=1"',
@@ -68,9 +68,9 @@ export const renderCliShim = (input: {
       "exit /b 127",
       ":run",
       `${cmdWord(target.executable)} ${cmdWord(target.entry)} %*`,
-      'set "t3_exit=%ERRORLEVEL%"',
+      'set "zxcz_exit=%ERRORLEVEL%"',
       ...restore,
-      "exit /b %t3_exit%",
+      "exit /b %zxcz_exit%",
       "",
     ].join("\r\n");
   }

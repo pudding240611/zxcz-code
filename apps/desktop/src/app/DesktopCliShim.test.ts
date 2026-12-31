@@ -230,9 +230,9 @@ describe("renderCliShim", () => {
     );
     expect(bare).toEqual([]);
     expect(lines).toContain('set "ZXCZ_CLI_PATH=C:\\Users\\José\\.t3\\bin\\t3.cmd"');
-    expect(lines).toContain('if defined ZXCZ_HOME set "t3_check=%ZXCZ_HOME: =%"');
-    expect(lines).toContain('if defined t3_check set "t3_check=%t3_check:\t=%"');
-    expect(lines).toContain('set "ZXCZ_HOME=%t3_home%"');
+    expect(lines).toContain('if defined ZXCZ_HOME set "zxcz_check=%ZXCZ_HOME: =%"');
+    expect(lines).toContain('if defined zxcz_check set "zxcz_check=%zxcz_check:\t=%"');
+    expect(lines).toContain('set "ZXCZ_HOME=%zxcz_home%"');
     expect(lines).toContain('set "ZXCZ_DESKTOP_CLI_LAUNCHER=1"');
   });
 });
