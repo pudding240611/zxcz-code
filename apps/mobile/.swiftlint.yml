@@ -2,14 +2,14 @@ included:
   - ios/T3Code
   - modules/zxcz-composer-editor/ios
   - modules/zxcz-native-controls/ios
-  - modules/t3-terminal/ios
-  - modules/t3-review-diff/ios
+  - modules/zxcz-terminal/ios
+  - modules/zxcz-review-diff/ios
   - modules/zxcz-voice-transcription/ios
 
 excluded:
   - ios/Pods
   - ios/build
-  - modules/t3-terminal/Vendor
+  - modules/zxcz-terminal/Vendor
 
 reporter: xcode
 

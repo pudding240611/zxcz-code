@@ -221,12 +221,9 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
     }
 
     const zxczNativeControlsDir = NodePath.join(modulesDir, "zxcz-native-controls");
-    const legacyNativeControlsDir = NodePath.join(modulesDir, "t3-native-controls");
-    const hasZxczNativeControls = NodeFS.existsSync(zxczNativeControlsDir);
-    const expectedSubscriberClassName = hasZxczNativeControls
-      ? "ZxczEphemeralFetchSubscriber"
-      : "T3EphemeralFetchSubscriber";
+    const expectedSubscriberClassName = "ZxczEphemeralFetchSubscriber";
 
+    expect(NodeFS.existsSync(zxczNativeControlsDir)).toBe(true);
     expect(sessionViolations).toEqual([]);
     expect(ephemeralEntrypoints).toEqual({
       composerIconSession: true,
@@ -310,7 +307,7 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
 
     // Verify the expected subscriber class is registered in expo-module.config.json for the active module directory.
     const nativeControlsConfigPath = NodePath.join(
-      hasZxczNativeControls ? zxczNativeControlsDir : legacyNativeControlsDir,
+      zxczNativeControlsDir,
       "expo-module.config.json",
     );
     expect(NodeFS.existsSync(nativeControlsConfigPath)).toBe(true);
@@ -320,11 +317,17 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
     expect(nativeControlsConfig.apple?.appDelegateSubscribers).toContain(
       expectedSubscriberClassName,
     );
-    if (hasZxczNativeControls) {
-      expect(nativeControlsConfig.apple?.appDelegateSubscribers).not.toContain(
-        "T3EphemeralFetchSubscriber",
-      );
-    }
+    expect(nativeControlsConfig.apple?.appDelegateSubscribers).not.toContain(
+      "T3EphemeralFetchSubscriber",
+    );
+  });
+
+  it("forbids any remaining t3-* directories in apps/mobile/modules", () => {
+    const modulesDir = NodePath.join(MOBILE_ROOT, "modules");
+    const legacyDirs = NodeFS.readdirSync(modulesDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith("t3-"))
+      .map((entry) => entry.name);
+    expect(legacyDirs).toEqual([]);
   });
 
   it("forbids reintroducing user-facing 'T3 Code' branding outside the exact legal attribution phrase", () => {

@@ -849,10 +849,7 @@ function ProviderAccount({
     );
   }
   const name = provider.displayName ?? provider.driver;
-  const email =
-    !active && provider.enabled && (signedIn || reauthRequired)
-      ? provider.auth.email?.trim()
-      : undefined;
+  const email = !active && provider.enabled ? provider.auth.email?.trim() : undefined;
   const methods = state?.methods ?? [];
   // The status line says why a provider that is missing or turned off can't sign in.
   const canSignIn =

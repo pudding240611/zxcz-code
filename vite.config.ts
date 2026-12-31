@@ -297,9 +297,9 @@ export default defineConfig({
       "apps/mobile/ios/**",
       "apps/mobile/uniwind-types.d.ts",
       // Vendored and generated C.
-      "apps/mobile/modules/t3-highlights/Vendor/**",
-      "apps/mobile/modules/t3-highlights/cpp/generated/**",
-      "apps/mobile/modules/t3-highlights/nitrogen/generated/**",
+      "apps/mobile/modules/zxcz-highlights/Vendor/**",
+      "apps/mobile/modules/zxcz-highlights/cpp/generated/**",
+      "apps/mobile/modules/zxcz-highlights/nitrogen/generated/**",
       "*.icon/**",
     ],
     sortPackageJson: {},

@@ -87,15 +87,15 @@
       "// Omit machines saved over other routes; onboarding selection must not add a T3 Connect route.",
       "<T>Could not load T3 Connect environments</T>",
       "? gt(\"Saved without T3 Connect\")",
-      "? `T3 Connect · ${notAdded} · ${gt(\"Client not supported\")}`",
-      "? `T3 Connect · ${notAdded} · ${gt(\"Relay online\")}`",
-      "? `T3 Connect · ${notAdded} · ${gt(\"Relay offline\")}`",
-      "? `T3 Connect · ${notAdded} · ${gt(\"Checking relay status…\")}`",
-      "`T3 Connect · ${notAdded} · ${gt(\"Relay status unavailable\")}`);"
+      "? `T3 Connect \u00b7 ${notAdded} \u00b7 ${gt(\"Client not supported\")}`",
+      "? `T3 Connect \u00b7 ${notAdded} \u00b7 ${gt(\"Relay online\")}`",
+      "? `T3 Connect \u00b7 ${notAdded} \u00b7 ${gt(\"Relay offline\")}`",
+      "? `T3 Connect \u00b7 ${notAdded} \u00b7 ${gt(\"Checking relay status\u2026\")}`",
+      "`T3 Connect \u00b7 ${notAdded} \u00b7 ${gt(\"Relay status unavailable\")}`);"
     ],
     "apps/web/src/components/cloud/ConnectCliAuthSurface.tsx": [
       "\"The link is missing its authorization request. Re-run `t3 connect` in your terminal and open the freshly printed URL.\",",
-      "? gt(\"Redirecting to authorize T3 Connect for your CLI…\")",
+      "? gt(\"Redirecting to authorize T3 Connect for your CLI\u2026\")",
       ": gt(\"Sign in to continue authorizing T3 Connect for your CLI.\")"
     ],
     "apps/web/src/components/cloud/ConnectOnboardingDialog.tsx": [
@@ -119,7 +119,7 @@
       "// oxlint-disable-next-line t3code/no-unreasoned-state-sync -- asks T3 Connect for its machine list once the wizard opens signed in",
       "const offlineTitle = gt(\"{environment}''s T3 Connect is offline\", { environment: name });",
       "const cannotCheckTitle = gt(\"Can't check T3 Connect on {environment}\", { environment: name });",
-      "<T>Checking T3 Connect…</T>",
+      "<T>Checking T3 Connect\u2026</T>",
       "title={gt(\"Sign in to T3 Connect\")}",
       "gt(\"T3 Connect gives {environment} that address. Each app still needs your approval.\", {",
       "<T>Sign in to T3 Connect</T>",
@@ -139,7 +139,7 @@
       "return { kind: \"error\", message: resolve(msg(\"Could not reach T3 Connect.\")) };"
     ],
     "apps/web/src/components/onboarding/WelcomePage.tsx": [
-      "<T>Checking T3 Connect…</T>",
+      "<T>Checking T3 Connect\u2026</T>",
       "<T>Could not check T3 Connect.</T>",
       "{settingsLink(gt(\"Check T3 Connect\"))}",
       "<T>T3 Connect is on for this computer. Sign in to the app with the same account.</T>",
@@ -224,7 +224,7 @@
       "\"Devices that sign in to your T3 Connect account wait until someone already connected here approves them.\",",
       "ariaLabel={gt(\"Require approval for new T3 Connect devices\")}",
       "title={gt(\"T3 Connect\")}",
-      "\"Click “Add environment” to pair another environment, or connect one from T3 Connect.\","
+      "\"Click \u201cAdd environment\u201d to pair another environment, or connect one from T3 Connect.\","
     ],
     "apps/web/src/components/settings/environmentsMap.logic.ts": [
       "/** A machine on the user's T3 Connect account that this client has not saved. */",
@@ -282,7 +282,9 @@
       "? [resolve(msg(\"Sign out of T3 Connect and sign in again.\"))]",
       "resolve(msg(\"A VPN, firewall, or ad blocker on this device can block T3 Connect.\")),",
       "const T3_CONNECT_NAME = \"T3 Connect\";",
-      "relayPath ? \"T3 Connect\" : resolve(msg(\"Direct\", { $context: \"connection route\" })),"
+      "relayPath ? \"T3 Connect\" : resolve(msg(\"Direct\", { $context: \"connection route\" })),",
+      ".replaceAll(\"T3 Connect\", \"zxcz Connect\")",
+      ".replaceAll(\"`t3 connect status`\", \"`zxcz connect status`\")"
     ],
     "packages/client-runtime/src/connection/driver.ts": [
       "// A T3 Connect refusal cannot explain why a direct route failed."

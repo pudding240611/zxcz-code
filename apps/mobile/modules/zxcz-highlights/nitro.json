@@ -1,0 +1,20 @@
+{
+  "$schema": "https://nitro.margelo.com/nitro.schema.json",
+  "cxxNamespace": ["zxczhighlights"],
+  "ios": {
+    "iosModuleName": "ZxczHighlightsNative"
+  },
+  "android": {
+    "androidNamespace": ["zxczhighlights"],
+    "androidCxxLibName": "zxczhighlights"
+  },
+  "autolinking": {
+    "ZxczHighlights": {
+      "all": {
+        "language": "c++",
+        "implementationClassName": "HybridZxczHighlights"
+      }
+    }
+  },
+  "ignorePaths": ["node_modules", "Vendor"]
+}
