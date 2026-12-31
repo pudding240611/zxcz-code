@@ -47,170 +47,171 @@ const sameWindowsPath = (left: string, right: string) =>
 // Failed reads must exit nonzero to prevent replacing PATH wholesale.
 const WINDOWS_USER_PATH_SCRIPT = `
 $ErrorActionPreference = 'Stop'
-if ($env:ZXCZ_SET -eq '1') {
-  Add-Type -Namespace Zxcz -Name Env -MemberDefinition @'
+Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading;
-using Microsoft.Win32;
 
-public static class Env {
-  private static readonly IntPtr HKEY_CURRENT_USER = new IntPtr(unchecked((int)0x80000001));
-  private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
-  private const uint KEY_QUERY_VALUE = 0x0001;
-  private const uint KEY_SET_VALUE = 0x0002;
-  private const uint REG_SZ = 1;
-  private const uint REG_EXPAND_SZ = 2;
-  private const int ERROR_FILE_NOT_FOUND = 2;
-  private const int ERROR_NOT_SUPPORTED = 50;
-  private const int ERROR_CALL_NOT_IMPLEMENTED = 120;
+namespace Zxcz {
+  public static class Env {
+    private static readonly IntPtr HKEY_CURRENT_USER = new IntPtr(unchecked((int)0x80000001));
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+    private const uint KEY_QUERY_VALUE = 0x0001;
+    private const uint KEY_SET_VALUE = 0x0002;
+    private const uint REG_SZ = 1;
+    private const uint REG_EXPAND_SZ = 2;
+    private const int ERROR_FILE_NOT_FOUND = 2;
+    private const int ERROR_INVALID_DATA = 13;
+    private const int ERROR_MORE_DATA = 234;
 
-  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-  public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
 
-  [DllImport("ktmw32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-  private static extern IntPtr CreateTransaction(IntPtr lpTransactionAttributes, IntPtr UOW, uint CreateOptions, uint IsolationLevel, uint IsolationFlags, uint Timeout, string Description);
+    [DllImport("ktmw32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateTransaction(IntPtr lpTransactionAttributes, IntPtr UOW, uint CreateOptions, uint IsolationLevel, uint IsolationFlags, uint Timeout, string Description);
 
-  [DllImport("ktmw32.dll", SetLastError = true)]
-  [return: MarshalAs(UnmanagedType.Bool)]
-  private static extern bool CommitTransaction(IntPtr TransactionHandle);
+    [DllImport("ktmw32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CommitTransaction(IntPtr TransactionHandle);
 
-  [DllImport("ktmw32.dll", SetLastError = true)]
-  [return: MarshalAs(UnmanagedType.Bool)]
-  private static extern bool RollbackTransaction(IntPtr TransactionHandle);
+    [DllImport("ktmw32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RollbackTransaction(IntPtr TransactionHandle);
 
-  [DllImport("kernel32.dll", SetLastError = true)]
-  [return: MarshalAs(UnmanagedType.Bool)]
-  private static extern bool CloseHandle(IntPtr hObject);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
 
-  [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
-  private static extern int RegCreateKeyTransactedW(IntPtr hKey, string lpSubKey, uint Reserved, string lpClass, uint dwOptions, uint samDesired, IntPtr lpSecurityAttributes, out IntPtr phkResult, out uint lpdwDisposition, IntPtr hTransaction, IntPtr pExtendedParemeter);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegOpenKeyExW(IntPtr hKey, string lpSubKey, uint ulOptions, uint samDesired, out IntPtr phkResult);
 
-  [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
-  private static extern int RegQueryValueExW(IntPtr hKey, string lpValueName, IntPtr lpReserved, out uint lpType, byte[] lpData, ref uint lpcbData);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegCreateKeyTransactedW(IntPtr hKey, string lpSubKey, uint Reserved, string lpClass, uint dwOptions, uint samDesired, IntPtr lpSecurityAttributes, out IntPtr phkResult, out uint lpdwDisposition, IntPtr hTransaction, IntPtr pExtendedParemeter);
 
-  [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
-  private static extern int RegSetValueExW(IntPtr hKey, string lpValueName, uint Reserved, uint dwType, byte[] lpData, uint cbData);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegQueryValueExW(IntPtr hKey, string lpValueName, IntPtr lpReserved, out uint lpType, byte[] lpData, ref uint lpcbData);
 
-  [DllImport("advapi32.dll")]
-  private static extern int RegCloseKey(IntPtr hKey);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegSetValueExW(IntPtr hKey, string lpValueName, uint Reserved, uint dwType, byte[] lpData, uint cbData);
 
-  private static bool IsTxConflict(int code) {
-    return code >= 6800 && code <= 6850;
-  }
+    [DllImport("advapi32.dll")]
+    private static extern int RegCloseKey(IntPtr hKey);
 
-  private static int FallbackMutexCas(string nextPath, string writeKind, bool expectCheck, string expectRaw, string expectKind) {
-    using (var mutex = new Mutex(false, @"Local\ZxczDesktopCliUserPath")) {
-      bool acquired = false;
-      try {
-        try {
-          acquired = mutex.WaitOne(5000);
-        } catch (AbandonedMutexException) {
-          acquired = true;
-        }
-        if (!acquired) return 42;
-        using (var key = Registry.CurrentUser.CreateSubKey("Environment")) {
-          if (key == null) return 1;
-          bool hasPath = Array.IndexOf(key.GetValueNames(), "Path") >= 0;
-          string currentRaw = hasPath ? Convert.ToString(key.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames)) ?? "" : "";
-          string currentKind = !hasPath ? "Missing" : (key.GetValueKind("Path") == RegistryValueKind.String ? "String" : "ExpandString");
-          if (expectCheck) {
-            if (!string.Equals(currentKind, expectKind, StringComparison.Ordinal) || !string.Equals(currentRaw, expectRaw, StringComparison.Ordinal)) {
-              return 42;
-            }
-          }
-          var kind = string.Equals(writeKind, "String", StringComparison.Ordinal) ? RegistryValueKind.String : RegistryValueKind.ExpandString;
-          key.SetValue("Path", nextPath, kind);
-          return 0;
-        }
-      } finally {
-        if (acquired) mutex.ReleaseMutex();
-      }
+    private static bool IsTxConflict(int code) {
+      return code >= 6800 && code <= 6850;
     }
-  }
 
-  public static int SetUserPathTransacted(string nextPath, string writeKind, bool expectCheck, string expectRaw, string expectKind) {
-    IntPtr hTx = CreateTransaction(IntPtr.Zero, IntPtr.Zero, 0, 0, 0, 5000, "zxcz-user-path");
-    if (hTx == IntPtr.Zero || hTx == INVALID_HANDLE_VALUE) {
-      int txErr = Marshal.GetLastWin32Error();
-      if (txErr == ERROR_NOT_SUPPORTED || txErr == ERROR_CALL_NOT_IMPLEMENTED) {
-        return FallbackMutexCas(nextPath, writeKind, expectCheck, expectRaw, expectKind);
+    private static int QueryPathValue(IntPtr hKey, out string kind, out string raw) {
+      kind = "Missing";
+      raw = "";
+      byte[] buf = new byte[4096];
+      uint cbData = (uint)buf.Length;
+      uint regType = 0;
+      int rc = RegQueryValueExW(hKey, "Path", IntPtr.Zero, out regType, buf, ref cbData);
+      while (rc == ERROR_MORE_DATA) {
+        buf = new byte[cbData];
+        rc = RegQueryValueExW(hKey, "Path", IntPtr.Zero, out regType, buf, ref cbData);
       }
-      return IsTxConflict(txErr) ? 42 : (txErr != 0 ? txErr : 1);
-    }
-    IntPtr hKey = IntPtr.Zero;
-    try {
-      uint disp;
-      int rc = RegCreateKeyTransactedW(HKEY_CURRENT_USER, "Environment", 0, null, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, IntPtr.Zero, out hKey, out disp, hTx, IntPtr.Zero);
-      if (rc == ERROR_NOT_SUPPORTED || rc == ERROR_CALL_NOT_IMPLEMENTED) {
-        RollbackTransaction(hTx);
-        return FallbackMutexCas(nextPath, writeKind, expectCheck, expectRaw, expectKind);
+      if (rc == ERROR_FILE_NOT_FOUND) {
+        return 0;
       }
       if (rc != 0) {
-        RollbackTransaction(hTx);
-        return IsTxConflict(rc) ? 42 : rc;
+        return rc;
       }
+      if (regType == REG_SZ) {
+        kind = "String";
+      } else if (regType == REG_EXPAND_SZ) {
+        kind = "ExpandString";
+      } else {
+        return ERROR_INVALID_DATA;
+      }
+      int evenBytes = (int)(cbData & ~1u);
+      string decoded = evenBytes > 0 ? Encoding.Unicode.GetString(buf, 0, evenBytes) : "";
+      char nul = (char)0;
+      raw = decoded.Length > 0 && decoded[decoded.Length - 1] == nul ? decoded.Substring(0, decoded.Length - 1) : decoded;
+      return 0;
+    }
 
-      uint regType = 0;
-      uint cbData = 0;
-      rc = RegQueryValueExW(hKey, "Path", IntPtr.Zero, out regType, null, ref cbData);
-      string currentKind;
-      string currentRaw;
+    public static int ReadUserPathSnapshot(out string kind, out string raw) {
+      kind = "Missing";
+      raw = "";
+      IntPtr hKey = IntPtr.Zero;
+      int rc = RegOpenKeyExW(HKEY_CURRENT_USER, "Environment", 0, KEY_QUERY_VALUE, out hKey);
       if (rc == ERROR_FILE_NOT_FOUND) {
-        currentKind = "Missing";
-        currentRaw = "";
-      } else if (rc == 0) {
-        byte[] buf = new byte[cbData];
-        rc = RegQueryValueExW(hKey, "Path", IntPtr.Zero, out regType, buf, ref cbData);
+        return 0;
+      }
+      if (rc != 0) {
+        return rc;
+      }
+      try {
+        return QueryPathValue(hKey, out kind, out raw);
+      } finally {
+        RegCloseKey(hKey);
+      }
+    }
+
+    public static int SetUserPathTransacted(string nextPath, string writeKind, bool expectCheck, string expectRaw, string expectKind) {
+      IntPtr hTx = CreateTransaction(IntPtr.Zero, IntPtr.Zero, 0, 0, 0, 5000, "zxcz-user-path");
+      if (hTx == IntPtr.Zero || hTx == INVALID_HANDLE_VALUE) {
+        int txErr = Marshal.GetLastWin32Error();
+        return IsTxConflict(txErr) ? 42 : (txErr != 0 ? txErr : 1);
+      }
+      IntPtr hKey = IntPtr.Zero;
+      try {
+        uint disp;
+        int rc = RegCreateKeyTransactedW(HKEY_CURRENT_USER, "Environment", 0, null, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, IntPtr.Zero, out hKey, out disp, hTx, IntPtr.Zero);
         if (rc != 0) {
           RollbackTransaction(hTx);
           return IsTxConflict(rc) ? 42 : rc;
         }
-        currentKind = regType == REG_SZ ? "String" : "ExpandString";
-        string decoded = cbData >= 2 ? Encoding.Unicode.GetString(buf, 0, (int)cbData) : "";
-        currentRaw = decoded.EndsWith("\0", StringComparison.Ordinal) ? decoded.Substring(0, decoded.Length - 1) : decoded;
-      } else {
-        RollbackTransaction(hTx);
-        return IsTxConflict(rc) ? 42 : rc;
-      }
 
-      if (expectCheck) {
-        if (!string.Equals(currentKind, expectKind, StringComparison.Ordinal) || !string.Equals(currentRaw, expectRaw, StringComparison.Ordinal)) {
+        string currentKind;
+        string currentRaw;
+        rc = QueryPathValue(hKey, out currentKind, out currentRaw);
+        if (rc != 0) {
           RollbackTransaction(hTx);
-          return 42;
+          return IsTxConflict(rc) ? 42 : rc;
         }
-      }
 
-      byte[] writeBytes = Encoding.Unicode.GetBytes((nextPath ?? "") + "\0");
-      uint writeType = string.Equals(writeKind, "String", StringComparison.Ordinal) ? REG_SZ : REG_EXPAND_SZ;
-      rc = RegSetValueExW(hKey, "Path", 0, writeType, writeBytes, (uint)writeBytes.Length);
-      if (rc != 0) {
-        RollbackTransaction(hTx);
-        return IsTxConflict(rc) ? 42 : rc;
-      }
+        if (expectCheck) {
+          if (!string.Equals(currentKind, expectKind, StringComparison.Ordinal) || !string.Equals(currentRaw, expectRaw, StringComparison.Ordinal)) {
+            RollbackTransaction(hTx);
+            return 42;
+          }
+        }
 
-      RegCloseKey(hKey);
-      hKey = IntPtr.Zero;
+        char nul = (char)0;
+        byte[] writeBytes = Encoding.Unicode.GetBytes((nextPath ?? "") + nul);
+        uint writeType = string.Equals(writeKind, "String", StringComparison.Ordinal) ? REG_SZ : REG_EXPAND_SZ;
+        rc = RegSetValueExW(hKey, "Path", 0, writeType, writeBytes, (uint)writeBytes.Length);
+        if (rc != 0) {
+          RollbackTransaction(hTx);
+          return IsTxConflict(rc) ? 42 : rc;
+        }
 
-      if (!CommitTransaction(hTx)) {
-        int commitErr = Marshal.GetLastWin32Error();
-        return IsTxConflict(commitErr) ? 42 : (commitErr != 0 ? commitErr : 1);
+        RegCloseKey(hKey);
+        hKey = IntPtr.Zero;
+
+        if (!CommitTransaction(hTx)) {
+          int commitErr = Marshal.GetLastWin32Error();
+          return IsTxConflict(commitErr) ? 42 : (commitErr != 0 ? commitErr : 1);
+        }
+        return 0;
+      } finally {
+        if (hKey != IntPtr.Zero) RegCloseKey(hKey);
+        CloseHandle(hTx);
       }
-      return 0;
-    } finally {
-      if (hKey != IntPtr.Zero) RegCloseKey(hKey);
-      CloseHandle(hTx);
     }
   }
 }
 '@
+if ($env:ZXCZ_SET -eq '1') {
   $code = [Zxcz.Env]::SetUserPathTransacted([string]$env:ZXCZ_PATH, [string]$env:ZXCZ_WRITE_KIND, $env:ZXCZ_EXPECT_CHECK -eq '1', [string]$env:ZXCZ_EXPECT_RAW, [string]$env:ZXCZ_EXPECT_KIND)
   if ($code -ne 0) { exit $code }
   $result = [System.UIntPtr]::Zero
-  [void][Zxcz.Env]::SendMessageTimeout([System.IntPtr]0xffff, 0x1A, [System.UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
+  [void][Zxcz.Env]::SendMessageTimeout([System.IntPtr]0xffff, 0x1A, [System.IntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
 } elseif ($env:ZXCZ_SCOPE -eq 'effective') {
-  $mKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\\\CurrentControlSet\\\\Control\\\\Session Manager\\\\Environment')
+  $mKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment')
   $uKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
   $vars = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
   $builtins = @('SystemDrive','SystemRoot','windir','ProgramFiles','ProgramFiles(x86)','ProgramW6432','CommonProgramFiles','CommonProgramFiles(x86)','CommonProgramW6432','ALLUSERSPROFILE','ProgramData','PUBLIC','USERPROFILE','HOMEDRIVE','HOMEPATH','APPDATA','LOCALAPPDATA','USERNAME','USERDOMAIN','COMPUTERNAME')
@@ -242,12 +243,17 @@ public static class Env {
       $vars[$name] = if ($uKey.GetValueKind($name) -eq 'ExpandString') { & $expand $rawVal } else { $rawVal }
     }
   }
-  $mRaw = if ($mKey) { [string]$mKey.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
-  $mIsString = ($mKey -ne $null) -and ($mKey.GetValueNames() -contains 'Path') -and ($mKey.GetValueKind('Path') -eq 'String')
-  $mExpanded = if ($mIsString) { $mRaw } else { & $expand $mRaw }
+  $mHasPath = ($mKey -ne $null) -and ($mKey.GetValueNames() -contains 'Path')
+  $mKind = if ($mHasPath) { $mKey.GetValueKind('Path') } else { $null }
+  if ($mHasPath -and $mKind -ne 'String' -and $mKind -ne 'ExpandString') { exit 13 }
+  $mRaw = if ($mHasPath) { [string]$mKey.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
+  $mExpanded = if ($mKind -eq 'String') { $mRaw } else { & $expand $mRaw }
+  $uHasPath = ($uKey -ne $null) -and ($uKey.GetValueNames() -contains 'Path')
+  $uRegKind = if ($uHasPath) { $uKey.GetValueKind('Path') } else { $null }
+  if ($env:ZXCZ_HAS_CANDIDATE -ne '1' -and $uHasPath -and $uRegKind -ne 'String' -and $uRegKind -ne 'ExpandString') { exit 13 }
   $uRaw = if ($env:ZXCZ_HAS_CANDIDATE -eq '1') {
     [string]$env:ZXCZ_CANDIDATE_PATH
-  } elseif ($uKey) {
+  } elseif ($uHasPath) {
     [string]$uKey.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
   } else {
     ''
@@ -255,21 +261,21 @@ public static class Env {
   $uIsString = if ($env:ZXCZ_HAS_CANDIDATE -eq '1' -and $env:ZXCZ_CANDIDATE_KIND) {
     $env:ZXCZ_CANDIDATE_KIND -eq 'String'
   } else {
-    ($uKey -ne $null) -and ($uKey.GetValueNames() -contains 'Path') -and ($uKey.GetValueKind('Path') -eq 'String')
+    $uRegKind -eq 'String'
   }
   $uExpanded = if ($uIsString) { $uRaw } else { & $expand $uRaw }
   [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$mExpanded;$uExpanded")))
-} elseif ($env:ZXCZ_SCOPE -eq 'user-snapshot') {
-  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
-  $hasPath = ($key -ne $null) -and ($key.GetValueNames() -contains 'Path')
-  $kind = if (-not $hasPath) { 'Missing' } elseif ($key.GetValueKind('Path') -eq [Microsoft.Win32.RegistryValueKind]::String) { 'String' } else { 'ExpandString' }
-  $raw = if ($hasPath) { [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
-  $json = @{ kind = $kind; raw = $raw } | ConvertTo-Json -Compress
-  [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
 } else {
-  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
-  $value = if ($key) { $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
-  [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$value)))
+  $kind = ''
+  $raw = ''
+  $code = [Zxcz.Env]::ReadUserPathSnapshot([ref]$kind, [ref]$raw)
+  if ($code -ne 0) { exit $code }
+  if ($env:ZXCZ_SCOPE -eq 'user-snapshot') {
+    $json = @{ kind = $kind; raw = $raw } | ConvertTo-Json -Compress
+    [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
+  } else {
+    [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($raw)))
+  }
 }
 `;
 

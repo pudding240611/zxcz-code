@@ -64,7 +64,7 @@ const fakePowerShell = (
     readonly machinePath?: string;
     readonly machineVars?: Record<string, string>;
     readonly userVars?: Record<string, string>;
-    readonly userPathKind?: "ExpandString" | "String";
+    readonly userPathKind?: "ExpandString" | "String" | "Invalid";
   },
 ) => {
   const registry = {
@@ -73,7 +73,8 @@ const fakePowerShell = (
     machinePath: options?.machinePath ?? "",
     machineVars: { ...options?.machineVars },
     userVars: { ...options?.userVars },
-    userPathKind: options?.userPathKind ?? ("ExpandString" as "ExpandString" | "String"),
+    userPathKind:
+      options?.userPathKind ?? ("ExpandString" as "ExpandString" | "String" | "Invalid"),
     failReads: false,
     failEffective: false,
     onBeforeWrite: undefined as undefined | (() => void),
@@ -109,13 +110,21 @@ const fakePowerShell = (
     });
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.sync(() => {
-      const { options: cmdOptions } = command as unknown as {
+      const { args, options: cmdOptions } = command as unknown as {
+        readonly args?: ReadonlyArray<string>;
         readonly options: { readonly env?: Record<string, string>; readonly extendEnv?: boolean };
       };
+      for (const arg of args ?? []) {
+        if (arg.includes("\0")) {
+          throw new TypeError("ERR_INVALID_ARG_VALUE: PowerShell arg contains NUL byte");
+        }
+      }
       const env = { ...(cmdOptions.extendEnv ? inherited : {}), ...cmdOptions.env };
       let exitCode = 0;
       let stdout = "";
-      if (env.ZXCZ_SET === "1") {
+      if (registry.hasPath && registry.userPathKind === "Invalid") {
+        exitCode = 13;
+      } else if (env.ZXCZ_SET === "1") {
         registry.onBeforeWrite?.();
         const currentKind = registry.hasPath ? registry.userPathKind : "Missing";
         const currentRaw = registry.hasPath ? registry.path : "";
@@ -890,6 +899,16 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
         };
         const txUninstallErr = yield* Effect.flip(txUninstallCmd.uninstall);
         expect(txUninstallErr.message).toContain("Your Windows PATH changed while removing zxcz.");
+
+        // 10. Non-string registry Path type (e.g. REG_MULTI_SZ / REG_DWORD) fails closed with zero writes.
+        const invalidKindReg = fakePowerShell("C:\\UserTools", {}, { userPathKind: "Invalid" });
+        const invalidKindCmd = yield* commandIn(
+          { home, platform: "win32", env: {} },
+          invalidKindReg.spawner,
+        );
+        const invalidKindErr = yield* Effect.flip(invalidKindCmd.install);
+        expect(invalidKindErr.message).toContain("Could not read your PATH");
+        expect(invalidKindReg.registry.writes).toBe(0);
       }),
   );
 });
