@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct UsageDashboardView: View {
     @Environment(ClientStore.self) private var store
@@ -44,8 +46,12 @@ struct UsageDashboardView: View {
     @State private var window: WindowOption = .week
     @State private var isLoading = false
     @State private var errorMsg: String?
+    @State private var rawBuckets: [FfiUsageBucket] = []
     @State private var modelRows: [ModelRow] = []
     @State private var dayPoints: [DayPoint] = []
+    @State private var selectedDay: String? = nil
+    @State private var expandedModelIds: Set<String> = []
+    @State private var exportNotice: String? = nil
     @State private var totalCost: Double = 0
     @State private var totalSavings: Double = 0
     @State private var totalTokens: Int64 = 0
@@ -53,6 +59,26 @@ struct UsageDashboardView: View {
     @State private var loadTask: Task<Void, Never>?
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
+    private var displayedModelRows: [ModelRow] {
+        guard let selectedDay else { return modelRows }
+        var byModel: [String: (provider: String, model: String, inp: Int64, out: Int64, cache: Int64, cost: Double, save: Double, sess: Int)] = [:]
+        for b in rawBuckets where b.day == selectedDay {
+            let inp = b.uncachedInputTokens + b.cacheCreationTokens
+            let key = "\(b.provider)::\(b.model)"
+            var cur = byModel[key] ?? (b.provider, b.model, 0, 0, 0, 0, 0, 0)
+            cur.inp += inp
+            cur.out += b.outputTokens
+            cur.cache += b.cachedInputTokens
+            cur.cost += b.costUsd
+            cur.save += b.cacheSavingsUsd
+            cur.sess += Int(b.sessions)
+            byModel[key] = cur
+        }
+        return byModel.values.map {
+            ModelRow(provider: $0.provider, model: $0.model, inputTokens: $0.inp, outputTokens: $0.out, cacheReadTokens: $0.cache, costUsd: $0.cost, cacheSavingsUsd: $0.save, sessions: $0.sess)
+        }.sorted { $0.costUsd > $1.costUsd }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -70,6 +96,25 @@ struct UsageDashboardView: View {
                 .labelsHidden()
                 .controlSize(.small)
                 .fixedSize()
+
+                Menu {
+                    Button {
+                        exportUsage(format: .csv)
+                    } label: {
+                        Label("Export CSV…", systemImage: "tablecells")
+                    }
+                    Button {
+                        exportUsage(format: .json)
+                    } label: {
+                        Label("Export JSON…", systemImage: "curlybraces")
+                    }
+                } label: {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(modelRows.isEmpty && dayPoints.isEmpty)
 
                 Button {
                     loadUsage(awaitRefresh: true)
@@ -208,84 +253,162 @@ struct UsageDashboardView: View {
                         }
                     }
 
-                    // Daily Trend Bars
+                    // Daily Trend Bars (clickable to drill down by date)
                     if !dayPoints.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Daily Spend")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                            let maxCost = max(dayPoints.map(\.costUsd).max() ?? 0.01, 0.01)
-                            VStack(spacing: 6) {
-                                ForEach(dayPoints) { point in
-                                    HStack(spacing: 10) {
-                                        Text(point.day)
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                            .frame(width: 82, alignment: .leading)
-                                        GeometryReader { geo in
-                                            let frac = min(max(point.costUsd / maxCost, 0.02), 1.0)
-                                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                                .fill(theme.accent.opacity(0.85))
-                                                .frame(width: max(geo.size.width * frac, 4), height: 14)
-                                                .frame(maxHeight: .infinity, alignment: .center)
+                            HStack(spacing: 8) {
+                                Text("Daily Spend")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Text("Click a day to drill down")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.tertiary)
+                                Spacer()
+                                if let selectedDay {
+                                    Button {
+                                        self.selectedDay = nil
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text("Filtered: \(selectedDay)")
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.system(size: 10))
                                         }
-                                        .frame(height: 18)
-                                        Text(String(format: "$%.2f", point.costUsd))
-                                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                            .frame(width: 64, alignment: .trailing)
-                                        Text(formatTokens(point.tokens))
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundStyle(.tertiary)
-                                            .frame(width: 58, alignment: .trailing)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(theme.accentText)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2.5)
+                                        .background(theme.accentSoft, in: Capsule())
                                     }
+                                    .buttonStyle(.plain)
                                 }
                             }
-                            .padding(12)
+                            let maxCost = max(dayPoints.map(\.costUsd).max() ?? 0.01, 0.01)
+                            VStack(spacing: 4) {
+                                ForEach(dayPoints) { point in
+                                    let isSelected = selectedDay == point.day
+                                    Button {
+                                        selectedDay = isSelected ? nil : point.day
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Text(point.day)
+                                                .font(.system(size: 11, weight: isSelected ? .semibold : .regular, design: .monospaced))
+                                                .foregroundStyle(isSelected ? theme.accentText : .secondary)
+                                                .frame(width: 82, alignment: .leading)
+                                            GeometryReader { geo in
+                                                let frac = min(max(point.costUsd / maxCost, 0.02), 1.0)
+                                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                    .fill(isSelected ? theme.accent : theme.accent.opacity(0.75))
+                                                    .frame(width: max(geo.size.width * frac, 4), height: 14)
+                                                    .frame(maxHeight: .infinity, alignment: .center)
+                                            }
+                                            .frame(height: 18)
+                                            Text(String(format: "$%.2f", point.costUsd))
+                                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                                .frame(width: 64, alignment: .trailing)
+                                            Text(formatTokens(point.tokens))
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .foregroundStyle(.tertiary)
+                                                .frame(width: 58, alignment: .trailing)
+                                        }
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 3)
+                                        .background(
+                                            isSelected ? theme.accentSoft.opacity(0.65) : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        )
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(10)
                             .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
                         }
                     }
 
-                    // Model Breakdown
+                    // Model Breakdown (clickable rows expand token & cache detail)
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("By Model")
+                            Text(selectedDay.map { "By Model (\($0))" } ?? "By Model")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             Spacer()
+                            if let exportNotice {
+                                Text(exportNotice)
+                                    .font(.caption2)
+                                    .foregroundStyle(theme.statusSuccessText)
+                            }
                             if isLoading {
                                 ProgressView().controlSize(.small)
                             }
                         }
-                        if modelRows.isEmpty && !isLoading {
+                        let rowsToShow = displayedModelRows
+                        if rowsToShow.isEmpty && !isLoading {
                             ContentUnavailableView("No Usage Data", systemImage: "chart.bar", description: Text("No usage records found in this window."))
                                 .frame(maxWidth: .infinity, minHeight: 140)
                         } else {
                             VStack(spacing: 0) {
-                                ForEach(modelRows) { row in
-                                    HStack(spacing: 10) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(row.model)
-                                                .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                                            Text(row.provider)
-                                                .font(AppTypography.micro)
-                                                .foregroundStyle(theme.textSecondary)
+                                ForEach(rowsToShow) { row in
+                                    let isExpanded = expandedModelIds.contains(row.id)
+                                    let cacheHitPct: Double = {
+                                        let denom = row.inputTokens + row.cacheReadTokens
+                                        return denom > 0 ? (Double(row.cacheReadTokens) / Double(denom)) * 100.0 : 0
+                                    }()
+                                    VStack(spacing: 0) {
+                                        Button {
+                                            if isExpanded {
+                                                expandedModelIds.remove(row.id)
+                                            } else {
+                                                expandedModelIds.insert(row.id)
+                                            }
+                                        } label: {
+                                            HStack(spacing: 10) {
+                                                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                    .foregroundStyle(.tertiary)
+                                                    .frame(width: 10)
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(row.model)
+                                                        .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                                                    Text(row.provider)
+                                                        .font(AppTypography.micro)
+                                                        .foregroundStyle(theme.textSecondary)
+                                                }
+                                                Spacer()
+                                                Text("\(row.sessions) sess")
+                                                    .font(.caption.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                                Text(formatTokens(row.totalTokens))
+                                                    .font(.caption.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                                    .frame(width: 72, alignment: .trailing)
+                                                Text(String(format: "$%.2f", row.costUsd))
+                                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                                    .frame(width: 68, alignment: .trailing)
+                                            }
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 9)
+                                            .contentShape(Rectangle())
                                         }
-                                        Spacer()
-                                        Text("\(row.sessions) sess")
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                        Text(formatTokens(row.totalTokens))
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                            .frame(width: 72, alignment: .trailing)
-                                        Text(String(format: "$%.2f", row.costUsd))
-                                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                            .frame(width: 68, alignment: .trailing)
+                                        .buttonStyle(.plain)
+
+                                        if isExpanded {
+                                            HStack(spacing: 16) {
+                                                detailStat(label: "Input", value: formatTokens(row.inputTokens))
+                                                detailStat(label: "Output", value: formatTokens(row.outputTokens))
+                                                detailStat(label: "Cache Read", value: formatTokens(row.cacheReadTokens))
+                                                detailStat(label: "Cache Hit", value: String(format: "%.1f%%", cacheHitPct))
+                                                detailStat(label: "Cache Savings", value: String(format: "$%.2f", row.cacheSavingsUsd))
+                                                Spacer()
+                                            }
+                                            .padding(.horizontal, 32)
+                                            .padding(.bottom, 9)
+                                            .padding(.top, 2)
+                                            .background(theme.bgSubtle.opacity(0.45))
+                                        }
+                                        Divider().opacity(0.4)
                                     }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                    Divider().opacity(0.4)
                                 }
                             }
                             .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -403,10 +526,12 @@ struct UsageDashboardView: View {
                     sumSessions = Int(res.distinctSessions)
                 }
 
+                rawBuckets = res.buckets
                 totalCost = sumCost
                 totalSavings = sumSavings
                 totalTokens = sumTokens
                 totalSessions = sumSessions
+                selectedDay = nil
                 modelRows = byModel.values.map {
                     ModelRow(provider: $0.provider, model: $0.model, inputTokens: $0.inp, outputTokens: $0.out, cacheReadTokens: $0.cache, costUsd: $0.cost, cacheSavingsUsd: $0.save, sessions: $0.sess)
                 }.sorted { $0.costUsd > $1.costUsd }
@@ -436,5 +561,88 @@ struct UsageDashboardView: View {
 
     private func formatBytes(_ bytes: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .memory)
+    }
+
+    private func detailStat(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1.5) {
+            Text(label)
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+            Text(value)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private enum ExportFormat {
+        case csv, json
+    }
+
+    private func exportUsage(format: ExportFormat) {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        let stamp = ISO8601DateFormatter().string(from: Date()).prefix(10)
+        switch format {
+        case .csv:
+            panel.allowedContentTypes = [.commaSeparatedText]
+            panel.nameFieldStringValue = "zxcz-usage-\(window.rawValue)d-\(stamp).csv"
+        case .json:
+            panel.allowedContentTypes = [.json]
+            panel.nameFieldStringValue = "zxcz-usage-\(window.rawValue)d-\(stamp).json"
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let data: Data
+            switch format {
+            case .csv:
+                var lines = ["day,provider,model,sessions,input_tokens,output_tokens,cache_read_tokens,cost_usd,cache_savings_usd"]
+                let source = rawBuckets
+                if !source.isEmpty {
+                    for b in source {
+                        let inp = b.uncachedInputTokens + b.cacheCreationTokens
+                        let escProvider = b.provider.replacingOccurrences(of: "\"", with: "\"\"")
+                        let escModel = b.model.replacingOccurrences(of: "\"", with: "\"\"")
+                        lines.append("\(b.day),\"\(escProvider)\",\"\(escModel)\",\(b.sessions),\(inp),\(b.outputTokens),\(b.cachedInputTokens),\(String(format: "%.6f", b.costUsd)),\(String(format: "%.6f", b.cacheSavingsUsd))")
+                    }
+                } else {
+                    for r in displayedModelRows {
+                        let escProvider = r.provider.replacingOccurrences(of: "\"", with: "\"\"")
+                        let escModel = r.model.replacingOccurrences(of: "\"", with: "\"\"")
+                        lines.append(",\"\(escProvider)\",\"\(escModel)\",\(r.sessions),\(r.inputTokens),\(r.outputTokens),\(r.cacheReadTokens),\(String(format: "%.6f", r.costUsd)),\(String(format: "%.6f", r.cacheSavingsUsd))")
+                    }
+                }
+                data = Data(lines.joined(separator: "\n").utf8)
+            case .json:
+                let payload: [String: Any] = [
+                    "windowDays": window.rawValue,
+                    "selectedDay": selectedDay as Any,
+                    "totals": [
+                        "costUsd": totalCost,
+                        "cacheSavingsUsd": totalSavings,
+                        "tokens": totalTokens,
+                        "sessions": totalSessions,
+                    ],
+                    "daily": dayPoints.map { ["day": $0.day, "costUsd": $0.costUsd, "tokens": $0.tokens] },
+                    "byModel": displayedModelRows.map {
+                        [
+                            "provider": $0.provider,
+                            "model": $0.model,
+                            "sessions": $0.sessions,
+                            "inputTokens": $0.inputTokens,
+                            "outputTokens": $0.outputTokens,
+                            "cacheReadTokens": $0.cacheReadTokens,
+                            "costUsd": $0.costUsd,
+                            "cacheSavingsUsd": $0.cacheSavingsUsd,
+                        ]
+                    },
+                ]
+                data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+            }
+            try data.write(to: url, options: .atomic)
+            exportNotice = "Exported \(url.lastPathComponent)"
+        } catch {
+            errorMsg = "Export failed: \(error.localizedDescription)"
+        }
     }
 }

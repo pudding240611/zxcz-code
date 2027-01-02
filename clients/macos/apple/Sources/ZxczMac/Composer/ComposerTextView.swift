@@ -14,6 +14,8 @@ struct ComposerTextView: NSViewRepresentable {
     var requestedCursorLocation: Int? = nil
     var cursorSyncToken: Int = 0
     var onSubmit: () -> Void
+    var onInvertSubmit: (() -> Void)? = nil
+    var onInvertModifierPreviewChange: ((Bool) -> Void)? = nil
     var onSteerNextQueued: () -> Bool = { false }
     var onEditLatestQueued: () -> Bool = { false }
     var onCursorChange: (Int) -> Void = { _ in }
@@ -45,6 +47,14 @@ struct ComposerTextView: NSViewRepresentable {
         textView.hasActivePopup = hasActivePopup
         textView.onSubmit = { [weak coordinator = context.coordinator] in
             coordinator?.parent.onSubmit()
+        }
+        textView.onInvertSubmit = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onInvertSubmit?()
+        }
+        textView.onInvertModifierPreviewChange = { [weak coordinator = context.coordinator] active in
+            DispatchQueue.main.async {
+                coordinator?.parent.onInvertModifierPreviewChange?(active)
+            }
         }
         textView.onSteerNextQueued = { [weak coordinator = context.coordinator] in
             coordinator?.parent.onSteerNextQueued() ?? false
@@ -117,9 +127,18 @@ struct ComposerTextView: NSViewRepresentable {
         }
         if context.coordinator.lastCursorSyncToken != cursorSyncToken {
             context.coordinator.lastCursorSyncToken = cursorSyncToken
-            if let loc = requestedCursorLocation {
-                let clamped = max(0, min(loc, (textView.string as NSString).length))
-                textView.setSelectedRange(NSRange(location: clamped, length: 0))
+            if let loc = requestedCursorLocation, !textView.hasMarkedText() {
+                let nsText = textView.string as NSString
+                let clamped = max(0, min(loc, nsText.length))
+                // Never split a UTF-16 surrogate pair (emoji / CJK Extension B) when programmatically placing caret.
+                let safeLoc: Int
+                if clamped > 0 && clamped < nsText.length {
+                    let seq = nsText.rangeOfComposedCharacterSequence(at: clamped)
+                    safeLoc = (clamped > seq.location && clamped < NSMaxRange(seq)) ? NSMaxRange(seq) : clamped
+                } else {
+                    safeLoc = clamped
+                }
+                textView.setSelectedRange(NSRange(location: safeLoc, length: 0))
             }
         }
     }
@@ -231,6 +250,8 @@ private final class IMEAwareTextView: NSTextView {
     var sendWithCommandEnter: Bool = false
     var hasActivePopup: Bool = false
     var onSubmit: (() -> Void)?
+    var onInvertSubmit: (() -> Void)?
+    var onInvertModifierPreviewChange: ((Bool) -> Void)?
     var onSteerNextQueued: (() -> Bool)?
     var onEditLatestQueued: (() -> Bool)?
     var onPasteImageURLs: (([URL]) -> Void)?
@@ -240,7 +261,23 @@ private final class IMEAwareTextView: NSTextView {
     var onPopupDismiss: (() -> Void)?
     var onFocusChange: ((Bool) -> Void)?
 
+    private var invertPreviewWorkItem: DispatchWorkItem?
+    private var isInvertPreviewActive = false
+    private var lastMarkedTextCommitTime: TimeInterval = -1
+
     override var acceptsFirstResponder: Bool { true }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        cancelInvertPreview()
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+    }
+
+    override func unmarkText() {
+        if hasMarkedText(), let ev = NSApp?.currentEvent, ev.type == .keyDown {
+            lastMarkedTextCommitTime = ev.timestamp
+        }
+        super.unmarkText()
+    }
 
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
@@ -250,8 +287,42 @@ private final class IMEAwareTextView: NSTextView {
 
     override func resignFirstResponder() -> Bool {
         let ok = super.resignFirstResponder()
-        if ok { onFocusChange?(false) }
+        if ok {
+            cancelInvertPreview()
+            onFocusChange?(false)
+        }
         return ok
+    }
+
+    private func cancelInvertPreview() {
+        invertPreviewWorkItem?.cancel()
+        invertPreviewWorkItem = nil
+        if isInvertPreviewActive {
+            isInvertPreviewActive = false
+            onInvertModifierPreviewChange?(false)
+        }
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let wantsInvert = flags == [.option] && !hasMarkedText()
+        if wantsInvert {
+            if !isInvertPreviewActive && invertPreviewWorkItem == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.invertPreviewWorkItem = nil
+                    let liveFlags = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                    guard liveFlags == [.option], self.window?.firstResponder === self else { return }
+                    self.isInvertPreviewActive = true
+                    self.onInvertModifierPreviewChange?(true)
+                }
+                invertPreviewWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+            }
+        } else {
+            cancelInvertPreview()
+        }
+        super.flagsChanged(with: event)
     }
 
     private static let imagePasteboardTypes: Set<NSPasteboard.PasteboardType> = [
@@ -305,7 +376,9 @@ private final class IMEAwareTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if hasActivePopup && !hasMarkedText() {
+        // Ignore the keyDown event that just committed a CJK/Hangul IME composition candidate.
+        let justCommittedIME = (event.timestamp == lastMarkedTextCommitTime)
+        if hasActivePopup && !hasMarkedText() && !justCommittedIME {
             switch event.keyCode {
             case 126: // Up arrow
                 onPopupMove?(-1)
@@ -329,13 +402,27 @@ private final class IMEAwareTextView: NSTextView {
             if event.keyCode == 126 && flags == [.option] {
                 if onEditLatestQueued?() == true { return }
             }
-            // Cmd+Shift+Return (⌘⇧↩) promotes the next queued run to steer now.
+            // Option+Return (⌥↩) single-shot inverts Steer <-> Queue when an active run exists.
+            if (event.keyCode == 36 || event.keyCode == 76) && flags == [.option] {
+                if let onInvertSubmit {
+                    cancelInvertPreview()
+                    onInvertSubmit()
+                    return
+                }
+            }
+            // Cmd+Shift+Return (⌘⇧↩): if composer has text, single-shot invert Steer/Queue;
+            // if composer is empty, promote the next queued run to steer now.
             if (event.keyCode == 36 || event.keyCode == 76) && flags == [.command, .shift] {
+                if !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let onInvertSubmit {
+                    cancelInvertPreview()
+                    onInvertSubmit()
+                    return
+                }
                 if onSteerNextQueued?() == true { return }
             }
         }
         let isReturn = event.keyCode == 36 || event.keyCode == 76
-        if isReturn, !hasMarkedText() {
+        if isReturn, !hasMarkedText(), !justCommittedIME {
             if sendWithCommandEnter {
                 if flags.contains(.command) {
                     onSubmit?()

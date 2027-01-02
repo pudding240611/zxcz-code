@@ -100,6 +100,7 @@ jobs:
           run_check user-input-answer-check -swift-version 5 Sources/ZxczMac/Transcript/UserInputAnswerState.swift Tests/UserInputAnswerState/main.swift
           run_check terminal-session-check -swift-version 5 Sources/ZxczMac/Panels/TerminalSessionController.swift Tests/TerminalSession/main.swift
           run_check syntax-highlighter-check -O -g -swift-version 5 Sources/ZxczMac/Theme/CodeSyntaxHighlighter.swift Tests/CodeSyntaxHighlighter/main.swift -framework AppKit -framework SwiftUI
+          run_check theme-catalog-check -swift-version 5 Sources/ZxczMac/Theme/ThemeCatalog.swift Tests/ThemeCatalog/main.swift
           run_check managed-stream-check -swift-version 5 Sources/ZxczMac/Panels/ManagedStreamController.swift Tests/ManagedStream/main.swift
           run_check provider-setup-check -swift-version 5 Sources/ZxczMac/Panels/ProviderSetupLogic.swift Tests/ProviderSetup/main.swift
           run_check composer-slash-queue-check -swift-version 5 Sources/ZxczMac/Composer/ComposerDraftState.swift Sources/ZxczMac/Composer/ThreadComposerSelection.swift Sources/ZxczMac/Composer/ComposerSlashAndQueueLogic.swift Sources/ZxczMac/App/RunSpeedTracker.swift Tests/ComposerSlashAndQueue/main.swift
@@ -179,6 +180,7 @@ jobs:
             "$s/Generated/zxcz_client_core.swift" \
             "$s/App/ThreadRowDeltaStore.swift" \
             "$s/App/ThreadRowDeltaStore+FFI.swift" \
+            "$s/Theme/ThemeCatalog.swift" \
             "$s/Theme/AppTheme.swift" \
             "$s/Theme/CodeSyntaxHighlighter.swift" \
             "$s/Theme/FileTypeStyle.swift" \

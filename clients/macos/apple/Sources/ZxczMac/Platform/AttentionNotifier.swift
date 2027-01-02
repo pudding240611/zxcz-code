@@ -1,6 +1,7 @@
 import AppKit
+import CoreGraphics
 import Foundation
-import UserNotifications
+@preconcurrency import UserNotifications
 
 /// Native macOS notifications + Dock badge manager for thread attention & run-completion events.
 @MainActor
@@ -13,9 +14,42 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     private var didRequestAuth = false
     private var knownLiveRunThreadIds: Set<String> = []
+    private var pendingCompletionWorkItems: [String: DispatchWorkItem] = [:]
+    private var activeViewedThreadId: String?
     private var seeded = false
     var onOpenThread: (@MainActor (String, String?) -> Void)?
     var onAnswerRequest: (@MainActor (_ threadId: String, _ requestId: String, _ decision: String, _ environmentId: String?) -> Void)?
+
+    func markThreadViewed(_ threadId: String?, environmentId: String = "default") {
+        activeViewedThreadId = threadId
+        guard let threadId else { return }
+        let key = "\(environmentId)::\(threadId)"
+        pendingCompletionWorkItems.removeValue(forKey: key)?.cancel()
+        if canUseUserNotifications && Self.isUserActivelyPresent {
+            let center = UNUserNotificationCenter.current()
+            center.getDeliveredNotifications { notes in
+                let matching = notes.compactMap { note -> String? in
+                    let info = note.request.content.userInfo
+                    guard (info["threadId"] as? String) == threadId else { return nil }
+                    // Only auto-ack completion banners; keep unresolved approval banners until resolved.
+                    guard info["requestId"] == nil else { return nil }
+                    return note.request.identifier
+                }
+                if !matching.isEmpty {
+                    center.removeDeliveredNotifications(withIdentifiers: matching)
+                }
+            }
+        }
+    }
+
+    private static var isUserActivelyPresent: Bool {
+        guard NSApp.isActive else { return false }
+        let keyIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        let mouseIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved)
+        let clickIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+        let idle = min(keyIdle, min(mouseIdle, clickIdle))
+        return idle.isFinite && idle < 5.0
+    }
 
     private var canUseUserNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
@@ -93,25 +127,46 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
             return
         }
 
-        // 2. Notify on completed runs when app is in background
-        if !NSApp.isActive {
-            let finished = knownLiveRunThreadIds.subtracting(currentLive)
-            for key in finished {
-                let parts = key.components(separatedBy: "::")
-                guard parts.first == environmentId, parts.count >= 2 else { continue }
-                let tid = parts[1]
-                guard let thread = sidebar.threads.first(where: { $0.id == tid && !$0.archived }) else { continue }
-                if thread.pendingRequestId != nil { continue }
-                postNotification(
+        // 2. Notify on completed top-level runs with a 1.5s cancellable delay (subagent completions stay quiet).
+        if NSApp.isActive {
+            // Cancel any pending completion banners for the thread currently in focus when user is active.
+            if let viewed = activeViewedThreadId {
+                pendingCompletionWorkItems.removeValue(forKey: "\(environmentId)::\(viewed)")?.cancel()
+            }
+        }
+        let finished = knownLiveRunThreadIds.subtracting(currentLive)
+        for key in finished {
+            let parts = key.components(separatedBy: "::")
+            guard parts.first == environmentId, parts.count >= 2 else { continue }
+            let tid = parts[1]
+            guard let thread = sidebar.threads.first(where: { $0.id == tid && !$0.archived }) else { continue }
+            // Subagent quiet policy: child threads only alert when they need approval/input.
+            if let parentId = thread.parentThreadId, !parentId.isEmpty { continue }
+            if thread.pendingRequestId != nil { continue }
+            if NSApp.isActive && activeViewedThreadId == tid && Self.isUserActivelyPresent { continue }
+
+            let title = thread.title
+            pendingCompletionWorkItems.removeValue(forKey: key)?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingCompletionWorkItems.removeValue(forKey: key)
+                guard MacPreferences.shared.enableDesktopNotifications else { return }
+                // Suppress if the user returned to this thread or is actively using the app right on it.
+                if NSApp.isActive && self.activeViewedThreadId == tid && Self.isUserActivelyPresent {
+                    return
+                }
+                self.postNotification(
                     identifier: "done-\(environmentId)-\(tid)-\(Int(Date().timeIntervalSince1970))",
                     title: "Turn Finished",
-                    body: thread.title,
+                    body: title,
                     threadId: tid,
                     requestId: nil,
                     environmentId: environmentId,
                     categoryIdentifier: nil
                 )
             }
+            pendingCompletionWorkItems[key] = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
         }
     }
 

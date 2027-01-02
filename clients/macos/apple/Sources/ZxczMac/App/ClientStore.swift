@@ -159,6 +159,57 @@ final class ThreadLiveTelemetryStore {
     }
 }
 
+/// Monotonic cancellation-fenced quota rate-limit wait state (CodeNomad `quota_wait.rs`-inspired).
+struct QuotaWaitState: Equatable, Sendable {
+    let token: UInt64
+    let environmentId: String
+    let threadId: String
+    let providerLabel: String
+    let retryAt: Date
+    let reason: String
+    let pendingText: String?
+    let dispatchMode: String
+    let targetRunId: String?
+    let secondary: Bool
+}
+
+enum QuotaWaitParser {
+    static func parseRateLimit(errorMessage: String, now: Date = Date()) -> (retryAt: Date, reason: String)? {
+        let lower = errorMessage.lowercased()
+        let isRateLimit = lower.contains("429")
+            || lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("quota")
+            || lower.contains("too many requests")
+            || lower.contains("resource_exhausted")
+            || lower.contains("overloaded")
+        guard isRateLimit else { return nil }
+
+        // Extract explicit retry delay when present (e.g. "retry after 45s", "try again in 2m", "30 seconds").
+        var baseSeconds: TimeInterval = 45
+        if let regex = try? NSRegularExpression(
+            pattern: "(?:retry[- ]?after|try again in|wait|in)\\s+(\\d+)\\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes)?",
+            options: [.caseInsensitive]
+        ) {
+            let ns = errorMessage as NSString
+            if let match = regex.firstMatch(in: errorMessage, range: NSRange(location: 0, length: ns.length)),
+               match.numberOfRanges >= 2 {
+                let rawNum = ns.substring(with: match.range(at: 1))
+                if let val = Double(rawNum), val > 0 {
+                    let unit = match.range(at: 2).location != NSNotFound
+                        ? ns.substring(with: match.range(at: 2)).lowercased()
+                        : "s"
+                    let multiplier: TimeInterval = unit.hasPrefix("m") ? 60 : 1
+                    baseSeconds = min(max(val * multiplier, 5), 3600)
+                }
+            }
+        }
+        // Staggered wakeup jitter (1...5s) prevents multi-thread thundering herd on quota reset.
+        let jitter = TimeInterval(1 + (abs(errorMessage.hashValue) % 5))
+        return (now.addingTimeInterval(baseSeconds + jitter), errorMessage)
+    }
+}
+
 @Observable
 @MainActor
 final class ClientStore {
@@ -197,6 +248,9 @@ final class ClientStore {
     private(set) var projectsById: [String: FfiProjectRow] = [:]
     private(set) var threadsById: [String: FfiThreadRow] = [:]
     private(set) var settledActiveThreadCount: Int = 0
+    private(set) var liveActiveThreadCount: Int = 0
+    private(set) var attentionActiveThreadCount: Int = 0
+    private(set) var unreadActiveThreadCount: Int = 0
     @ObservationIgnored private var sidebarSnapshotVersion: UInt64 = 0
     @ObservationIgnored private var sidebarGroupCache = SidebarGroupCache<FfiProjectRow, FfiThreadRow>()
     private(set) var sidebarSections: [SidebarProjectSection<FfiProjectRow, FfiThreadRow>] = []
@@ -239,6 +293,10 @@ final class ClientStore {
     var activeThreadRowIndexCount: Int { activeThreadRows.indexCount }
     private(set) var composer = ComposerDraftState()
     private(set) var primaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
+    private(set) var outboxByThread: [String: [ComposerOutboxEntry]] = [:]
+    private(set) var quotaWaitByThread: [String: QuotaWaitState] = [:]
+    @ObservationIgnored private var quotaWaitFenceToken: UInt64 = 0
+    @ObservationIgnored private var quotaWaitTasks: [String: Task<Void, Never>] = [:]
     private(set) var secondaryThreadId: String?
     private(set) var pendingSecondaryThreadId: String??
     var isSwitchingSecondaryThread: Bool { pendingSecondaryThreadId != nil }
@@ -369,6 +427,13 @@ final class ClientStore {
     var showSettledThreads: Bool = false {
         didSet {
             guard showSettledThreads != oldValue else { return }
+            rebuildSidebarIndexes()
+            refreshSidebarSections()
+        }
+    }
+    var sidebarFilter: SidebarThreadFilter = .all {
+        didSet {
+            guard sidebarFilter != oldValue else { return }
             refreshSidebarSections()
         }
     }
@@ -704,6 +769,7 @@ final class ClientStore {
 
     private func endConnection() {
         connectionGeneration = UUID()
+        cancelAllQuotaWaits()
         primarySelectionToken &+= 1
         secondarySelectionToken &+= 1
         pairingAttempt = nil
@@ -714,6 +780,10 @@ final class ClientStore {
         if !projectsById.isEmpty { projectsById = [:] }
         if !threadsById.isEmpty { threadsById = [:] }
         if settledActiveThreadCount != 0 { settledActiveThreadCount = 0 }
+        if liveActiveThreadCount != 0 { liveActiveThreadCount = 0 }
+        if attentionActiveThreadCount != 0 { attentionActiveThreadCount = 0 }
+        if unreadActiveThreadCount != 0 { unreadActiveThreadCount = 0 }
+        if sidebarFilter != .all { sidebarFilter = .all }
         sidebarSnapshotVersion &+= 1
         sidebarGroupCache.reset()
         if !sidebarSections.isEmpty {
@@ -1344,6 +1414,8 @@ final class ClientStore {
             onFailureOrStale?()
             return nil
         }
+        // Switching model/account immediately invalidates any active quota backoff fence for this thread.
+        cancelQuotaWait(for: thread)
         return edit(
             thread,
             .setModel(
@@ -2121,6 +2193,148 @@ final class ClientStore {
         }
     }
 
+    func outboxItems(for threadId: String?) -> [ComposerOutboxEntry] {
+        guard let threadId, let envId = activeProfile?.environmentId else { return [] }
+        return (outboxByThread[threadId] ?? []).filter { $0.environmentId == envId }
+    }
+
+    func stashOutboxItem(
+        environmentId: String,
+        threadId: String,
+        text: String,
+        dispatchMode: String,
+        targetRunId: String?,
+        failureReason: String
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var list = outboxByThread[threadId] ?? []
+        if let last = list.last, last.text == text && last.environmentId == environmentId {
+            return
+        }
+        list.append(
+            ComposerOutboxEntry(
+                environmentId: environmentId,
+                threadId: threadId,
+                text: text,
+                dispatchMode: dispatchMode,
+                targetRunId: targetRunId,
+                failureReason: failureReason
+            )
+        )
+        if list.count > 10 {
+            list.removeFirst(list.count - 10)
+        }
+        outboxByThread[threadId] = list
+    }
+
+    func discardOutboxItem(id: UUID, threadId: String) {
+        guard var list = outboxByThread[threadId] else { return }
+        list.removeAll { $0.id == id }
+        if list.isEmpty {
+            outboxByThread.removeValue(forKey: threadId)
+        } else {
+            outboxByThread[threadId] = list
+        }
+    }
+
+    func isSubscriptionAccount(instanceId: String?, driver: String?) -> Bool {
+        guard !quotaAccounts.isEmpty else { return false }
+        let targetDriver = (driver ?? "").lowercased()
+        let targetInstance = (instanceId ?? "").lowercased()
+        for acct in quotaAccounts {
+            let acctDriver = acct.driver.lowercased()
+            let acctLabel = acct.sourceLabel.lowercased()
+            let acctId = acct.accountId.lowercased()
+            let matchesDriver = !targetDriver.isEmpty && (acctDriver.contains(targetDriver) || targetDriver.contains(acctDriver))
+            let matchesInstance = !targetInstance.isEmpty
+                && (acctLabel.contains(targetInstance)
+                    || targetInstance.contains(acctLabel)
+                    || acctId == targetInstance
+                    || acctDriver == targetInstance)
+            if matchesDriver || matchesInstance {
+                return true
+            }
+        }
+        return false
+    }
+
+    func activeQuotaWait(for threadId: String?) -> QuotaWaitState? {
+        guard let threadId, let envId = activeProfile?.environmentId,
+              let state = quotaWaitByThread[threadId],
+              state.environmentId == envId else {
+            return nil
+        }
+        return state
+    }
+
+    func scheduleQuotaWait(
+        threadId: String,
+        providerLabel: String,
+        retryAt: Date,
+        reason: String,
+        pendingText: String? = nil,
+        dispatchMode: String = "start_immediately",
+        targetRunId: String? = nil,
+        secondary: Bool = false
+    ) {
+        guard let envId = activeProfile?.environmentId else { return }
+        quotaWaitTasks[threadId]?.cancel()
+        quotaWaitFenceToken &+= 1
+        let token = quotaWaitFenceToken
+        let generation = connectionGeneration
+        let state = QuotaWaitState(
+            token: token,
+            environmentId: envId,
+            threadId: threadId,
+            providerLabel: providerLabel,
+            retryAt: retryAt,
+            reason: reason,
+            pendingText: pendingText,
+            dispatchMode: dispatchMode,
+            targetRunId: targetRunId,
+            secondary: secondary
+        )
+        quotaWaitByThread[threadId] = state
+
+        quotaWaitTasks[threadId] = Task { [weak self] in
+            let delay = max(0.5, retryAt.timeIntervalSinceNow)
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            guard self.connectionGeneration == generation,
+                  self.activeProfile?.environmentId == envId,
+                  self.quotaWaitByThread[threadId]?.token == token else {
+                return
+            }
+            self.quotaWaitByThread.removeValue(forKey: threadId)
+            self.quotaWaitTasks.removeValue(forKey: threadId)
+            if let retryText = state.pendingText, !retryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                do {
+                    _ = try await self.sendRichMessage(
+                        environmentId: envId,
+                        on: generation,
+                        threadId: threadId,
+                        text: retryText,
+                        images: [],
+                        dispatchMode: state.dispatchMode,
+                        targetRunId: state.targetRunId
+                    )
+                } catch {
+                    if self.connectionGeneration == generation,
+                       self.activeProfile?.environmentId == envId,
+                       !(error is CancellationError) {
+                        self.reportThreadError(
+                            Self.friendlyError(error),
+                            for: ComposerDraftState.Origin(environment: envId, thread: threadId),
+                            secondary: secondary,
+                            originProviderInstanceId: nil
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private func setPaneError(
         _ message: String?,
         secondary: Bool,
@@ -2215,6 +2429,19 @@ final class ClientStore {
         }
     }
 
+    func cancelQuotaWait(for threadId: String) {
+        quotaWaitFenceToken &+= 1
+        quotaWaitTasks.removeValue(forKey: threadId)?.cancel()
+        quotaWaitByThread.removeValue(forKey: threadId)
+    }
+
+    func cancelAllQuotaWaits() {
+        quotaWaitFenceToken &+= 1
+        for (_, task) in quotaWaitTasks { task.cancel() }
+        quotaWaitTasks.removeAll()
+        quotaWaitByThread.removeAll()
+    }
+
     func showPaneError(_ message: String, secondary: Bool, originProviderInstanceId: String? = nil) {
         setPaneError(message, secondary: secondary, originProviderInstanceId: originProviderInstanceId)
     }
@@ -2226,6 +2453,24 @@ final class ClientStore {
         originProviderInstanceId: String? = nil
     ) {
         guard activeProfile?.environmentId == origin.environment else { return }
+        if let parsed = QuotaWaitParser.parseRateLimit(errorMessage: message) {
+            let thread = secondary ? secondaryThread : activeThread
+            let providerName = thread?.modelSelection?.provider
+                ?? thread?.providerInstanceId
+                ?? "Provider"
+            let latestOutbox = outboxByThread[origin.thread]?.last
+            scheduleQuotaWait(
+                threadId: origin.thread,
+                providerLabel: providerName,
+                retryAt: parsed.retryAt,
+                reason: parsed.reason,
+                pendingText: latestOutbox?.text,
+                dispatchMode: latestOutbox?.dispatchMode ?? "start_immediately",
+                targetRunId: latestOutbox?.targetRunId,
+                secondary: secondary
+            )
+            return
+        }
         if composer.visit?.origin == origin {
             pendingThreadErrors.removeValue(forKey: origin)
             showPaneError(message, secondary: false, originProviderInstanceId: originProviderInstanceId)
@@ -2348,8 +2593,19 @@ final class ClientStore {
             case .failure(let error):
                 _ = self.finishSubmission(submission, cleared: false, secondary: secondary)
                 if self.connectionGeneration == generation {
+                    let friendly = Self.friendlyError(error)
+                    if Self.isTransientTransportMessage(friendly) {
+                        self.stashOutboxItem(
+                            environmentId: visit.origin.environment,
+                            threadId: visit.origin.thread,
+                            text: submission.text,
+                            dispatchMode: steerRunId != nil ? "steer_active" : "start_immediately",
+                            targetRunId: steerRunId,
+                            failureReason: friendly
+                        )
+                    }
                     self.reportThreadError(
-                        Self.friendlyError(error),
+                        friendly,
                         for: visit.origin,
                         secondary: secondary,
                         originProviderInstanceId: nil
@@ -2392,8 +2648,19 @@ final class ClientStore {
             case .failure(let error):
                 _ = self.finishSubmission(submission, cleared: false, secondary: secondary)
                 if self.connectionGeneration == generation {
+                    let friendly = Self.friendlyError(error)
+                    if Self.isTransientTransportMessage(friendly) {
+                        self.stashOutboxItem(
+                            environmentId: visit.origin.environment,
+                            threadId: visit.origin.thread,
+                            text: submission.text,
+                            dispatchMode: steerRunId != nil ? "steer_active" : "start_immediately",
+                            targetRunId: steerRunId,
+                            failureReason: friendly
+                        )
+                    }
                     self.reportThreadError(
-                        Self.friendlyError(error),
+                        friendly,
                         for: visit.origin,
                         secondary: secondary,
                         originProviderInstanceId: nil
@@ -2754,13 +3021,18 @@ final class ClientStore {
             threads: sidebar.threads,
             searchQuery: searchQuery,
             showSettledThreads: showSettledThreads,
+            filter: sidebarFilter,
             projectId: \.id,
+            projectTitle: \.title,
             isProjectArchived: \.archived,
             threadProjectId: \.projectId,
             isThreadArchived: \.archived,
             isThreadSettled: \.settled,
             threadTitle: \.title,
-            threadBranch: \.branch
+            threadBranch: \.branch,
+            isThreadActive: \.isLiveRun,
+            isThreadAttention: { $0.pendingRequestId != nil || $0.remoteStopStatus?.state == "remote_state_unknown" },
+            isThreadUnread: \.isUnread
         )
         if rebuilt && !(sidebarSections.isEmpty && sidebarGroupCache.sections.isEmpty) {
             sidebarSections = sidebarGroupCache.sections
@@ -2776,15 +3048,27 @@ final class ClientStore {
         var nextThreads: [String: FfiThreadRow] = [:]
         nextThreads.reserveCapacity(sidebar.threads.count)
         var nextSettled = 0
+        var nextLive = 0
+        var nextAttention = 0
+        var nextUnread = 0
         for thread in sidebar.threads {
             nextThreads[thread.id] = thread
-            if !thread.archived && thread.settled {
+            guard !thread.archived else { continue }
+            if thread.settled {
                 nextSettled += 1
             }
+            if !showSettledThreads && thread.settled { continue }
+            let hasAttention = thread.pendingRequestId != nil || thread.remoteStopStatus?.state == "remote_state_unknown"
+            if thread.isLiveRun || hasAttention { nextLive += 1 }
+            if hasAttention { nextAttention += 1 }
+            if thread.isUnread { nextUnread += 1 }
         }
         if projectsById != nextProjects { projectsById = nextProjects }
         if threadsById != nextThreads { threadsById = nextThreads }
         if settledActiveThreadCount != nextSettled { settledActiveThreadCount = nextSettled }
+        if liveActiveThreadCount != nextLive { liveActiveThreadCount = nextLive }
+        if attentionActiveThreadCount != nextAttention { attentionActiveThreadCount = nextAttention }
+        if unreadActiveThreadCount != nextUnread { unreadActiveThreadCount = nextUnread }
     }
 
     fileprivate func handleSidebarUpdated(_ view: FfiSidebarViewModel) {

@@ -449,10 +449,13 @@ struct ThreadTelemetryCard: View {
     var steps: TurnStepsMetrics = .empty
     var subagents: [FfiSubagentSummary] = []
     var compact: Bool = false
+    var isSubscriptionAccount: Bool = false
+    var onCompactContext: (() -> Void)? = nil
     var onOpenChildThread: ((String) -> Void)? = nil
     var onOpenFamilySheet: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var showCompactConfirm: Bool = false
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
     var body: some View {
@@ -527,15 +530,29 @@ struct ThreadTelemetryCard: View {
                         .foregroundStyle(.tertiary)
                 }
 
-                metricTile(
-                    label: "Turn cost",
-                    value: telemetry.formattedCost,
-                    unit: nil,
-                    highlightGreen: false
-                ) {
-                    Image(systemName: "dollarsign")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
+                let hideZeroSubscriptionCost = isSubscriptionAccount && (telemetry.turnCostUsd ?? 0) <= 0.000001
+                if hideZeroSubscriptionCost {
+                    metricTile(
+                        label: "Billing",
+                        value: "Included",
+                        unit: nil,
+                        highlightGreen: false
+                    ) {
+                        Image(systemName: "checkmark.seal")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                } else {
+                    metricTile(
+                        label: "Turn cost",
+                        value: telemetry.formattedCost,
+                        unit: nil,
+                        highlightGreen: false
+                    ) {
+                        Image(systemName: "dollarsign")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
             }
 
@@ -696,6 +713,41 @@ struct ThreadTelemetryCard: View {
                 }
             }
             .frame(height: 5.5)
+
+            if onCompactContext != nil {
+                if showCompactConfirm {
+                    HStack(spacing: 6) {
+                        Text("Run /compact now?")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                        Spacer(minLength: 4)
+                        Button("Cancel") {
+                            withAnimation(.easeOut(duration: 0.12)) { showCompactConfirm = false }
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+
+                        Button("Compact") {
+                            showCompactConfirm = false
+                            onCompactContext?()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
+                    .padding(.top, 2)
+                } else {
+                    HStack(spacing: 4) {
+                        Text("Click to compact context (/compact)")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
         }
         .padding(.horizontal, compact ? 9 : 11)
         .padding(.vertical, compact ? 8 : 9)
@@ -703,7 +755,14 @@ struct ThreadTelemetryCard: View {
         .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(theme.borderSubtle, lineWidth: 0.8)
+                .strokeBorder(showCompactConfirm ? theme.accentBorder : theme.borderSubtle, lineWidth: 0.8)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onTapGesture {
+            guard onCompactContext != nil, !showCompactConfirm else { return }
+            withAnimation(.easeOut(duration: 0.12)) {
+                showCompactConfirm = true
+            }
+        }
     }
 }

@@ -191,9 +191,41 @@ MainActor.assumeIsolated {
     let prevActivated = activated
     _ = window.performKeyEquivalent(with: cmdReturn)
     precondition(activated == prevActivated)
+
+    // (d) ⌃N / ⌃P move selection when not composing.
+    let movesBeforeCtrl = moves.count
+    precondition(delegate.handle(down, in: editor, event: key(.control, time: 30)))
+    precondition(delegate.handle(up, in: editor, event: key(.control, time: 31)))
+    precondition(moves.suffix(2) == [true, false] && moves.count == movesBeforeCtrl + 2)
 }
 print("AppKit field-editor checks passed")
 #endif
+
+// Verify CamelCase fuzzy matcher, time-decaying Frecency store, and ArmedHover.
+do {
+    let camel = PaletteFuzzyMatcher.score(query: "itd", candidate: "Inspect Thread Diff")
+    let miss = PaletteFuzzyMatcher.score(query: "xyz", candidate: "Inspect Thread Diff")
+    precondition(camel != nil && miss == nil, "CamelCase acronym 'itd' must match 'Inspect Thread Diff'")
+    let prefix = PaletteFuzzyMatcher.score(query: "new", candidate: "New Thread")!
+    let inner = PaletteFuzzyMatcher.score(query: "new", candidate: "Open New Window")!
+    precondition(prefix > inner, "Prefix match should outrank inner match")
+
+    let suiteName = "dev.zxcz.palette.frecency.test.\(UUID().uuidString)"
+    let testDefaults = UserDefaults(suiteName: suiteName)!
+    let frecency = PaletteFrecencyStore(defaults: testDefaults, storageKey: "test")
+    frecency.recordUse(key: "cmd:diff", now: 1_000)
+    let fresh = frecency.score(for: "cmd:diff", now: 1_000)
+    let decayed = frecency.score(for: "cmd:diff", now: 1_000 + 72 * 3600)
+    precondition(fresh > 0 && abs(decayed - fresh * 0.5) < 0.01, "Frecency should halve after 72h half-life")
+    testDefaults.removePersistentDomain(forName: suiteName)
+
+    var hover = PaletteArmedHover()
+    precondition(hover.handleHover(id: "row-1"))
+    hover.disarmForKeyboardNavigation(currentHoverId: "row-1")
+    precondition(!hover.handleHover(id: "row-1"), "Disarmed hover must ignore stationary pointer on same row")
+    precondition(hover.handleHover(id: "row-2"), "Moving pointer to a different row re-arms hover")
+    print("Fuzzy, Frecency & ArmedHover checks passed")
+}
 
 // Verify QuickSwitcherNavigation keeps stable selection across async server match insertion,
 // wraps around on Up/Down, resets on query change, and falls back cleanly on removal.

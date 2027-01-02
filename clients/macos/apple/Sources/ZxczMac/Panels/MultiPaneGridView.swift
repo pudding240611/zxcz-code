@@ -15,6 +15,8 @@ struct MultiPaneGridView: View {
     @State private var selectedProjectId: String = ""
     @State private var filterQuery: String = ""
     @State private var expandedSlot: Int? = nil
+    @State private var focusedSlot: Int? = nil
+    @FocusState private var isGridFocused: Bool
 
     // Cross-thread Broadcast Bar state
     @State private var showBroadcastBar: Bool = false
@@ -73,14 +75,50 @@ struct MultiPaneGridView: View {
     }
 
     private var visibleThreadIds: [String] {
-        if let expandedSlot, expandedSlot < resolvedSlotIds.count, let tid = resolvedSlotIds[expandedSlot] {
-            return [tid]
-        }
-        return resolvedSlotIds.compactMap { $0 }
+        // Keep all resolved grid slots subscribed even while zoomed so in-place zoom never drops streams or state.
+        resolvedSlotIds.compactMap { $0 }
     }
 
     private var allCandidateRows: [FfiThreadRow] {
         sortedCandidates.compactMap { store.threadsById[$0.id] }
+    }
+
+    private var conflictsByThreadId: [String: [ConcurrentFileConflict]] {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoBasic = ISO8601DateFormatter()
+        isoBasic.formatOptions = [.withInternetDateTime]
+        let nowTs = Date().timeIntervalSince1970
+
+        var activities: [ThreadFileEditActivity] = []
+        for (tid, detail) in monitor.detailsByThreadId {
+            guard let root = store.workspaceRoot(for: tid), !root.isEmpty else { continue }
+            for row in detail.rows where row.itemType == "file_change" || row.itemType == "file_edit" {
+                guard let path = ConcurrentFileConflictDetector.extractFilePath(from: row.title ?? row.detail) else {
+                    continue
+                }
+                let ts: TimeInterval = {
+                    if let raw = row.createdAt, let d = iso.date(from: raw) ?? isoBasic.date(from: raw) {
+                        return d.timeIntervalSince1970
+                    }
+                    return nowTs
+                }()
+                activities.append(ThreadFileEditActivity(
+                    threadId: tid,
+                    workspaceRoot: root,
+                    filePath: path,
+                    timestamp: ts
+                ))
+            }
+        }
+        let detected = ConcurrentFileConflictDetector.detect(activities: activities, windowSeconds: 300, now: nowTs)
+        var byThread: [String: [ConcurrentFileConflict]] = [:]
+        for conflict in detected {
+            for tid in conflict.threadIds {
+                byThread[tid, default: []].append(conflict)
+            }
+        }
+        return byThread
     }
 
     var body: some View {
@@ -95,12 +133,15 @@ struct MultiPaneGridView: View {
             guard let tid, let row = store.threadsById[tid] else { return nil }
             return (idx, row)
         }
+        let conflictsMap = conflictsByThreadId
+        let uniqueConflictCount = Set(conflictsMap.values.flatMap { $0 }).count
 
         VStack(spacing: 0) {
             topToolbar(
                 liveCount: liveCount,
                 pendingCount: pendingCount,
-                activeSubagentCount: activeSubagentCount
+                activeSubagentCount: activeSubagentCount,
+                conflictCount: uniqueConflictCount
             )
 
             Divider().opacity(0.6)
@@ -117,57 +158,24 @@ struct MultiPaneGridView: View {
             GeometryReader { geo in
                 let gridSpacing: CGFloat = 12
                 let gridPadding: CGFloat = 12
+                let cardHeight = layoutPreset.cardHeight(
+                    viewportHeight: geo.size.height,
+                    spacing: gridSpacing,
+                    padding: gridPadding
+                )
+                let columns = Array(
+                    repeating: GridItem(.flexible(), spacing: gridSpacing),
+                    count: layoutPreset.columns
+                )
 
-                if let expandedSlot, expandedSlot < slots.count {
-                    let expandedId = slots[expandedSlot]
-                    let expandedThread = expandedId.flatMap { store.threadsById[$0] }
-                    let fullHeight = max(360, geo.size.height - gridPadding * 2)
-                    GridThreadCard(
-                        slot: expandedSlot,
-                        thread: expandedThread,
-                        detail: expandedId.flatMap { monitor.detailsByThreadId[$0] },
-                        isLoadingDetail: expandedId.map { monitor.loadingThreadIds.contains($0) } ?? false,
-                        streamError: expandedId.flatMap { monitor.streamErrorsByThreadId[$0] },
-                        isPinned: pinnedSlotIds[expandedSlot] != nil,
-                        isExpanded: true,
-                        allThreads: allCandidateRows,
-                        visiblePanes: visiblePanes,
-                        projectTitle: { pid in store.projectsById[pid]?.title ?? "Project" },
-                        onPickThread: { tid in pinnedSlotIds[expandedSlot] = tid },
-                        onUnpin: { pinnedSlotIds.removeValue(forKey: expandedSlot) },
-                        onToggleExpand: { self.expandedSlot = nil },
-                        onRetryStream: { tid in monitor.retryStream(threadId: tid, store: store) },
-                        onPinRelatedInAdjacentSlot: { childId in
-                            self.expandedSlot = nil
-                            pinnedSlotIds = MultiPaneSlotPlanner.pinRelatedAdjacent(
-                                relatedId: childId,
-                                fromSlot: expandedSlot,
-                                slotCount: layoutPreset.slotCount,
-                                currentPins: pinnedSlotIds
-                            )
-                        },
-                        onLoadFamily: { tid in loadFamilyIntoGrid(rootId: tid) },
-                        onFocusChat: { tid in focusChat(tid) },
-                        onOpenWindow: { t in openThreadWindow(t) }
-                    )
-                    .frame(height: fullHeight)
-                    .padding(gridPadding)
-                } else {
-                    let cardHeight = layoutPreset.cardHeight(
-                        viewportHeight: geo.size.height,
-                        spacing: gridSpacing,
-                        padding: gridPadding
-                    )
-                    let columns = Array(
-                        repeating: GridItem(.flexible(), spacing: gridSpacing),
-                        count: layoutPreset.columns
-                    )
-
+                ZStack {
+                    // Persistent underlying grid: stays mounted while zoomed so scroll positions and drafts survive.
                     ScrollView {
                         LazyVGrid(columns: columns, spacing: gridSpacing) {
                             ForEach(0..<layoutPreset.slotCount, id: \.self) { slot in
                                 let slotTid = slot < slots.count ? slots[slot] : nil
                                 let slotThread = slotTid.flatMap { store.threadsById[$0] }
+                                let slotConflicts = slotTid.flatMap { conflictsMap[$0] } ?? []
                                 GridThreadCard(
                                     slot: slot,
                                     thread: slotThread,
@@ -176,12 +184,19 @@ struct MultiPaneGridView: View {
                                     streamError: slotTid.flatMap { monitor.streamErrorsByThreadId[$0] },
                                     isPinned: pinnedSlotIds[slot] != nil,
                                     isExpanded: false,
+                                    isFocusedSlot: focusedSlot == slot && expandedSlot == nil,
+                                    conflicts: slotConflicts,
                                     allThreads: allCandidateRows,
                                     visiblePanes: visiblePanes,
                                     projectTitle: { pid in store.projectsById[pid]?.title ?? "Project" },
                                     onPickThread: { tid in pinnedSlotIds[slot] = tid },
                                     onUnpin: { pinnedSlotIds.removeValue(forKey: slot) },
-                                    onToggleExpand: { expandedSlot = slot },
+                                    onToggleExpand: {
+                                        focusedSlot = slot
+                                        withAnimation(.easeInOut(duration: 0.16)) {
+                                            expandedSlot = slot
+                                        }
+                                    },
                                     onRetryStream: { tid in monitor.retryStream(threadId: tid, store: store) },
                                     onPinRelatedInAdjacentSlot: { childId in
                                         pinnedSlotIds = MultiPaneSlotPlanner.pinRelatedAdjacent(
@@ -197,13 +212,102 @@ struct MultiPaneGridView: View {
                                 )
                                 .frame(height: cardHeight)
                                 .id(slotTid ?? "empty-\(slot)")
+                                .onTapGesture {
+                                    focusedSlot = slot
+                                }
                             }
                         }
                         .padding(gridPadding)
                     }
+                    .allowsHitTesting(expandedSlot == nil)
+                    .opacity(expandedSlot == nil ? 1.0 : 0.22)
+
+                    // In-place Zoom Overlay (non-destructive)
+                    if let expandedSlot, expandedSlot < slots.count {
+                        let expandedId = slots[expandedSlot]
+                        let expandedThread = expandedId.flatMap { store.threadsById[$0] }
+                        let expandedConflicts = expandedId.flatMap { conflictsMap[$0] } ?? []
+                        let fullHeight = max(360, geo.size.height - gridPadding * 2)
+
+                        Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14)
+                            .ignoresSafeArea()
+                            .onTapGesture {
+                                withAnimation(.easeInOut(duration: 0.14)) {
+                                    self.expandedSlot = nil
+                                }
+                            }
+
+                        GridThreadCard(
+                            slot: expandedSlot,
+                            thread: expandedThread,
+                            detail: expandedId.flatMap { monitor.detailsByThreadId[$0] },
+                            isLoadingDetail: expandedId.map { monitor.loadingThreadIds.contains($0) } ?? false,
+                            streamError: expandedId.flatMap { monitor.streamErrorsByThreadId[$0] },
+                            isPinned: pinnedSlotIds[expandedSlot] != nil,
+                            isExpanded: true,
+                            isFocusedSlot: false,
+                            conflicts: expandedConflicts,
+                            allThreads: allCandidateRows,
+                            visiblePanes: visiblePanes,
+                            projectTitle: { pid in store.projectsById[pid]?.title ?? "Project" },
+                            onPickThread: { tid in pinnedSlotIds[expandedSlot] = tid },
+                            onUnpin: { pinnedSlotIds.removeValue(forKey: expandedSlot) },
+                            onToggleExpand: {
+                                withAnimation(.easeInOut(duration: 0.14)) {
+                                    self.expandedSlot = nil
+                                }
+                            },
+                            onRetryStream: { tid in monitor.retryStream(threadId: tid, store: store) },
+                            onPinRelatedInAdjacentSlot: { childId in
+                                self.expandedSlot = nil
+                                pinnedSlotIds = MultiPaneSlotPlanner.pinRelatedAdjacent(
+                                    relatedId: childId,
+                                    fromSlot: expandedSlot,
+                                    slotCount: layoutPreset.slotCount,
+                                    currentPins: pinnedSlotIds
+                                )
+                            },
+                            onLoadFamily: { tid in loadFamilyIntoGrid(rootId: tid) },
+                            onFocusChat: { tid in focusChat(tid) },
+                            onOpenWindow: { t in openThreadWindow(t) }
+                        )
+                        .frame(height: fullHeight)
+                        .padding(gridPadding)
+                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.18), radius: 20, y: 8)
+                        .transition(.opacity.combined(with: .scale(scale: 0.985)))
+                    }
                 }
             }
             .background(theme.bgApp)
+            .focusable()
+            .focused($isGridFocused)
+            .focusEffectDisabled()
+            .onMoveCommand { direction in
+                guard expandedSlot == nil else { return }
+                let mapped: MultiPaneGridDirection? = switch direction {
+                case .up: .up
+                case .down: .down
+                case .left: .left
+                case .right: .right
+                @unknown default: nil
+                }
+                if let mapped,
+                   let next = MultiPaneSpatialNavigator.nextSlot(
+                    from: focusedSlot,
+                    direction: mapped,
+                    columns: layoutPreset.columns,
+                    slotCount: layoutPreset.slotCount
+                   ) {
+                    focusedSlot = next
+                }
+            }
+            .onExitCommand {
+                if expandedSlot != nil {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        expandedSlot = nil
+                    }
+                }
+            }
         }
         .onAppear {
             monitor.syncSubscriptions(visibleThreadIds: visibleThreadIds, store: store)
@@ -231,7 +335,7 @@ struct MultiPaneGridView: View {
 
     // MARK: - Top Toolbar
 
-    private func topToolbar(liveCount: Int, pendingCount: Int, activeSubagentCount: Int) -> some View {
+    private func topToolbar(liveCount: Int, pendingCount: Int, activeSubagentCount: Int, conflictCount: Int) -> some View {
         HStack(spacing: 10) {
             Label("Multi-Pane Workspace", systemImage: "square.grid.2x2")
                 .font(.system(size: 13.5, weight: .semibold))
@@ -251,6 +355,15 @@ struct MultiPaneGridView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(theme.statusWarning.opacity(colorScheme == .dark ? 0.18 : 0.14), in: Capsule())
+            }
+            if conflictCount > 0 {
+                Label("\(conflictCount) file conflict\(conflictCount == 1 ? "" : "s")", systemImage: "exclamationmark.octagon.fill")
+                    .font(AppTypography.captionMedium.monospacedDigit())
+                    .foregroundStyle(theme.statusDangerText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(theme.statusDanger.opacity(colorScheme == .dark ? 0.18 : 0.14), in: Capsule())
+                    .help("Multiple active panes edited the same file in the same checkout within 5 minutes.")
             }
             if activeSubagentCount > 0 {
                 Label("\(activeSubagentCount) subagents", systemImage: "person.2.fill")
@@ -619,6 +732,8 @@ private struct GridThreadCard: View {
     let streamError: String?
     let isPinned: Bool
     let isExpanded: Bool
+    let isFocusedSlot: Bool
+    let conflicts: [ConcurrentFileConflict]
     let allThreads: [FfiThreadRow]
     let visiblePanes: [(slot: Int, thread: FfiThreadRow)]
     let projectTitle: (String) -> String
@@ -662,6 +777,11 @@ private struct GridThreadCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let thread {
+                if !thread.isLiveRun && thread.isUnread && !hasAttention {
+                    Rectangle()
+                        .fill(theme.folderBlue)
+                        .frame(height: 2.5)
+                }
                 cardHeader(thread: thread)
                 Divider().opacity(0.5)
 
@@ -689,7 +809,7 @@ private struct GridThreadCard: View {
         .background(theme.surface, in: RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
-                .strokeBorder(borderColor, lineWidth: hasAttention ? 1.25 : 0.75)
+                .strokeBorder(borderColor, lineWidth: (hasAttention || isFocusedSlot || !conflicts.isEmpty) ? 1.5 : 0.75)
         )
         .clipShape(RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
     }
@@ -699,8 +819,11 @@ private struct GridThreadCard: View {
     }
 
     private var borderColor: Color {
+        if !conflicts.isEmpty { return theme.statusDanger.opacity(0.70) }
         if hasAttention { return theme.statusWarning.opacity(0.55) }
+        if isFocusedSlot { return theme.accent.opacity(0.85) }
         if thread?.isLiveRun == true { return theme.statusRunning.opacity(0.35) }
+        if thread?.isUnread == true { return theme.folderBlue.opacity(0.48) }
         return theme.subtleBorder
     }
 
@@ -754,6 +877,26 @@ private struct GridThreadCard: View {
                             .font(.system(size: 9))
                             .foregroundStyle(theme.accent.opacity(0.85))
                             .help("Pinned to this slot")
+                    }
+
+                    if !thread.isLiveRun && thread.isUnread && !hasAttention {
+                        Text("Done")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(theme.folderBlue)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(theme.folderBlue.opacity(0.14), in: Capsule())
+                    }
+
+                    if !conflicts.isEmpty {
+                        let summary = conflicts.map(\.filePath).joined(separator: ", ")
+                        Label("\(conflicts.count) conflict", systemImage: "exclamationmark.octagon.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(theme.statusDangerText)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(theme.statusDanger.opacity(0.16), in: Capsule())
+                            .help("Concurrent edits in same checkout: \(summary)")
                     }
                 }
 

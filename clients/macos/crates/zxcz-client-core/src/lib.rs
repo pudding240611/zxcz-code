@@ -36,7 +36,8 @@ use zxcz_render::RenderCache;
 use zxcz_sync::{
     AttentionEvent, CachedThreadSeed, CheckpointTurnSummary, ConnectionState, HudSummary,
     ModelSelectionOption, ModelSelectionOptionValue, PendingQuestion, PendingQuestionOption,
-    PendingRequestCard, QueuedRunSummary, ResolvedKeybindingRuleView, SessionCredentials,
+    PendingRequestCard, QueuedRunSummary, ResolvedKeybindingRuleView, RollbackTarget,
+    SessionCredentials,
     ShellPendingRequest, SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SubagentSummary,
     SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel,
     ThreadMetadata, ThreadModelSelection, ThreadStore, ThreadVisit, TranscriptRow,
@@ -46,7 +47,8 @@ use zxcz_wire::methods;
 use zxcz_wire::{
     DismissUserInputCommand, DispatchMessageCommand, DispatchMode, InterruptRunCommand,
     RespondRuntimeRequestCommand, ReviewDiffPreviewInput, ReviewDiffPreviewResult,
-    SubscribeThreadInput, ThreadStreamItem, get_full_thread_diff_payload_with_options,
+    SubscribeThreadInput, ThreadStreamItem, checkpoint_rollback_command,
+    get_full_thread_diff_payload_with_options,
     get_turn_diff_payload, launch_thread_payload, optimization_proposals_list_payload,
     optimization_proposals_triage_payload, queue_resume_command,
     queued_message_promote_to_steer_command, queued_run_cancel_command, queued_run_edit_command,
@@ -725,6 +727,13 @@ pub struct FfiCheckpointTurn {
     pub prompt_preview: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRollbackTarget {
+    pub scope_id: String,
+    pub checkpoint_id: String,
+    pub can_restore_files: bool,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiReviewDiffPreview {
     pub parsed: FfiParsedDiff,
@@ -787,6 +796,16 @@ impl From<CheckpointTurnSummary> for FfiCheckpointTurn {
             turn_count: value.turn_count,
             run_id: value.run_id,
             prompt_preview: value.prompt_preview,
+        }
+    }
+}
+
+impl From<RollbackTarget> for FfiRollbackTarget {
+    fn from(value: RollbackTarget) -> Self {
+        Self {
+            scope_id: value.scope_id,
+            checkpoint_id: value.checkpoint_id,
+            can_restore_files: value.can_restore_files,
         }
     }
 }
@@ -1717,11 +1736,20 @@ impl ZxczClientCore {
     }
 
     pub fn render_markdown(&self, item_id: String, markdown: String) -> Vec<FfiRenderedBlock> {
+        self.render_markdown_streaming(item_id, markdown, false)
+    }
+
+    pub fn render_markdown_streaming(
+        &self,
+        item_id: String,
+        markdown: String,
+        is_streaming: bool,
+    ) -> Vec<FfiRenderedBlock> {
         let Ok(mut guard) = self.render_cache.lock() else {
             return Vec::new();
         };
         guard
-            .get_or_parse(&item_id, &markdown)
+            .get_or_parse_with_streaming(&item_id, &markdown, is_streaming)
             .into_iter()
             .map(Into::into)
             .collect()
@@ -1816,6 +1844,42 @@ impl ZxczClientCore {
             .into_iter()
             .map(FfiCheckpointTurn::from)
             .collect()
+    }
+
+    pub fn resolve_rollback_target(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        run_id: String,
+    ) -> Option<FfiRollbackTarget> {
+        let Ok((active_env, handle)) = self.active_env_and_handle() else {
+            return None;
+        };
+        if active_env != environment_id {
+            return None;
+        }
+        self.runtime
+            .block_on(handle.rollback_target_for_run(&thread_id, &run_id))
+            .map(FfiRollbackTarget::from)
+    }
+
+    pub fn rollback_checkpoint(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        scope_id: String,
+        checkpoint_id: String,
+        restore_files: bool,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let payload = checkpoint_rollback_command(
+            &thread_id,
+            &scope_id,
+            &checkpoint_id,
+            restore_files,
+        );
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
     }
 
     pub fn get_turn_diff(

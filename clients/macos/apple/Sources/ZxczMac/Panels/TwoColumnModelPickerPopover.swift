@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Compact 2-column Provider -> Model selector popover with cross-provider search
-/// and an Antigravity-style expandable "View Usage" side panel.
+/// Keyboard-first 2-column Provider -> Model selector popover with favorite pinning,
+/// IME-safe `↑/↓/⌃N/⌃P/↩/⎋` navigation, CamelCase/abbreviation fuzzy matching,
+/// capability badges, and expandable "View Usage" quota side panel.
 struct TwoColumnModelPickerPopover: View {
     let providers: [FfiProviderEntry]
     let currentProviderInstanceId: String?
@@ -9,17 +10,30 @@ struct TwoColumnModelPickerPopover: View {
     var isTurnRunning: Bool = false
     var quotaAccounts: [FfiQuotaAccount] = []
     var allProviderInstanceIds: Set<String> = []
+    var clearSelectionLabel: String? = nil
+    var onClearSelection: (() -> Void)? = nil
     var onRefreshProviders: (() -> Void)? = nil
     var onRefreshUsageLimits: (() -> Void)? = nil
     var onAuthenticateProvider: ((FfiProviderEntry) -> Void)? = nil
     let onSelect: (FfiProviderEntry, FfiProviderModel) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+    @State private var prefs = MacPreferences.shared
     @State private var selectedProviderId: String = ""
     @State private var query: String = ""
+    @State private var highlightedIndex: Int = 0
     @State private var showUsagePanel: Bool = false
+    @State private var armedHover = PaletteArmedHover()
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
+    private struct ModelEntry: Identifiable {
+        let provider: FfiProviderEntry
+        let model: FfiProviderModel
+        let isFavorite: Bool
+        var id: String { "\(provider.instanceId)::\(model.slug)" }
+    }
 
     private var activeProvider: FfiProviderEntry? {
         providers.first(where: { $0.instanceId == selectedProviderId }) ?? providers.first
@@ -64,26 +78,65 @@ struct TwoColumnModelPickerPopover: View {
             || label.hasSuffix("/\(model.slug)")
     }
 
-    private var searchMatches: [(provider: FfiProviderEntry, model: FfiProviderModel)] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return [] }
-        var out: [(FfiProviderEntry, FfiProviderModel)] = []
+    private var favoriteEntries: [ModelEntry] {
+        var result: [ModelEntry] = []
+        for favKey in prefs.favoriteModelKeys {
+            let parts = favKey.components(separatedBy: "::")
+            guard parts.count == 2,
+                  let provider = providers.first(where: { $0.instanceId == parts[0] }),
+                  let model = provider.models.first(where: { $0.slug == parts[1] }) else { continue }
+            result.append(ModelEntry(provider: provider, model: model, isFavorite: true))
+        }
+        return result
+    }
+
+    private var searchMatches: [ModelEntry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        var ranked: [(ModelEntry, Double)] = []
         for p in providers {
             let providerMatched = ProviderAuthHealth.providerMatchesSearchQuery(
-                query: q,
+                query: trimmed,
                 displayName: p.displayName,
                 instanceId: p.instanceId,
                 driver: p.driver
             )
             for m in p.models {
-                if providerMatched
-                    || m.name.lowercased().contains(q)
-                    || m.slug.lowercased().contains(q) {
-                    out.append((p, m))
+                let secondary = "\(m.slug) \(p.displayName) \(p.driver)"
+                let base: Double
+                if let fuzzy = PaletteFuzzyMatcher.score(query: trimmed, candidate: m.name, secondary: secondary) {
+                    base = fuzzy
+                } else if providerMatched {
+                    base = 10
+                } else {
+                    continue
                 }
+                let isFav = prefs.isFavoriteModel(providerInstanceId: p.instanceId, modelSlug: m.slug)
+                let score = base + (isFav ? 45 : 0)
+                ranked.append((ModelEntry(provider: p, model: m, isFavorite: isFav), score))
             }
         }
-        return out
+        return ranked.sorted { $0.1 > $1.1 }.map(\.0)
+    }
+
+    private var visibleModelsForActiveProvider: [ModelEntry] {
+        guard let provider = activeProvider else { return [] }
+        let entries = provider.models.map { m in
+            ModelEntry(
+                provider: provider,
+                model: m,
+                isFavorite: prefs.isFavoriteModel(providerInstanceId: provider.instanceId, modelSlug: m.slug)
+            )
+        }
+        // Pin starred models to the top of the provider's model list while preserving order within each group.
+        let favs = entries.filter(\.isFavorite)
+        let rest = entries.filter { !$0.isFavorite }
+        return favs + rest
+    }
+
+    private var activeKeyboardList: [ModelEntry] {
+        let isSearching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return isSearching ? searchMatches : visibleModelsForActiveProvider
     }
 
     private var matchingAuthProviders: [(provider: FfiProviderEntry, notice: ThreadProviderAuthNotice)] {
@@ -110,15 +163,35 @@ struct TwoColumnModelPickerPopover: View {
     }
 
     var body: some View {
+        let isSearching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let keyboardList = activeKeyboardList
+        let safeIdx = keyboardList.isEmpty ? 0 : min(max(highlightedIndex, 0), keyboardList.count - 1)
+
         VStack(spacing: 0) {
-            // Search header
+            // IME-safe keyboard-first search header
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(theme.textTertiary)
-                TextField("Search models or providers…", text: $query)
-                    .textFieldStyle(.plain)
-                    .font(AppTypography.callout)
+                PaletteSearchField(
+                    text: $query,
+                    placeholder: "Search models or providers… (↑↓ ↩)",
+                    fontSize: 12.5,
+                    move: { down in
+                        guard !keyboardList.isEmpty else { return }
+                        armedHover.disarmForKeyboardNavigation(currentHoverId: keyboardList[safeIdx].id)
+                        let delta = down ? 1 : -1
+                        highlightedIndex = (safeIdx + delta + keyboardList.count) % keyboardList.count
+                    },
+                    submit: {
+                        guard !keyboardList.isEmpty else { return }
+                        let target = keyboardList[safeIdx]
+                        guard !isProviderLockedMidTurn(target.provider) else { return }
+                        onSelect(target.provider, target.model)
+                    },
+                    cancel: { dismiss() }
+                )
+                .frame(height: 20)
                 if !query.isEmpty {
                     Button { query = "" } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -126,6 +199,13 @@ struct TwoColumnModelPickerPopover: View {
                             .foregroundStyle(theme.textTertiary)
                     }
                     .buttonStyle(.plain)
+                }
+                if let clearLabel = clearSelectionLabel, let onClearSelection {
+                    Button(clearLabel) {
+                        onClearSelection()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
                 }
                 if let onRefreshProviders {
                     Button {
@@ -145,106 +225,109 @@ struct TwoColumnModelPickerPopover: View {
 
             Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
 
-            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if isSearching {
                 let matches = searchMatches
                 let authProviders = matchingAuthProviders
                 if matches.isEmpty && authProviders.isEmpty {
                     ContentUnavailableView("No Matching Models", systemImage: "cpu")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 4) {
-                            if !authProviders.isEmpty {
-                                ForEach(authProviders, id: \.provider.instanceId) { item in
-                                    let isExpired = item.notice.kind == .reauthRequired
-                                    let tint = isExpired ? theme.statusDanger : theme.statusWarning
-                                    HStack(spacing: 8) {
-                                        Image(systemName: isExpired ? "exclamationmark.triangle.fill" : "person.badge.key.fill")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(tint)
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(item.provider.displayName)
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .foregroundStyle(theme.textPrimary)
-                                                .lineLimit(1)
-                                            Text(isExpired ? "Authentication expired" : "Not signed in")
-                                                .font(AppTypography.micro)
-                                                .foregroundStyle(isExpired ? theme.statusDangerText : theme.statusWarningText)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer(minLength: 6)
-                                        if let onAuthenticateProvider {
-                                            Button(isExpired ? "Re-authenticate" : "Sign In") {
-                                                onAuthenticateProvider(item.provider)
-                                            }
-                                            .buttonStyle(.borderedProminent)
-                                            .tint(isExpired ? theme.statusDanger : theme.accent)
-                                            .controlSize(.mini)
-                                        }
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 7)
-                                    .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
-                                            .strokeBorder(tint.opacity(0.24), lineWidth: 0.75)
-                                    )
-                                }
-                                if !matches.isEmpty {
-                                    Divider().opacity(0.45).padding(.vertical, 2)
-                                }
-                            }
-                            ForEach(Array(matches.enumerated()), id: \.offset) { _, item in
-                                let isCurrent = isCurrentSelection(provider: item.provider, model: item.model)
-                                let locked = isProviderLockedMidTurn(item.provider)
-                                let needsReauth = item.provider.isReauthRequired
-                                Button {
-                                    guard !locked else { return }
-                                    onSelect(item.provider, item.model)
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(item.model.name)
-                                                .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
-                                                .foregroundStyle(locked ? theme.textTertiary : theme.textPrimary)
-                                            HStack(spacing: 5) {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 2) {
+                                if !authProviders.isEmpty {
+                                    ForEach(authProviders, id: \.provider.instanceId) { item in
+                                        let isExpired = item.notice.kind == .reauthRequired
+                                        let tint = isExpired ? theme.statusDanger : theme.statusWarning
+                                        HStack(spacing: 8) {
+                                            Image(systemName: isExpired ? "exclamationmark.triangle.fill" : "person.badge.key.fill")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(tint)
+                                            VStack(alignment: .leading, spacing: 1) {
                                                 Text(item.provider.displayName)
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                    .foregroundStyle(theme.textPrimary)
+                                                    .lineLimit(1)
+                                                Text(isExpired ? "Authentication expired" : "Not signed in")
                                                     .font(AppTypography.micro)
-                                                    .foregroundStyle(needsReauth ? theme.statusDangerText : theme.textSecondary)
-                                                if needsReauth {
-                                                    Text("Re-auth")
-                                                        .font(.system(size: 9, weight: .semibold))
-                                                        .foregroundStyle(theme.statusDangerText)
-                                                        .padding(.horizontal, 4)
-                                                        .padding(.vertical, 0.5)
-                                                        .background(theme.statusDanger.opacity(0.14), in: Capsule())
+                                                    .foregroundStyle(isExpired ? theme.statusDangerText : theme.statusWarningText)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer(minLength: 6)
+                                            if let onAuthenticateProvider {
+                                                Button(isExpired ? "Re-authenticate" : "Sign In") {
+                                                    onAuthenticateProvider(item.provider)
                                                 }
+                                                .buttonStyle(.borderedProminent)
+                                                .tint(isExpired ? theme.statusDanger : theme.accent)
+                                                .controlSize(.mini)
                                             }
                                         }
-                                        Spacer()
-                                        if locked {
-                                            Image(systemName: "lock.fill")
-                                                .font(.system(size: 9.5))
-                                                .foregroundStyle(theme.textTertiary)
-                                        } else if isCurrent {
-                                            Image(systemName: "checkmark")
-                                                .font(.system(size: 10.5, weight: .semibold))
-                                                .foregroundStyle(theme.accent)
-                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 7)
+                                        .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                                                .strokeBorder(tint.opacity(0.24), lineWidth: 0.75)
+                                        )
                                     }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .interactiveRowBackground(isSelected: isCurrent, cornerRadius: AppRadius.sm)
+                                    if !matches.isEmpty {
+                                        Divider().opacity(0.45).padding(.vertical, 2)
+                                    }
                                 }
-                                .buttonStyle(.plain)
-                                .disabled(locked)
-                                .help(locked ? "Wait for the current turn to finish before switching providers." : "")
+                                ForEach(Array(matches.enumerated()), id: \.element.id) { idx, item in
+                                    modelRow(item, isHighlighted: idx == safeIdx, showProviderSubtitle: true)
+                                        .id(idx)
+                                        .onHover { hovering in
+                                            if hovering, armedHover.handleHover(id: item.id) {
+                                                highlightedIndex = idx
+                                            }
+                                        }
+                                }
                             }
+                            .padding(8)
                         }
-                        .padding(8)
+                        .onChange(of: highlightedIndex) { _, next in
+                            proxy.scrollTo(next, anchor: .center)
+                        }
                     }
                 }
             } else {
+                // Global pinned favorites bar (when user starred >= 1 model)
+                if !favoriteEntries.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.yellow)
+                            ForEach(favoriteEntries) { fav in
+                                let locked = isProviderLockedMidTurn(fav.provider)
+                                let current = isCurrentSelection(provider: fav.provider, model: fav.model)
+                                Button {
+                                    guard !locked else { return }
+                                    onSelect(fav.provider, fav.model)
+                                } label: {
+                                    Text(fav.model.name)
+                                        .font(.system(size: 10.5, weight: current ? .semibold : .medium))
+                                        .foregroundStyle(locked ? theme.textTertiary : (current ? theme.accentText : theme.textPrimary))
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(current ? theme.accentSoft : theme.bgSubtle, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(current ? theme.accentBorder : theme.hairlineBorder, lineWidth: 0.65))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(locked)
+                                .help("\(fav.provider.displayName) · \(fav.model.slug)")
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                    }
+                    .background(theme.bgHeader.opacity(0.65))
+                    Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
+                }
+
                 HStack(spacing: 0) {
                     // Left column: Providers
                     ScrollView {
@@ -265,6 +348,7 @@ struct TwoColumnModelPickerPopover: View {
                                 }()
                                 Button {
                                     selectedProviderId = provider.instanceId
+                                    highlightedIndex = 0
                                 } label: {
                                     HStack(spacing: 7) {
                                         Circle()
@@ -314,6 +398,7 @@ struct TwoColumnModelPickerPopover: View {
                     // Right column: Models for selected Provider
                     if let provider = activeProvider {
                         let locked = isProviderLockedMidTurn(provider)
+                        let entries = visibleModelsForActiveProvider
                         let authNotice = provider.threadAuthNotice
                         VStack(spacing: 0) {
                             if let authNotice, let onAuthenticateProvider {
@@ -357,7 +442,7 @@ struct TwoColumnModelPickerPopover: View {
                                 .background(Color.orange.opacity(0.1))
                                 Divider().opacity(0.5)
                             }
-                            if provider.models.isEmpty {
+                            if entries.isEmpty {
                                 VStack(spacing: 8) {
                                     Image(systemName: authNotice != nil ? "person.badge.key" : "cpu")
                                         .font(.system(size: 18))
@@ -374,43 +459,24 @@ struct TwoColumnModelPickerPopover: View {
                                 .padding(16)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                             } else {
-                                ScrollView {
-                                    LazyVStack(alignment: .leading, spacing: 2) {
-                                        ForEach(provider.models, id: \.slug) { model in
-                                            let isCurrent = isCurrentSelection(provider: provider, model: model)
-                                            Button {
-                                                guard !locked else { return }
-                                                onSelect(provider, model)
-                                            } label: {
-                                                HStack(spacing: 8) {
-                                                    VStack(alignment: .leading, spacing: 1) {
-                                                        Text(model.name)
-                                                            .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
-                                                            .foregroundStyle(locked ? theme.textTertiary : theme.textPrimary)
-                                                            .lineLimit(1)
-                                                        if model.slug != model.name {
-                                                            Text(model.slug)
-                                                                .font(AppTypography.monoCaption)
-                                                                .foregroundStyle(theme.textSecondary)
-                                                                .lineLimit(1)
+                                ScrollViewReader { proxy in
+                                    ScrollView {
+                                        LazyVStack(alignment: .leading, spacing: 2) {
+                                            ForEach(Array(entries.enumerated()), id: \.element.id) { idx, item in
+                                                modelRow(item, isHighlighted: idx == safeIdx, showProviderSubtitle: false)
+                                                    .id(idx)
+                                                    .onHover { hovering in
+                                                        if hovering, armedHover.handleHover(id: item.id) {
+                                                            highlightedIndex = idx
                                                         }
                                                     }
-                                                    Spacer(minLength: 4)
-                                                    if isCurrent {
-                                                        Image(systemName: "checkmark")
-                                                            .font(.system(size: 10.5, weight: .semibold))
-                                                            .foregroundStyle(theme.accent)
-                                                    }
-                                                }
-                                                .padding(.horizontal, 9)
-                                                .padding(.vertical, 6)
-                                                .interactiveRowBackground(isSelected: isCurrent, cornerRadius: AppRadius.sm)
                                             }
-                                            .buttonStyle(.plain)
-                                            .disabled(locked)
                                         }
+                                        .padding(7)
                                     }
-                                    .padding(7)
+                                    .onChange(of: highlightedIndex) { _, next in
+                                        proxy.scrollTo(next, anchor: .center)
+                                    }
                                 }
                                 .frame(maxWidth: .infinity)
                             }
@@ -422,8 +488,6 @@ struct TwoColumnModelPickerPopover: View {
 
             Divider().opacity(0.6)
 
-            // Antigravity-style "View Usage ›" footer row opening a dedicated trailing sub-popover
-            // so the outer NSPopover keeps a constant width and never clips.
             Button {
                 showUsagePanel.toggle()
                 if showUsagePanel {
@@ -459,8 +523,11 @@ struct TwoColumnModelPickerPopover: View {
                     .frame(minHeight: 160, maxHeight: 340)
             }
         }
-        .frame(width: 460, height: 356)
+        .frame(width: 480, height: 376)
         .background(theme.bgApp)
+        .onChange(of: query) { _, _ in
+            highlightedIndex = 0
+        }
         .onAppear {
             if selectedProviderId.isEmpty {
                 if let currentId = currentProviderInstanceId,
@@ -476,7 +543,93 @@ struct TwoColumnModelPickerPopover: View {
                     selectedProviderId = providers.first?.instanceId ?? ""
                 }
             }
+            if let currentIdx = visibleModelsForActiveProvider.firstIndex(where: { isCurrentSelection(provider: $0.provider, model: $0.model) }) {
+                highlightedIndex = currentIdx
+            }
         }
+    }
+
+    private func modelRow(_ item: ModelEntry, isHighlighted: Bool, showProviderSubtitle: Bool) -> some View {
+        let isCurrent = isCurrentSelection(provider: item.provider, model: item.model)
+        let locked = isProviderLockedMidTurn(item.provider)
+        let supportsReasoning = !item.model.reasoningOptions.isEmpty
+        let needsReauth = item.provider.isReauthRequired
+
+        return HStack(spacing: 6) {
+            Button {
+                prefs.toggleFavoriteModel(providerInstanceId: item.provider.instanceId, modelSlug: item.model.slug)
+            } label: {
+                Image(systemName: item.isFavorite ? "star.fill" : "star")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(item.isFavorite ? Color.yellow : theme.textTertiary.opacity(0.55))
+                    .frame(width: 18, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(item.isFavorite ? "Unpin favorite model" : "Pin model to favorites")
+
+            Button {
+                guard !locked else { return }
+                onSelect(item.provider, item.model)
+            } label: {
+                HStack(spacing: 7) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 5) {
+                            Text(item.model.name)
+                                .font(.system(size: 12, weight: (isCurrent || isHighlighted) ? .semibold : .regular))
+                                .foregroundStyle(locked ? .tertiary : .primary)
+                                .lineLimit(1)
+                            if supportsReasoning {
+                                Text("Think")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(theme.statusInfoText)
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1)
+                                    .background(theme.statusInfo.opacity(0.14), in: Capsule())
+                            }
+                        }
+                        if showProviderSubtitle {
+                            HStack(spacing: 5) {
+                                Text("\(item.provider.displayName) · \(item.model.slug)")
+                                    .font(AppTypography.micro)
+                                    .foregroundStyle(needsReauth ? theme.statusDangerText : theme.textSecondary)
+                                    .lineLimit(1)
+                                if needsReauth {
+                                    Text("Re-auth")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(theme.statusDangerText)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 0.5)
+                                        .background(theme.statusDanger.opacity(0.14), in: Capsule())
+                                }
+                            }
+                        } else if item.model.slug != item.model.name {
+                            Text(item.model.slug)
+                                .font(AppTypography.monoCaption)
+                                .foregroundStyle(theme.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if locked {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.tertiary)
+                    } else if isCurrent {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(theme.accent)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(locked)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5.5)
+        .interactiveRowBackground(isSelected: isHighlighted || isCurrent, cornerRadius: AppRadius.sm)
+        .help(locked ? "Wait for the current turn to finish before switching providers." : "")
     }
 
     private var usageSidePanel: some View {

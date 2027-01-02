@@ -461,3 +461,35 @@ struct ComposerAttachmentStore<Item: Identifiable & Equatable> {
         return activeVisit?.origin == origin
     }
 }
+
+/// Preserves prompts that failed to send during transient network/server drops so they are never lost.
+struct ComposerOutboxEntry: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let environmentId: String
+    let threadId: String
+    let text: String
+    let dispatchMode: String
+    let targetRunId: String?
+    let failureReason: String
+    let createdAt: Date
+
+    init(
+        id: UUID = UUID(),
+        environmentId: String,
+        threadId: String,
+        text: String,
+        dispatchMode: String,
+        targetRunId: String? = nil,
+        failureReason: String,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.environmentId = environmentId
+        self.threadId = threadId
+        self.text = text
+        self.dispatchMode = dispatchMode
+        self.targetRunId = targetRunId
+        self.failureReason = failureReason
+        self.createdAt = createdAt
+    }
+}

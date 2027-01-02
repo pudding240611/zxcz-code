@@ -489,6 +489,42 @@ extension ClientStore {
         }
     }
 
+    func resolveRollbackTarget(threadId: String, runId: String) -> FfiRollbackTarget? {
+        guard let envId = activeProfile?.environmentId, !runId.isEmpty else { return nil }
+        return core.resolveRollbackTarget(environmentId: envId, threadId: threadId, runId: runId)
+    }
+
+    func rollbackToCheckpoint(
+        threadId: String,
+        target: FfiRollbackTarget,
+        restoreFiles: Bool,
+        restoredPrompt: String,
+        secondary: Bool = false
+    ) {
+        guard let envId = activeProfile?.environmentId else { return }
+        let generation = connectionGeneration
+        Task {
+            do {
+                try await runTypedCore(environmentId: envId, on: generation) { core, env in
+                    try core.rollbackCheckpoint(
+                        environmentId: env,
+                        threadId: threadId,
+                        scopeId: target.scopeId,
+                        checkpointId: target.checkpointId,
+                        restoreFiles: restoreFiles
+                    )
+                }
+                guard connectionGeneration == generation, activeProfile?.environmentId == envId else { return }
+                if !restoredPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    reusePromptInActiveComposer(restoredPrompt, secondary: secondary)
+                }
+                refreshActiveDiff()
+            } catch {
+                showPaneError(error.localizedDescription, secondary: secondary)
+            }
+        }
+    }
+
     func forkThreadFromResponse(_ responseExcerpt: String, runId: String? = nil, secondary: Bool = false) {
         let sourceTid = secondary ? secondaryThreadId : selectedThreadId
         guard let tid = sourceTid,
@@ -653,6 +689,70 @@ extension ClientStore {
 
     // MARK: - Rich Message Dispatch (Attachments + Queue/Steer)
 
+    private static func isSteerRejectionMessage(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        return lower.contains("steer")
+            || lower.contains("not steerable")
+            || lower.contains("no active run")
+            || lower.contains("run_not_active")
+            || lower.contains("already finished")
+            || lower.contains("not running")
+    }
+
+    @discardableResult
+    func retryOutboxItem(_ entry: ComposerOutboxEntry, secondary: Bool = false) -> Task<Void, Never>? {
+        guard activeProfile?.environmentId == entry.environmentId else { return nil }
+        let thread = secondary ? secondaryThread : activeThread
+        let hasActiveRun = thread?.threadId == entry.threadId && thread?.activeRunId != nil
+        let steerableRunId = thread?.threadId == entry.threadId ? thread?.steerableRunId : nil
+        let dispatchMode: String
+        let targetRunId: String?
+        if entry.dispatchMode == "steer_active", let steerableRunId {
+            dispatchMode = "steer_active"
+            targetRunId = steerableRunId
+        } else if hasActiveRun {
+            dispatchMode = "queue_after_active"
+            targetRunId = nil
+        } else {
+            dispatchMode = "start_immediately"
+            targetRunId = nil
+        }
+        let generation = connectionGeneration
+        discardOutboxItem(id: entry.id, threadId: entry.threadId)
+        return Task {
+            do {
+                _ = try await self.sendRichMessage(
+                    environmentId: entry.environmentId,
+                    on: generation,
+                    threadId: entry.threadId,
+                    text: entry.text,
+                    images: [],
+                    dispatchMode: dispatchMode,
+                    targetRunId: targetRunId
+                )
+            } catch {
+                if self.connectionGeneration == generation,
+                   self.activeProfile?.environmentId == entry.environmentId,
+                   !(error is CancellationError) {
+                    let friendly = Self.friendlyError(error)
+                    self.stashOutboxItem(
+                        environmentId: entry.environmentId,
+                        threadId: entry.threadId,
+                        text: entry.text,
+                        dispatchMode: dispatchMode,
+                        targetRunId: targetRunId,
+                        failureReason: friendly
+                    )
+                    self.reportThreadError(
+                        friendly,
+                        for: ComposerDraftState.Origin(environment: entry.environmentId, thread: entry.threadId),
+                        secondary: secondary
+                    )
+                }
+            }
+        }
+    }
+
     @discardableResult
     func submitRichMessage(
         on visit: ComposerDraftState.Visit,
@@ -681,15 +781,37 @@ extension ClientStore {
                     self.finishRichSend(session, dispatched: false, draftCleared: false, secondary: secondary)
                     return
                 }
-                let draftCleared = try await self.sendRichMessage(
-                    environmentId: environmentId,
-                    on: generation,
-                    threadId: threadId,
-                    text: text,
-                    images: sendImages,
-                    dispatchMode: dispatchMode,
-                    targetRunId: targetRunId
-                )
+                let draftCleared: Bool
+                do {
+                    draftCleared = try await self.sendRichMessage(
+                        environmentId: environmentId,
+                        on: generation,
+                        threadId: threadId,
+                        text: text,
+                        images: sendImages,
+                        dispatchMode: dispatchMode,
+                        targetRunId: targetRunId
+                    )
+                } catch {
+                    // Auto-fallback: if steer_active was rejected (e.g. turn ended mid-flight), queue safely instead.
+                    if dispatchMode == "steer_active",
+                       !(error is CancellationError),
+                       Self.isSteerRejectionMessage(error.localizedDescription),
+                       self.connectionGeneration == generation,
+                       self.activeProfile?.environmentId == environmentId {
+                        draftCleared = try await self.sendRichMessage(
+                            environmentId: environmentId,
+                            on: generation,
+                            threadId: threadId,
+                            text: text,
+                            images: sendImages,
+                            dispatchMode: "queue_after_active",
+                            targetRunId: nil
+                        )
+                    } else {
+                        throw error
+                    }
+                }
                 // Dispatch succeeded (server ACKed); honor the clear for this submission ID even after a reconnect.
                 self.finishRichSend(session, dispatched: true, draftCleared: draftCleared, secondary: secondary)
             } catch {
@@ -697,10 +819,21 @@ extension ClientStore {
                 if self.connectionGeneration == generation,
                    self.activeProfile?.environmentId == environmentId,
                    !(error is CancellationError) {
+                    let friendly = Self.friendlyError(error)
+                    if sendImages.isEmpty && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.stashOutboxItem(
+                            environmentId: environmentId,
+                            threadId: threadId,
+                            text: text,
+                            dispatchMode: dispatchMode,
+                            targetRunId: targetRunId,
+                            failureReason: friendly
+                        )
+                    }
                     // Draft writes, attachment uploads (environment HTTP auth), and dispatch calls without
                     // an authoritative server provider ID stay unbound so they are never misattributed.
                     self.reportThreadError(
-                        error.localizedDescription,
+                        friendly,
                         for: origin,
                         secondary: secondary,
                         originProviderInstanceId: nil

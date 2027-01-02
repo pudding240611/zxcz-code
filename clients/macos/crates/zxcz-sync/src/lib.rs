@@ -21,7 +21,8 @@ pub use supervisor::{
 };
 pub use thread::{
     CachedThreadSeed, CheckpointTurnSummary, ModelSelectionOption, ModelSelectionOptionValue,
-    PendingQuestion, PendingQuestionOption, PendingRequestCard, QueuedRunSummary, SubagentSummary,
+    PendingQuestion, PendingQuestionOption, PendingRequestCard, QueuedRunSummary, RollbackTarget,
+    SubagentSummary,
     ThreadApplyOutcome, ThreadDelta, ThreadDetailViewModel, ThreadMetadata, ThreadModelSelection,
     ThreadProviderError, ThreadStore, ThreadUpdate, ThreadVisit, TranscriptRow,
     TranscriptRowTextAppend, apply_domain_event, apply_domain_event_with_options,

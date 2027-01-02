@@ -76,6 +76,17 @@ fi
 if [[ -f "$APPLE_DIR/Resources/PrivacyInfo.xcprivacy" ]]; then
   cp "$APPLE_DIR/Resources/PrivacyInfo.xcprivacy" "$APP_BUNDLE/Contents/Resources/PrivacyInfo.xcprivacy"
 fi
+# Bundle all SwiftPM resource bundles (e.g. SwiftMath_SwiftMath.bundle for LaTeX math fonts).
+BIN_DIR="$(dirname "$BIN_PATH")"
+shopt -s nullglob
+for res_bundle in "$BIN_DIR"/*.bundle; do
+  ditto "$res_bundle" "$APP_BUNDLE/Contents/Resources/$(basename "$res_bundle")"
+done
+shopt -u nullglob
+if [[ ! -d "$APP_BUNDLE/Contents/Resources/SwiftMath_SwiftMath.bundle" ]]; then
+  echo "ERROR: Missing SwiftMath_SwiftMath.bundle in $APP_BUNDLE/Contents/Resources" >&2
+  exit 1
+fi
 # Do NOT copy legacy `.appiconset`-compiled `Assets.car` or set `CFBundleIconName`:
 # on macOS 26 (Tahoe), `ISBundleIdentifierIcon` (used by NotificationCenter) resolves
 # `ISMultisizedAppAssetCatalogResource` to a blank placeholder when built outside Xcode's

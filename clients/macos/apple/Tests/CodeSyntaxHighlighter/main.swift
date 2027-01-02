@@ -76,4 +76,15 @@ check(stats.lines <= 2_048 && stats.blocks <= 192, "2-tier LRU counts must stay 
 check(CodeSyntaxHighlighter.cachedHighlight("let lru_line_0 = 0", language: "swift", colorScheme: .dark) == nil, "Oldest single-line entry must evict past 2,048")
 check(CodeSyntaxHighlighter.cachedHighlight("let lru_line_2199 = 2199", language: "swift", colorScheme: .dark) != nil, "Newest single-line entry must remain cached")
 
-print("CodeSyntaxHighlighter UTF-8/UTF-16 and 2-tier LRU tests passed.")
+// Verify 4KB chunked incremental highlighting keeps full syntax colors above the old 24KB cliff (e.g. 36KB file)
+let largeSwift = String(repeating: "func compute(_ n: Int) -> Int { return n + 42 } // 🚀\n", count: 700)
+check(largeSwift.utf8.count > 32_000, "Large Swift sample must exceed 24KB cliff")
+let largeNS = CodeSyntaxHighlighter.highlightNSAttributed(largeSwift, language: "swift", colorScheme: .dark, fontSize: 12.0)
+check(largeNS.string == largeSwift && largeNS.length == largeSwift.utf16.count, "Chunked large highlight must preserve exact UTF-16 length")
+let tailRange = (largeNS.string as NSString).range(of: "return", options: .backwards)
+let tailPlainRange = (largeNS.string as NSString).range(of: "// 🚀", options: .backwards)
+let tailKeywordColor = largeNS.attribute(.foregroundColor, at: tailRange.location, effectiveRange: nil) as? NSColor
+let tailCommentColor = largeNS.attribute(.foregroundColor, at: tailPlainRange.location, effectiveRange: nil) as? NSColor
+check(tailKeywordColor != nil && tailCommentColor != nil && tailKeywordColor != tailCommentColor, "Chunked highlighter must colorize tokens beyond 24KB")
+
+print("CodeSyntaxHighlighter UTF-8/UTF-16, 4KB chunking, and 2-tier LRU tests passed.")

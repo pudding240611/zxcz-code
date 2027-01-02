@@ -146,8 +146,33 @@ private func runCacheAndEstimationChecks(
     }
     check(detachedTextView.textStorage != nil && detachedTextView.layoutManager != nil && detachedTextView.textContainer != nil,
           "makeProseTextView() must retain TextKit 1 storage, layoutManager, and textContainer under -O")
+    check(detachedTextView.layoutManager is TranscriptInlineCodeLayoutManager,
+          "makeProseTextView() must install TranscriptInlineCodeLayoutManager for rounded inline code pills")
     check(detachedTextView.layoutManager?.backgroundLayoutEnabled == false,
           "makeProseTextView() must disable idle RunLoop backgroundLayoutEnabled")
+    let pillSegments = TranscriptRowRenderer.buildSegmentsFromBlocks(
+        body: "Use `Foo.swift` and `cn()`",
+        blocks: [
+            .paragraph(spans: [
+                FfiStyledSpan(text: "Use ", bold: false, italic: false, code: false, strikethrough: false, math: false, linkUrl: nil),
+                FfiStyledSpan(text: "Foo.swift", bold: false, italic: false, code: true, strikethrough: false, math: false, linkUrl: nil),
+                FfiStyledSpan(text: " and ", bold: false, italic: false, code: false, strikethrough: false, math: false, linkUrl: nil),
+                FfiStyledSpan(text: "cn()", bold: false, italic: false, code: true, strikethrough: false, math: false, linkUrl: nil),
+            ])
+        ],
+        style: baseStyle,
+        segmentStore: TranscriptSegmentAttributedStore(capacity: 16)
+    )
+    if case .prose(let attr, _)? = pillSegments.first {
+        let codeRange = (attr.string as NSString).range(of: "Foo.swift")
+        check(codeRange.location != NSNotFound, "Inline code text must remain verbatim")
+        check(attr.attribute(.zxczInlineCodePill, at: codeRange.location, effectiveRange: nil) != nil,
+              "Inline code span must carry .zxczInlineCodePill for rounded pill rendering")
+        check(attr.attribute(.backgroundColor, at: codeRange.location, effectiveRange: nil) == nil,
+              "Inline code span must not use raw rectangular .backgroundColor")
+    } else {
+        check(false, "Expected prose segment for inline code pill verification")
+    }
     detachedTextView.textStorage?.setAttributedString(NSAttributedString(string: "Hello TextKit"))
     check(detachedTextView.string == "Hello TextKit", "Prose NSTextView textStorage mutations must update string")
     if let container = detachedTextView.textContainer, let layoutManager = detachedTextView.layoutManager {
@@ -166,7 +191,13 @@ private func runCacheAndEstimationChecks(
         text: "Para 1\n\nPara 2\n\nPara 3\n\n```swift\nlet x = 1\n```\n\nPara 4"
     )
     poolCell.configure(entry: TranscriptRowEntry(row: multiSegRowA), style: baseStyle, renderMarkdown: renderMd, renderCache: poolRenderCache)
-    check(poolCell.segmentViews.count == 5, "Expected 5 segments (4 prose + 1 code card), got \(poolCell.segmentViews.count)")
+    check(poolCell.segmentViews.count == 3, "Expected 3 segments (coalesced prose + 1 code card + trailing prose), got \(poolCell.segmentViews.count)")
+    if let firstProse = poolCell.segmentViews.first as? NSTextView {
+        check(firstProse.string.contains("Para 1") && firstProse.string.contains("Para 2") && firstProse.string.contains("Para 3"),
+              "Contiguous prose paragraphs must coalesce into one cross-paragraph selectable NSTextView")
+    } else {
+        check(false, "Expected first coalesced segment to be NSTextView")
+    }
     let proseAllocsAfterFirst = TranscriptBaseCellView.makeProseTextViewCallCount
 
     let shortRow = makeRow(position: 1, id: "pool-short", type: "assistant_message", text: "Single short paragraph.")
@@ -182,9 +213,39 @@ private func runCacheAndEstimationChecks(
     )
     poolCell.prepareForReuse()
     poolCell.configure(entry: TranscriptRowEntry(row: multiSegRowB), style: baseStyle, renderMarkdown: renderMd, renderCache: poolRenderCache)
-    check(poolCell.segmentViews.count == 5, "Expanded recycled cell must rebind 5 segments")
+    check(poolCell.segmentViews.count == 3, "Expanded recycled cell must rebind 3 segments")
     check(TranscriptBaseCellView.makeProseTextViewCallCount == proseAllocsAfterFirst,
-          "Recycling an assistant cell across 5 -> 1 -> 5 segments must pool spare prose NSTextViews with 0 new allocations")
+          "Recycling an assistant cell across 3 -> 1 -> 3 segments must pool spare prose NSTextViews with 0 new allocations")
+
+    // 0b. Native GFM table card + display/inline LaTeX math block verification.
+    let richRow = makeRow(
+        position: 3,
+        id: "rich-table-math",
+        type: "assistant_message",
+        text: """
+        Inline formula $E = mc^2$ before table:
+
+        | Name | Latency | Status |
+        | :--- | ---: | :---: |
+        | Render | 1.2ms | OK |
+        | Layout | 0.8ms | OK |
+
+        $$
+        \\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}
+        $$
+        """
+    )
+    let richEntry = TranscriptRowEntry(row: richRow)
+    let richCell = TranscriptAssistantCellView(identifier: TranscriptRowKind.assistant.identifier)
+    richCell.configure(entry: richEntry, style: baseStyle, renderMarkdown: renderMd, renderCache: poolRenderCache)
+    check(richCell.segmentViews.contains { $0 is TranscriptTableCardView },
+          "GFM table markdown must render a native TranscriptTableCardView")
+    check(richCell.segmentViews.contains { $0 is TranscriptMathCardView },
+          "Display math block must render a native TranscriptMathCardView")
+    let richHeightA = TranscriptRowRenderer.measureHeight(for: richEntry, contentWidth: 680, style: baseStyle, expanded: false, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
+    let richHeightB = TranscriptRowRenderer.measureHeight(for: richEntry, contentWidth: 680, style: baseStyle, expanded: false, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
+    check(richHeightA > 140 && richHeightA == richHeightB,
+          "Table + Math row height must be deterministic and cover both cards, got \(richHeightA) vs \(richHeightB)")
     // 1. TranscriptLRUCache weak-prev deallocation + O(1) incremental eviction & invalidation.
     weak var weakFirst: DeallocProbe?
     weak var weakMiddle: DeallocProbe?
@@ -1963,6 +2024,18 @@ MainActor.assumeIsolated {
     runThreadRowStoreDeltaCheck(baseStyle: baseStyle, renderMd: renderMd)
     runWorkGroupSubagentAndHighlightCheck(baseStyle: baseStyle, renderMd: renderMd)
     runGroupedStreamingFastPathCheck(baseStyle: baseStyle, renderMd: renderMd)
+
+    // Regression: long user prompts collapse by default and toggle cleanly to full height.
+    let shortLayout = TranscriptRowRenderer.userMessageLayout(naturalTextHeight: 42, expanded: false)
+    check(!shortLayout.isCollapsible && shortLayout.visibleTextHeight == 42, "Short user message must not collapse")
+    let longCollapsed = TranscriptRowRenderer.userMessageLayout(naturalTextHeight: 620, expanded: false)
+    let longExpanded = TranscriptRowRenderer.userMessageLayout(naturalTextHeight: 620, expanded: true)
+    check(
+        longCollapsed.isCollapsible
+            && longCollapsed.visibleTextHeight == TranscriptLayoutMetrics.userCollapsedMaxTextHeight
+            && longExpanded.totalRowHeight > longCollapsed.totalRowHeight + 400,
+        "Long user message must collapse by default and expand to full height"
+    )
 
     log("TranscriptTable checks passed")
 }

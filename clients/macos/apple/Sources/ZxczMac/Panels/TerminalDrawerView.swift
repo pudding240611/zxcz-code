@@ -9,6 +9,7 @@ struct TerminalDrawerView: View {
     let threadId: String
     let cwd: String
     let worktreePath: String?
+    var isCollapsed: Bool = false
     let onClose: () -> Void
 
     private struct DrawerScopeKey: Hashable {
@@ -40,7 +41,10 @@ struct TerminalDrawerView: View {
     @State private var nextTabNumber: Int = 2
     @State private var loadedScopeKey: DrawerScopeKey? = nil
     @State private var commandInput: String = ""
-    @State private var isExpanded: Bool = false
+    @State private var isMaximized: Bool = false
+    @State private var liveDragHeight: Double? = nil
+    @State private var dragStartHeight: Double? = nil
+    @State private var prefs = MacPreferences.shared
     @State private var portNotice: String?
     @State private var pendingFocusTabId: UUID? = nil
     @State private var windowBox = TerminalWindowBox()
@@ -76,10 +80,52 @@ struct TerminalDrawerView: View {
     }
 
     var body: some View {
+        let effectiveHeight: CGFloat = isCollapsed
+            ? 0
+            : (isMaximized ? 540 : CGFloat(liveDragHeight ?? prefs.terminalDrawerHeight))
+
         VStack(spacing: 0) {
-            Divider()
-            headerBar
-            Divider().opacity(0.45)
+            if !isCollapsed {
+                // Freely draggable top resize handle (double-click resets to 240pt).
+                Rectangle()
+                    .fill(theme.hairlineBorder)
+                    .frame(height: 1)
+                    .overlay {
+                        Color.clear
+                            .frame(height: 8)
+                            .contentShape(Rectangle())
+                            .onHover { hovering in
+                                if hovering { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+                            }
+                            .gesture(
+                                DragGesture(minimumDistance: 1)
+                                    .onChanged { value in
+                                        if isMaximized { isMaximized = false }
+                                        let base = dragStartHeight ?? prefs.terminalDrawerHeight
+                                        if dragStartHeight == nil { dragStartHeight = base }
+                                        // Dragging upward (negative translation.height) increases drawer height.
+                                        liveDragHeight = min(max(base - Double(value.translation.height), 140), 620)
+                                    }
+                                    .onEnded { value in
+                                        let base = dragStartHeight ?? prefs.terminalDrawerHeight
+                                        let finalH = min(max(base - Double(value.translation.height), 140), 620)
+                                        prefs.terminalDrawerHeight = finalH
+                                        liveDragHeight = nil
+                                        dragStartHeight = nil
+                                    }
+                            )
+                            .onTapGesture(count: 2) {
+                                withAnimation(.easeInOut(duration: 0.14)) {
+                                    isMaximized = false
+                                    liveDragHeight = nil
+                                    prefs.terminalDrawerHeight = 240
+                                }
+                            }
+                    }
+                    .zIndex(2)
+
+                headerBar
+                Divider().opacity(0.45)
 
             if let warning = controller.checkoutWarning {
                 HStack(spacing: 8) {
@@ -203,8 +249,12 @@ struct TerminalDrawerView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
             .background(theme.bgHeader)
+            }
         }
-        .frame(height: isExpanded ? 360 : 220)
+        .frame(height: effectiveHeight)
+        .clipped()
+        .opacity(isCollapsed ? 0 : 1)
+        .allowsHitTesting(!isCollapsed)
         .background(
             TerminalDrawerWindowAnchor(box: windowBox)
                 .frame(width: 0, height: 0)
@@ -213,7 +263,17 @@ struct TerminalDrawerView: View {
         .onExitCommand { handleEscapeKey() }
         .onAppear {
             syncScopeAndAttach()
-            requestCommandInputFocusForActiveTab()
+            if !isCollapsed {
+                requestCommandInputFocusForActiveTab()
+            }
+        }
+        .onChange(of: isCollapsed) { _, collapsed in
+            if collapsed {
+                pendingFocusTabId = nil
+                isCommandInputFocused = false
+            } else {
+                requestCommandInputFocusForActiveTab()
+            }
         }
         .onDisappear {
             pendingFocusTabId = nil
@@ -355,24 +415,26 @@ struct TerminalDrawerView: View {
             .help("Clear terminal")
 
             Button {
-                isExpanded.toggle()
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    isMaximized.toggle()
+                }
             } label: {
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.up")
-                    .font(.system(size: 11))
+                Image(systemName: isMaximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 10.5))
             }
             .buttonStyle(.borderless)
-            .accessibilityLabel(isExpanded ? "Compact terminal height" : "Expand terminal height")
-            .help(isExpanded ? "Compact height" : "Expand height")
+            .accessibilityLabel(isMaximized ? "Restore terminal height" : "Maximize terminal drawer")
+            .help(isMaximized ? "Restore terminal height" : "Maximize terminal drawer")
 
             Button {
-                closeDrawer()
+                collapseDrawer()
             } label: {
-                Image(systemName: "xmark")
+                Image(systemName: "chevron.down")
                     .font(.system(size: 11, weight: .semibold))
             }
             .buttonStyle(.borderless)
             .accessibilityLabel("Hide Terminal")
-            .help("Hide Terminal (Esc)")
+            .help("Collapse Terminal (Esc — keeps PTY session running)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -426,16 +488,18 @@ struct TerminalDrawerView: View {
     }
 
     private func handleEscapeKey() {
+        guard !isCollapsed else { return }
         if !commandInput.isEmpty {
             commandInput = ""
             return
         }
-        closeDrawer()
+        collapseDrawer()
     }
 
-    private func closeDrawer() {
+    private func collapseDrawer() {
         persistCurrentTabs()
-        for tab in tabs { tab.controller.detach() }
+        pendingFocusTabId = nil
+        isCommandInputFocused = false
         onClose()
     }
 

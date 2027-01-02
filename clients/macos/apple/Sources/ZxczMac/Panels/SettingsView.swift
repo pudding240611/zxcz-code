@@ -104,6 +104,11 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selection: SettingsSection = .macAppearance
     @State private var prefs = MacPreferences.shared
+    @State private var settingsSearchQuery = ""
+    @State private var highlightedSection: SettingsSection? = nil
+    @State private var highlightFlashTask: Task<Void, Never>? = nil
+    @State private var showDefaultModelPopover = false
+    @State private var showFallbackModelPopover = false
 
     // Draft text fields for server string settings (saved explicitly to avoid spamming RPC on every keystroke)
     @State private var titleInstructionsDraft = ""
@@ -319,36 +324,153 @@ struct SettingsView: View {
         addProjectBaseDirDraft = serverSettings.string("addProjectBaseDirectory", fallback: "")
     }
 
+    // MARK: - Bilingual Settings Search Index (P2-3)
+
+    private struct BilingualSettingEntry: Identifiable {
+        let id: String
+        let section: SettingsSection
+        let title: String
+        let keywords: String
+    }
+
+    private static let bilingualSearchEntries: [BilingualSettingEntry] = [
+        .init(id: "theme", section: .macAppearance, title: "Theme & Accent Color", keywords: "theme dark light accent color 主题 深色 浅色 配色 强调色 外观"),
+        .init(id: "fonts", section: .macAppearance, title: "Message & Code Font Size", keywords: "font size prose code line numbers 字体 字号 行号 代码"),
+        .init(id: "send-key", section: .macGeneralChat, title: "Send Shortcut & Follow-Up (Steer / Queue)", keywords: "send enter return steer queue followup 发送 回车 排队 插话"),
+        .init(id: "notifications", section: .macGeneralChat, title: "Notifications & Floating Approval HUD", keywords: "notification alert floating approval hud 通知 提醒 浮动 审批 弹窗"),
+        .init(id: "updates", section: .macGeneralChat, title: "macOS App Updates", keywords: "update release version github 更新 版本 检查"),
+        .init(id: "server-general", section: .serverGeneral, title: "Auto-Pull, Keep Awake & Workflows", keywords: "auto pull awake workflow server update 自动拉取 唤醒 工作流 服务端更新"),
+        .init(id: "default-model", section: .serverThreads, title: "Default & Fallback Model", keywords: "default fallback model runtime mode streaming 默认模型 备用模型 权限 流式"),
+        .init(id: "auto-settle", section: .serverThreads, title: "Auto-Settle & Snooze Rate-Limited Threads", keywords: "settle snooze rate limit prompt suggestion 自动归档 休眠 限流"),
+        .init(id: "providers", section: .serverProviders, title: "Providers, Accounts & Quota Modes", keywords: "provider codex claude agy antigravity quota oauth login 账号 配额 登录 供应商"),
+        .init(id: "roaming", section: .serverEnvironmentProfile, title: "Environment Profile & Roaming", keywords: "profile work personal agents.md roaming 漫游 环境 配置"),
+        .init(id: "skills-mcp", section: .serverSkillsMcp, title: "Skills & MCP Servers", keywords: "skill mcp acp tools prompts resources oauth 技能 工具 服务器"),
+        .init(id: "projects", section: .serverProjects, title: "Projects, Worktrees & Branch Naming", keywords: "project worktree branch storage cleanup 项目 分支 工作树 清理"),
+        .init(id: "keybindings", section: .serverKeybindings, title: "Keybindings & Shortcuts", keywords: "keybinding shortcut hotkey 快捷键 键位"),
+        .init(id: "environments", section: .serverEnvironments, title: "Environments, Servers & Access", keywords: "environment server pair token peer link 远程 服务器 配对"),
+    ]
+
+    private var filteredBilingualEntries: [BilingualSettingEntry] {
+        let q = settingsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        return Self.bilingualSearchEntries.compactMap { entry -> (BilingualSettingEntry, Double)? in
+            guard let score = PaletteFuzzyMatcher.score(query: q, candidate: entry.title, secondary: "\(entry.section.title) \(entry.keywords)") else {
+                return nil
+            }
+            return (entry, score)
+        }
+        .sorted { $0.1 > $1.1 }
+        .map(\.0)
+    }
+
+    private func jumpToSettingsSection(_ target: SettingsSection) {
+        selection = target
+        if SettingsSection.serverSections.contains(target) {
+            loadServerSettingsIfNeeded()
+        }
+        highlightFlashTask?.cancel()
+        withAnimation(.easeOut(duration: 0.14)) {
+            highlightedSection = target
+        }
+        highlightFlashTask = Task {
+            try? await Task.sleep(for: .milliseconds(1100))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.28)) {
+                if highlightedSection == target {
+                    highlightedSection = nil
+                }
+            }
+        }
+    }
+
     // MARK: - Sidebar
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("macOS CLIENT")
-                    .font(.system(size: 10, weight: .semibold))
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 2)
-                ForEach(SettingsSection.macSections) { item in
-                    sidebarItem(item)
+                TextField("Search settings / 搜索设置…", text: $settingsSearchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5))
+                if !settingsSearchQuery.isEmpty {
+                    Button {
+                        settingsSearchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(theme.bgApp.opacity(0.85), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(theme.hairlineBorder, lineWidth: 0.75))
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack {
-                    Text("SERVER (WEB SYNC)")
-                        .font(.system(size: 10, weight: .semibold))
+            if !settingsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let matches = filteredBilingualEntries
+                if matches.isEmpty {
+                    Text("No matching settings")
+                        .font(.caption)
                         .foregroundStyle(.tertiary)
-                    Spacer()
-                    if store.isLoadingServerSettings {
-                        ProgressView().controlSize(.mini)
+                        .padding(.horizontal, 8)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(matches) { hit in
+                                Button {
+                                    jumpToSettingsSection(hit.section)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 1.5) {
+                                        Text(hit.title)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(theme.textPrimary)
+                                            .lineLimit(1)
+                                        Text(hit.section.title)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(theme.textSecondary)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .interactiveRowBackground(isSelected: selection == hit.section, cornerRadius: AppRadius.sm)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 2)
+            } else {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("macOS CLIENT")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 2)
+                    ForEach(SettingsSection.macSections) { item in
+                        sidebarItem(item)
+                    }
+                }
 
-                ForEach(SettingsSection.serverSections) { item in
-                    sidebarItem(item)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text("SERVER (WEB SYNC)")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                        if store.isLoadingServerSettings {
+                            ProgressView().controlSize(.mini)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 2)
+
+                    ForEach(SettingsSection.serverSections) { item in
+                        sidebarItem(item)
+                    }
                 }
             }
 
@@ -374,7 +496,7 @@ struct SettingsView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 14)
-        .frame(width: 215)
+        .frame(width: 224)
         .background(theme.bgSidebar)
     }
 
@@ -485,6 +607,12 @@ struct SettingsView: View {
             }
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
+                    .strokeBorder(highlightedSection == selection ? theme.accent.opacity(0.65) : Color.clear, lineWidth: 1.5)
+                    .padding(14)
+                    .allowsHitTesting(false)
+            )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -493,11 +621,11 @@ struct SettingsView: View {
 
     private var macAppearancePane: some View {
         VStack(alignment: .leading, spacing: 18) {
-            sectionHeader("Appearance", subtitle: "Local macOS client theme, accent color, and typography.")
+            sectionHeader("Appearance", subtitle: "Local macOS client themes, external theme imports, accent colors, and typography.")
 
             settingsCard {
-                settingsRow("Theme") {
-                    Picker("Theme", selection: $prefs.appearanceMode) {
+                settingsRow("Mode") {
+                    Picker("Mode", selection: $prefs.appearanceMode) {
                         ForEach(MacAppearanceMode.allCases) { mode in
                             Text(mode.label).tag(mode)
                         }
@@ -509,17 +637,78 @@ struct SettingsView: View {
 
                 Divider().opacity(0.5)
 
-                settingsRow("Accent Color") {
-                    HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Accent Color")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(theme.textPrimary)
+                            Text(prefs.accentSubtitle)
+                                .font(.system(size: 11))
+                                .foregroundStyle(theme.textSecondary)
+                        }
+                        Spacer(minLength: 8)
+                        let themeDefaultColor = prefs.activeTheme.palette(isDark: colorScheme == .dark).accent.swiftUIColor
+                        Button {
+                            prefs.useThemeDefaultAccent = true
+                            prefs.useCustomAccentColor = false
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(themeDefaultColor)
+                                    .frame(width: 10, height: 10)
+                                Text("Theme")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                prefs.useThemeDefaultAccent ? theme.accentSoft : theme.bgSubtle,
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    prefs.useThemeDefaultAccent ? theme.accent : theme.subtleBorder,
+                                    lineWidth: prefs.useThemeDefaultAccent ? 1.2 : 0.7
+                                )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help("Use the selected theme's signature accent color")
+
+                        HStack(spacing: 5) {
+                            Text("Custom")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle((!prefs.useThemeDefaultAccent && prefs.useCustomAccentColor) ? theme.textPrimary : theme.textSecondary)
+                                .lineLimit(1)
+                            ColorPicker(
+                                "",
+                                selection: Binding(
+                                    get: { prefs.customAccentSwiftUIColor },
+                                    set: { prefs.setCustomAccent(color: $0) }
+                                ),
+                                supportsOpacity: false
+                            )
+                            .labelsHidden()
+                            .fixedSize()
+                        }
+                        .help("Pick any custom accent color (auto contrast-safe)")
+                    }
+
+                    HStack(spacing: 12) {
                         ForEach(MacAccentPreset.allCases) { preset in
                             let c = preset.color(for: colorScheme)
-                            let selected = prefs.accentPreset == preset
+                            let selected = !prefs.useThemeDefaultAccent && !prefs.useCustomAccentColor && prefs.accentPreset == preset
                             Button {
+                                prefs.useThemeDefaultAccent = false
+                                prefs.useCustomAccentColor = false
                                 prefs.accentPreset = preset
                             } label: {
                                 Circle()
                                     .fill(c)
-                                    .frame(width: 18, height: 18)
+                                    .frame(width: 19, height: 19)
                                     .overlay(
                                         Circle()
                                             .strokeBorder(Color.white, lineWidth: selected ? 2 : 0)
@@ -534,9 +723,14 @@ struct SettingsView: View {
                             .buttonStyle(.plain)
                             .help(preset.label)
                         }
+                        Spacer(minLength: 0)
                     }
+                    .padding(.top, 2)
                 }
+                .padding(.vertical, 4)
             }
+
+            ThemeGallerySection(prefs: prefs)
 
             settingsCard {
                 settingsRow("Message Font Size (\(String(format: "%.1f", prefs.proseFontSize)) pt)") {
@@ -703,6 +897,23 @@ struct SettingsView: View {
 
                 Divider().opacity(0.5)
 
+                settingsRow(
+                    "Floating Approval HUD",
+                    subtitle: "Show a Space-spanning floating panel when an agent needs approval while you are in another app or thread."
+                ) {
+                    Toggle("", isOn: Binding(
+                        get: { prefs.enableFloatingApprovalHud },
+                        set: { enabled in
+                            prefs.enableFloatingApprovalHud = enabled
+                            FloatingApprovalHUDController.shared.sync(store: store)
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                }
+
+                Divider().opacity(0.5)
+
                 settingsRow("Hide Notification Content", subtitle: "Mask thread titles in macOS notification banners.") {
                     Toggle("", isOn: $prefs.hideNotificationContent)
                         .labelsHidden()
@@ -863,28 +1074,105 @@ struct SettingsView: View {
                 serverLoadingNotice
             } else {
                 settingsCard {
+                    let enabledProviders = store.providers.filter { $0.enabled && !$0.models.isEmpty }
+                    let defaultBinding = modelSelectionBinding("defaultModelSelection")
+                    let defaultLabel = allModelChoices.first(where: { $0.key == defaultBinding.wrappedValue })?.label ?? "Server Default"
+                    let defaultParts = defaultBinding.wrappedValue.components(separatedBy: "::")
+
                     settingsRow("Default Model", subtitle: "Used for newly created threads when not explicitly overridden.") {
-                        Picker("", selection: modelSelectionBinding("defaultModelSelection")) {
-                            Text("Server Default").tag("")
-                            ForEach(allModelChoices, id: \.key) { choice in
-                                Text(choice.label).tag(choice.key)
+                        Button {
+                            showDefaultModelPopover.toggle()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "cpu")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(theme.textSecondary)
+                                Text(defaultLabel)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(theme.textTertiary)
                             }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .frame(width: 240)
+                            .background(theme.bgApp, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.hairlineBorder, lineWidth: 0.75))
                         }
-                        .labelsHidden()
-                        .frame(width: 240)
+                        .buttonStyle(.plain)
+                        .popover(isPresented: $showDefaultModelPopover, arrowEdge: .bottom) {
+                            TwoColumnModelPickerPopover(
+                                providers: enabledProviders,
+                                currentProviderInstanceId: defaultParts.count == 2 ? defaultParts[0] : nil,
+                                currentModelLabel: defaultParts.count == 2 ? defaultParts[1] : nil,
+                                quotaAccounts: store.quotaAccounts,
+                                allProviderInstanceIds: Set(store.providers.map(\.instanceId)),
+                                clearSelectionLabel: "Server Default",
+                                onClearSelection: {
+                                    defaultBinding.wrappedValue = ""
+                                    showDefaultModelPopover = false
+                                },
+                                onRefreshProviders: { store.refreshServerProviders() },
+                                onRefreshUsageLimits: { store.refreshUsageLimits(force: false) },
+                                onSelect: { provider, model in
+                                    defaultBinding.wrappedValue = "\(provider.instanceId)::\(model.slug)"
+                                    showDefaultModelPopover = false
+                                }
+                            )
+                        }
                     }
 
                     Divider().opacity(0.5)
 
+                    let fallbackBinding = modelSelectionBinding("fallbackModelSelection")
+                    let fallbackLabel = allModelChoices.first(where: { $0.key == fallbackBinding.wrappedValue })?.label ?? "None"
+                    let fallbackParts = fallbackBinding.wrappedValue.components(separatedBy: "::")
+
                     settingsRow("Fallback Model", subtitle: "Used automatically when the primary model is unavailable.") {
-                        Picker("", selection: modelSelectionBinding("fallbackModelSelection")) {
-                            Text("None").tag("")
-                            ForEach(allModelChoices, id: \.key) { choice in
-                                Text(choice.label).tag(choice.key)
+                        Button {
+                            showFallbackModelPopover.toggle()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(theme.textSecondary)
+                                Text(fallbackLabel)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(theme.textTertiary)
                             }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .frame(width: 240)
+                            .background(theme.bgApp, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.hairlineBorder, lineWidth: 0.75))
                         }
-                        .labelsHidden()
-                        .frame(width: 240)
+                        .buttonStyle(.plain)
+                        .popover(isPresented: $showFallbackModelPopover, arrowEdge: .bottom) {
+                            TwoColumnModelPickerPopover(
+                                providers: enabledProviders,
+                                currentProviderInstanceId: fallbackParts.count == 2 ? fallbackParts[0] : nil,
+                                currentModelLabel: fallbackParts.count == 2 ? fallbackParts[1] : nil,
+                                quotaAccounts: store.quotaAccounts,
+                                allProviderInstanceIds: Set(store.providers.map(\.instanceId)),
+                                clearSelectionLabel: "None",
+                                onClearSelection: {
+                                    fallbackBinding.wrappedValue = ""
+                                    showFallbackModelPopover = false
+                                },
+                                onRefreshProviders: { store.refreshServerProviders() },
+                                onRefreshUsageLimits: { store.refreshUsageLimits(force: false) },
+                                onSelect: { provider, model in
+                                    fallbackBinding.wrappedValue = "\(provider.instanceId)::\(model.slug)"
+                                    showFallbackModelPopover = false
+                                }
+                            )
+                        }
                     }
 
                     Divider().opacity(0.5)
@@ -1730,26 +2018,72 @@ struct SettingsView: View {
                     } else {
                         ForEach(Array(acpProviders.enumerated()), id: \.element.id) { idx, item in
                             if idx > 0 { Divider().opacity(0.5) }
-                            HStack(spacing: 10) {
-                                Circle()
-                                    .fill(item.enabled ? theme.doneGreen : Color.secondary.opacity(0.4))
-                                    .frame(width: 7, height: 7)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.name)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                    Text("\(item.id) · \(item.status)")
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(.tertiary)
+                            let lowerStatus = item.status.lowercased()
+                            let isAuthError = lowerStatus.contains("auth") || lowerStatus.contains("oauth") || lowerStatus.contains("token") || lowerStatus.contains("expired") || lowerStatus.contains("401")
+                            let isTransportError = !isAuthError && (lowerStatus.contains("error") || lowerStatus.contains("fail") || lowerStatus.contains("offline") || lowerStatus.contains("timeout") || lowerStatus.contains("disconnect") || lowerStatus.contains("refused"))
+                            let dotColor: Color = !item.enabled ? Color.secondary.opacity(0.4) : (isAuthError ? .orange : (isTransportError ? .red : theme.doneGreen))
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 10) {
+                                    Circle()
+                                        .fill(dotColor)
+                                        .frame(width: 7, height: 7)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(item.name)
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                            if isAuthError {
+                                                Label("OAuth / Auth Expired", systemImage: "key.slash.fill")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                    .foregroundStyle(.orange)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(Color.orange.opacity(0.14), in: Capsule())
+                                            } else if isTransportError {
+                                                Label("Transport Error", systemImage: "wifi.exclamationmark")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                    .foregroundStyle(.red)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(Color.red.opacity(0.14), in: Capsule())
+                                            }
+                                        }
+                                        Text("\(item.id) · \(item.status)")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    Spacer()
+                                    Text(item.enabled ? "Enabled" : "Disabled")
+                                        .font(.caption2)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background((item.enabled ? theme.doneGreen : Color.secondary).opacity(0.14), in: Capsule())
+                                        .foregroundStyle(item.enabled ? theme.doneGreen : .secondary)
                                 }
-                                Spacer()
-                                Text(item.enabled ? "Enabled" : "Disabled")
-                                    .font(.caption2)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background((item.enabled ? theme.doneGreen : Color.secondary).opacity(0.14), in: Capsule())
-                                    .foregroundStyle(item.enabled ? theme.doneGreen : .secondary)
+
+                                // Diagnostic capability footer strip (tools | prompts | resources)
+                                HStack(spacing: 10) {
+                                    let diagState = isAuthError ? "re-auth needed" : (isTransportError ? "unreachable" : (item.enabled ? "ready" : "disabled"))
+                                    Label("tools: \(diagState)", systemImage: "wrench")
+                                    Text("·").foregroundStyle(.quaternary)
+                                    Label("prompts: \(diagState)", systemImage: "text.quote")
+                                    Text("·").foregroundStyle(.quaternary)
+                                    Label("resources: \(diagState)", systemImage: "tray.full")
+                                    Spacer()
+                                    if isAuthError {
+                                        Button("Re-authenticate") {
+                                            jumpToSettingsSection(.serverProviders)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(theme.accent)
+                                    }
+                                }
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 17)
                             }
-                            .padding(.vertical, 2)
+                            .padding(.vertical, 3)
                         }
                     }
                 }

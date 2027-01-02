@@ -3,6 +3,9 @@ import SwiftUI
 struct NewThreadSheet: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
     enum WorkspaceMode: String, CaseIterable, Identifiable {
         case local = "Local"
@@ -53,9 +56,47 @@ struct NewThreadSheet: View {
 
     var body: some View {
         let generation = store.connectionGeneration
-        VStack(alignment: .leading, spacing: 14) {
-            Text("New Thread")
-                .font(.title2.bold())
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                        .fill(theme.bgSubtle)
+                        .frame(width: 26, height: 26)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
+                        )
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                Text("New Thread")
+                    .font(AppTypography.windowTitle)
+                    .foregroundStyle(theme.textPrimary)
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Text("Esc")
+                        .font(AppTypography.monoCaption)
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(theme.surface)
+
+            Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
 
             Form {
                 Picker("Project", selection: $projectId) {
@@ -146,25 +187,35 @@ struct NewThreadSheet: View {
                     .lineLimit(3...6)
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .background(theme.canvas)
 
             if let err = errorMsg {
                 Text(err)
-                    .font(.callout)
-                    .foregroundStyle(.red)
+                    .font(AppTypography.callout)
+                    .foregroundStyle(theme.statusDangerText)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
             }
+
+            Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
 
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                    .buttonStyle(.bordered)
                 Button("Create Thread") { create(on: generation) }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canCreate)
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(theme.surface)
         }
-        .padding(20)
         .frame(width: 520)
+        .background(theme.canvas)
+        .tint(theme.accent)
         .onDisappear {
             work?.cancel()
             refsTask?.cancel()

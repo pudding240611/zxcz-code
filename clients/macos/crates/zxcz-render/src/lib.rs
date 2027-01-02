@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,7 +11,26 @@ pub struct StyledSpan {
     pub italic: bool,
     pub code: bool,
     pub strikethrough: bool,
+    pub math: bool,
     pub link_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TableAlignment {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableCell {
+    pub spans: Vec<StyledSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableRow {
+    pub cells: Vec<TableCell>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,11 +47,22 @@ pub enum RenderedBlock {
         code: String,
     },
     Quote {
+        depth: u8,
         spans: Vec<StyledSpan>,
     },
     ListItem {
         ordered_index: Option<u32>,
+        depth: u8,
+        task_checked: Option<bool>,
         spans: Vec<StyledSpan>,
+    },
+    Table {
+        alignments: Vec<TableAlignment>,
+        headers: Vec<TableCell>,
+        rows: Vec<TableRow>,
+    },
+    MathBlock {
+        latex: String,
     },
     ThematicBreak,
 }
@@ -77,6 +108,37 @@ pub struct ParsedDiff {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlignedDiffCellKind {
+    Context,
+    Removed,
+    Added,
+    Empty,
+    WhitespaceMuted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffInlineSpan {
+    pub start_utf16: u32,
+    pub len_utf16: u32,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlignedDiffCell {
+    pub line_number: Option<u32>,
+    pub text: String,
+    pub kind: AlignedDiffCellKind,
+    pub source_index: Option<u32>,
+    pub inline_spans: Vec<DiffInlineSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlignedDiffRow {
+    pub left: AlignedDiffCell,
+    pub right: AlignedDiffCell,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TopBlockBoundary {
     start: usize,
@@ -90,18 +152,357 @@ fn markdown_options() -> Options {
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
     opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_MATH);
     opts
 }
 
-/// Parses CommonMark + GFM Markdown into flat UniFFI-friendly styled blocks.
-pub fn parse_markdown(input: &str) -> Vec<RenderedBlock> {
-    parse_markdown_internal(input).0
+/// Normalizes common LaTeX macros for SwiftMath compatibility.
+pub fn normalize_latex_for_swiftmath(raw: &str) -> String {
+    raw.trim()
+        .replace("\\dfrac", "\\frac")
+        .replace("\\tfrac", "\\frac")
+        .replace("\\implies", "\\Rightarrow")
+        .replace("\\iff", "\\Leftrightarrow")
+        .replace("\\land", "\\wedge")
+        .replace("\\lor", "\\vee")
 }
 
-fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, usize)>) {
-    if input.trim().is_empty() {
+/// Converts LaTeX `\[...\]` and `\(...\)` delimiters outside fenced/inline code into
+/// `$$...$$` and `$...$` so `pulldown_cmark`'s `ENABLE_MATH` parses them uniformly.
+fn preprocess_latex_delimiters(input: &str) -> Cow<'_, str> {
+    if !input.contains("\\[") && !input.contains("\\(") {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 8);
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut fence: Option<(u8, usize)> = None;
+    let mut inline_ticks: usize = 0;
+
+    while i < len {
+        if at_line_start && inline_ticks == 0 {
+            let mut j = i;
+            let mut indent = 0usize;
+            while j < len && bytes[j] == b' ' && indent < 3 {
+                j += 1;
+                indent += 1;
+            }
+            if j < len && (bytes[j] == b'`' || bytes[j] == b'~') {
+                let ch = bytes[j];
+                let mut count = 0usize;
+                while j + count < len && bytes[j + count] == ch {
+                    count += 1;
+                }
+                if count >= 3 {
+                    if let Some((fch, fcount)) = fence {
+                        if fch == ch && count >= fcount {
+                            let mut k = j + count;
+                            while k < len && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                                k += 1;
+                            }
+                            if k == len || bytes[k] == b'\n' || bytes[k] == b'\r' {
+                                fence = None;
+                            }
+                        }
+                    } else if ch == b'~' || !input[j + count..].lines().next().unwrap_or("").contains('`') {
+                        fence = Some((ch, count));
+                    }
+                    let line_end = input[i..].find('\n').map(|o| i + o + 1).unwrap_or(len);
+                    out.push_str(&input[i..line_end]);
+                    i = line_end;
+                    at_line_start = true;
+                    continue;
+                }
+            }
+        }
+
+        if fence.is_some() {
+            let line_end = input[i..].find('\n').map(|o| i + o + 1).unwrap_or(len);
+            out.push_str(&input[i..line_end]);
+            i = line_end;
+            at_line_start = true;
+            continue;
+        }
+
+        if bytes[i] == b'`' {
+            let mut count = 0usize;
+            while i + count < len && bytes[i + count] == b'`' {
+                count += 1;
+            }
+            if inline_ticks == 0 {
+                inline_ticks = count;
+            } else if inline_ticks == count {
+                inline_ticks = 0;
+            }
+            out.push_str(&input[i..i + count]);
+            i += count;
+            at_line_start = false;
+            continue;
+        }
+
+        if inline_ticks == 0 && bytes[i] == b'\\' && i + 1 < len {
+            if bytes[i + 1] == b'[' {
+                if let Some(rel_close) = input[i + 2..].find("\\]") {
+                    let body = &input[i + 2..i + 2 + rel_close];
+                    out.push_str("$$");
+                    out.push_str(body);
+                    out.push_str("$$");
+                    i = i + 2 + rel_close + 2;
+                    at_line_start = false;
+                    continue;
+                }
+            } else if bytes[i + 1] == b'(' {
+                if let Some(rel_close) = input[i + 2..].find("\\)") {
+                    let body = &input[i + 2..i + 2 + rel_close];
+                    if !body.contains('\n') {
+                        out.push('$');
+                        out.push_str(body);
+                        out.push('$');
+                        i = i + 2 + rel_close + 2;
+                        at_line_start = false;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+        at_line_start = ch == '\n';
+    }
+
+    Cow::Owned(out)
+}
+
+/// Stabilizes incomplete trailing Markdown tokens while a turn is actively streaming
+/// (inspired by `vercel/streamdown`'s `remend` & `SwiftStreamingMarkdown`), preventing
+/// Setext heading flashes, partial pipe-table delimiter noise, and flickering inline markers.
+pub fn repair_streaming_markdown(input: &str) -> Cow<'_, str> {
+    if input.is_empty() {
+        return Cow::Borrowed(input);
+    }
+
+    // Single-pass check for whether the tail is inside an unclosed fenced code block.
+    let mut fence: Option<(u8, usize)> = None;
+    for line in input.lines() {
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() <= 3 {
+            let b = trimmed.as_bytes();
+            if !b.is_empty() && (b[0] == b'`' || b[0] == b'~') {
+                let ch = b[0];
+                let count = b.iter().take_while(|&&c| c == ch).count();
+                if count >= 3 {
+                    if let Some((fch, fcount)) = fence {
+                        if fch == ch && count >= fcount && trimmed[count..].trim().is_empty() {
+                            fence = None;
+                        }
+                    } else if ch == b'~' || !trimmed[count..].contains('`') {
+                        fence = Some((ch, count));
+                    }
+                }
+            }
+        }
+    }
+    if fence.is_some() {
+        return Cow::Borrowed(input);
+    }
+
+    let mut owned: Option<String> = None;
+
+    // 1. Suppress partial trailing GFM table delimiter line (e.g. "| A | B |\n| :--")
+    // so raw pipe characters don't flash before the separator row finishes.
+    {
+        let s = owned.as_deref().unwrap_or(input);
+        if !s.ends_with('\n')
+            && let Some(last_nl) = s.rfind('\n')
+        {
+            let prev_part = &s[..last_nl];
+            let last_line = s[last_nl + 1..].trim();
+            let prev_line = prev_part.rsplit('\n').next().unwrap_or("").trim();
+            if prev_line.starts_with('|')
+                && prev_line.ends_with('|')
+                && !last_line.is_empty()
+                && last_line.starts_with('|')
+                && !last_line.ends_with('|')
+                && last_line
+                    .bytes()
+                    .all(|c| matches!(c, b'|' | b'-' | b':' | b' ' | b'\t'))
+            {
+                owned = Some(prev_part.to_string());
+            }
+        }
+    }
+
+    // 2. Setext anti-flash: prevent a line of only `-` or `=` directly under text from
+    // flashing into a huge H1/H2 before the user's horizontal rule completes.
+    {
+        let s = owned.as_deref().unwrap_or(input);
+        if !s.ends_with('\n')
+            && let Some(last_nl) = s.rfind('\n')
+        {
+            let prev_line = s[..last_nl].rsplit('\n').next().unwrap_or("").trim();
+            let last_line = s[last_nl + 1..].trim();
+            if !prev_line.is_empty()
+                && !last_line.is_empty()
+                && (last_line.bytes().all(|b| b == b'-') || last_line.bytes().all(|b| b == b'='))
+            {
+                let mut buf = s.to_string();
+                buf.push('\u{200B}');
+                owned = Some(buf);
+            }
+        }
+    }
+
+    // 3. Stabilize incomplete trailing links `[label](partial-url` and unclosed inline markers
+    // on the active final line.
+    {
+        let s = owned.as_deref().unwrap_or(input);
+        let line_start = s.rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+        let tail_line = &s[line_start..];
+        let mut repaired_line = tail_line.to_string();
+        let mut changed = false;
+
+        // Strip trailing incomplete link destination `[label](https://...` -> `label`
+        let open_backticks = count_unescaped_backticks(&repaired_line);
+        if open_backticks % 2 == 0
+            && let Some(mid) = repaired_line.rfind("](")
+            && !repaired_line[mid + 2..].contains(')')
+            && let Some(open_br) = repaired_line[..mid].rfind('[')
+        {
+            let is_image = open_br > 0 && repaired_line.as_bytes()[open_br - 1] == b'!';
+            let label = repaired_line[open_br + 1..mid].to_string();
+            let replace_from = if is_image { open_br - 1 } else { open_br };
+            repaired_line.replace_range(replace_from.., &label);
+            changed = true;
+        }
+
+        // Speculatively close unclosed inline backtick, bold `**`, or strikethrough `~~`
+        // unless preceded by a trailing escape `\`.
+        let trailing_escape = ends_with_odd_backslashes(&repaired_line);
+        if !trailing_escape {
+            if count_unescaped_backticks(&repaired_line) % 2 == 1 {
+                repaired_line.push('`');
+                changed = true;
+            } else {
+                if count_marker_outside_code(&repaired_line, b'*', 2) % 2 == 1
+                    && !repaired_line.ends_with("**")
+                {
+                    repaired_line.push_str("**");
+                    changed = true;
+                }
+                if count_marker_outside_code(&repaired_line, b'~', 2) % 2 == 1
+                    && !repaired_line.ends_with("~~")
+                {
+                    repaired_line.push_str("~~");
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            let mut buf = String::with_capacity(line_start + repaired_line.len());
+            buf.push_str(&s[..line_start]);
+            buf.push_str(&repaired_line);
+            owned = Some(buf);
+        }
+    }
+
+    match owned {
+        Some(buf) => Cow::Owned(buf),
+        None => Cow::Borrowed(input),
+    }
+}
+
+fn ends_with_odd_backslashes(s: &str) -> bool {
+    let count = s.bytes().rev().take_while(|&b| b == b'\\').count();
+    count % 2 == 1
+}
+
+fn count_unescaped_backticks(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut count = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if run == 1 {
+                count += 1;
+            }
+            i += run;
+            continue;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn count_marker_outside_code(s: &str, ch: u8, width: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut in_code = false;
+    let mut count = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && !in_code {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if !in_code && i + width <= bytes.len() && bytes[i..i + width].iter().all(|&b| b == ch) {
+            count += 1;
+            i += width;
+            continue;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// Parses CommonMark + GFM Markdown into UniFFI-friendly structured blocks.
+pub fn parse_markdown(input: &str) -> Vec<RenderedBlock> {
+    parse_markdown_internal(input, false).0
+}
+
+/// Parses streaming Markdown with incomplete-syntax stabilization on the active tail.
+pub fn parse_markdown_streaming(input: &str) -> Vec<RenderedBlock> {
+    parse_markdown_internal(input, true).0
+}
+
+struct TableBuilder {
+    alignments: Vec<TableAlignment>,
+    headers: Vec<TableCell>,
+    rows: Vec<TableRow>,
+    in_head: bool,
+    current_row: Vec<TableCell>,
+    in_cell: bool,
+}
+
+fn parse_markdown_internal(
+    raw_input: &str,
+    is_streaming: bool,
+) -> (Vec<RenderedBlock>, Option<(usize, usize)>) {
+    if raw_input.trim().is_empty() {
         return (Vec::new(), None);
     }
+    let repaired: Cow<'_, str> = if is_streaming {
+        repair_streaming_markdown(raw_input)
+    } else {
+        Cow::Borrowed(raw_input)
+    };
+    let normalized = preprocess_latex_delimiters(repaired.as_ref());
+    let input = normalized.as_ref();
+    let allow_checkpoint = matches!(repaired, Cow::Borrowed(_)) && matches!(normalized, Cow::Borrowed(_));
+
     let parser = Parser::new_ext(input, markdown_options()).into_offset_iter();
     let mut blocks: Vec<RenderedBlock> = Vec::new();
     let mut boundaries: Vec<TopBlockBoundary> = Vec::new();
@@ -118,15 +519,19 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
     let mut heading_level: Option<u8> = None;
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut active_list_index: Option<u32> = None;
+    let mut active_task_checked: Option<bool> = None;
     let mut in_list_item = false;
     let mut code_block: Option<(Option<String>, String)> = None;
+    let mut table_builder: Option<TableBuilder> = None;
 
     let flush_spans = |blocks: &mut Vec<RenderedBlock>,
                        spans: &mut Vec<StyledSpan>,
                        heading_level: Option<u8>,
                        in_quote: usize,
                        in_list_item: bool,
-                       active_list_index: Option<u32>| {
+                       list_depth: u8,
+                       active_list_index: Option<u32>,
+                       active_task_checked: &mut Option<bool>| {
         if spans.is_empty() {
             return;
         }
@@ -139,16 +544,22 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
         } else if in_list_item {
             blocks.push(RenderedBlock::ListItem {
                 ordered_index: active_list_index,
+                depth: list_depth,
+                task_checked: active_task_checked.take(),
                 spans: taken,
             });
         } else if in_quote > 0 {
-            blocks.push(RenderedBlock::Quote { spans: taken });
+            blocks.push(RenderedBlock::Quote {
+                depth: in_quote.min(u8::MAX as usize) as u8,
+                spans: taken,
+            });
         } else {
             blocks.push(RenderedBlock::Paragraph { spans: taken });
         }
     };
 
     for (event, range) in parser {
+        let list_depth = list_stack.len().saturating_sub(1).min(u8::MAX as usize) as u8;
         match event {
             Event::Start(tag) => {
                 if top_depth == 0 {
@@ -164,12 +575,24 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                             heading_level,
                             in_quote,
                             in_list_item,
+                            list_depth,
                             active_list_index,
+                            &mut active_task_checked,
                         );
                         heading_level = Some(level as u8);
                     }
                     Tag::Paragraph => {}
                     Tag::BlockQuote(_) => {
+                        flush_spans(
+                            &mut blocks,
+                            &mut spans,
+                            heading_level,
+                            in_quote,
+                            in_list_item,
+                            list_depth,
+                            active_list_index,
+                            &mut active_task_checked,
+                        );
                         in_quote += 1;
                     }
                     Tag::CodeBlock(kind) => {
@@ -179,7 +602,9 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                             heading_level,
                             in_quote,
                             in_list_item,
+                            list_depth,
                             active_list_index,
+                            &mut active_task_checked,
                         );
                         let lang = match kind {
                             CodeBlockKind::Fenced(info) => {
@@ -201,7 +626,9 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                             heading_level,
                             in_quote,
                             in_list_item,
+                            list_depth,
                             active_list_index,
+                            &mut active_task_checked,
                         );
                         list_stack.push(start);
                     }
@@ -212,9 +639,12 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                             heading_level,
                             in_quote,
                             in_list_item,
+                            list_depth,
                             active_list_index,
+                            &mut active_task_checked,
                         );
                         in_list_item = true;
+                        active_task_checked = None;
                         active_list_index = list_stack.last_mut().and_then(|opt| {
                             opt.as_mut().map(|n| {
                                 let cur = *n;
@@ -222,6 +652,52 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                                 cur as u32
                             })
                         });
+                    }
+                    Tag::Table(alignments) => {
+                        flush_spans(
+                            &mut blocks,
+                            &mut spans,
+                            heading_level,
+                            in_quote,
+                            in_list_item,
+                            list_depth,
+                            active_list_index,
+                            &mut active_task_checked,
+                        );
+                        table_builder = Some(TableBuilder {
+                            alignments: alignments
+                                .into_iter()
+                                .map(|a| match a {
+                                    Alignment::None => TableAlignment::None,
+                                    Alignment::Left => TableAlignment::Left,
+                                    Alignment::Center => TableAlignment::Center,
+                                    Alignment::Right => TableAlignment::Right,
+                                })
+                                .collect(),
+                            headers: Vec::new(),
+                            rows: Vec::new(),
+                            in_head: false,
+                            current_row: Vec::new(),
+                            in_cell: false,
+                        });
+                    }
+                    Tag::TableHead => {
+                        if let Some(tb) = table_builder.as_mut() {
+                            tb.in_head = true;
+                            tb.current_row.clear();
+                        }
+                    }
+                    Tag::TableRow => {
+                        if let Some(tb) = table_builder.as_mut() {
+                            tb.in_head = false;
+                            tb.current_row.clear();
+                        }
+                    }
+                    Tag::TableCell => {
+                        if let Some(tb) = table_builder.as_mut() {
+                            tb.in_cell = true;
+                            spans.clear();
+                        }
                     }
                     Tag::Strong => bold_depth += 1,
                     Tag::Emphasis => italic_depth += 1,
@@ -240,7 +716,9 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                             heading_level,
                             in_quote,
                             in_list_item,
+                            list_depth,
                             active_list_index,
+                            &mut active_task_checked,
                         );
                         heading_level = None;
                     }
@@ -251,7 +729,9 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                             heading_level,
                             in_quote,
                             in_list_item,
+                            list_depth,
                             active_list_index,
+                            &mut active_task_checked,
                         );
                     }
                     TagEnd::BlockQuote(_) => {
@@ -261,7 +741,9 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                             heading_level,
                             in_quote,
                             in_list_item,
+                            list_depth,
                             active_list_index,
+                            &mut active_task_checked,
                         );
                         in_quote = in_quote.saturating_sub(1);
                     }
@@ -283,37 +765,52 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                             heading_level,
                             in_quote,
                             in_list_item,
+                            list_depth,
                             active_list_index,
+                            &mut active_task_checked,
                         );
                         in_list_item = false;
                         active_list_index = None;
+                        active_task_checked = None;
+                    }
+                    TagEnd::TableCell => {
+                        if let Some(tb) = table_builder.as_mut() {
+                            tb.current_row.push(TableCell {
+                                spans: std::mem::take(&mut spans),
+                            });
+                            tb.in_cell = false;
+                        }
+                    }
+                    TagEnd::TableHead => {
+                        if let Some(tb) = table_builder.as_mut() {
+                            tb.headers = std::mem::take(&mut tb.current_row);
+                            tb.in_head = false;
+                        }
+                    }
+                    TagEnd::TableRow => {
+                        if let Some(tb) = table_builder.as_mut() {
+                            let cells = std::mem::take(&mut tb.current_row);
+                            if !cells.is_empty() {
+                                tb.rows.push(TableRow { cells });
+                            }
+                        }
+                    }
+                    TagEnd::Table => {
+                        if let Some(tb) = table_builder.take()
+                            && (!tb.headers.is_empty() || !tb.rows.is_empty())
+                        {
+                            blocks.push(RenderedBlock::Table {
+                                alignments: tb.alignments,
+                                headers: tb.headers,
+                                rows: tb.rows,
+                            });
+                        }
                     }
                     TagEnd::Strong => bold_depth = bold_depth.saturating_sub(1),
                     TagEnd::Emphasis => italic_depth = italic_depth.saturating_sub(1),
                     TagEnd::Strikethrough => strike_depth = strike_depth.saturating_sub(1),
                     TagEnd::Link => {
                         link_stack.pop();
-                    }
-                    TagEnd::TableHead | TagEnd::TableRow => {
-                        flush_spans(
-                            &mut blocks,
-                            &mut spans,
-                            heading_level,
-                            in_quote,
-                            in_list_item,
-                            active_list_index,
-                        );
-                    }
-                    TagEnd::TableCell => {
-                        push_span(
-                            &mut spans,
-                            " | ",
-                            false,
-                            false,
-                            false,
-                            false,
-                            None,
-                        );
                     }
                     _ => {}
                 }
@@ -337,6 +834,7 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                         italic_depth > 0,
                         false,
                         strike_depth > 0,
+                        false,
                         link_stack.last().map(String::as_str),
                     );
                 }
@@ -349,8 +847,70 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                     italic_depth > 0,
                     true,
                     strike_depth > 0,
+                    false,
                     link_stack.last().map(String::as_str),
                 );
+            }
+            Event::InlineMath(latex) => {
+                let normalized_math = normalize_latex_for_swiftmath(&latex);
+                if !normalized_math.is_empty() {
+                    push_span(
+                        &mut spans,
+                        &normalized_math,
+                        false,
+                        false,
+                        false,
+                        false,
+                        true,
+                        None,
+                    );
+                }
+            }
+            Event::DisplayMath(latex) => {
+                let normalized_math = normalize_latex_for_swiftmath(&latex);
+                if !normalized_math.is_empty() {
+                    if table_builder.as_ref().is_some_and(|tb| tb.in_cell) {
+                        push_span(
+                            &mut spans,
+                            &normalized_math,
+                            false,
+                            false,
+                            false,
+                            false,
+                            true,
+                            None,
+                        );
+                    } else {
+                        flush_spans(
+                            &mut blocks,
+                            &mut spans,
+                            heading_level,
+                            in_quote,
+                            in_list_item,
+                            list_depth,
+                            active_list_index,
+                            &mut active_task_checked,
+                        );
+                        blocks.push(RenderedBlock::MathBlock {
+                            latex: normalized_math,
+                        });
+                    }
+                }
+            }
+            Event::Html(html) | Event::InlineHtml(html) => {
+                let lower = html.trim().to_ascii_lowercase();
+                if lower == "<br>" || lower == "<br/>" || lower == "<br />" {
+                    push_span(
+                        &mut spans,
+                        "\n",
+                        bold_depth > 0,
+                        italic_depth > 0,
+                        false,
+                        strike_depth > 0,
+                        false,
+                        link_stack.last().map(String::as_str),
+                    );
+                }
             }
             Event::SoftBreak => {
                 if let Some((_, ref mut buf)) = code_block {
@@ -363,6 +923,7 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                         italic_depth > 0,
                         false,
                         strike_depth > 0,
+                        false,
                         link_stack.last().map(String::as_str),
                     );
                 }
@@ -378,20 +939,13 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                         italic_depth > 0,
                         false,
                         strike_depth > 0,
+                        false,
                         link_stack.last().map(String::as_str),
                     );
                 }
             }
             Event::TaskListMarker(checked) => {
-                push_span(
-                    &mut spans,
-                    if checked { "[x] " } else { "[ ] " },
-                    false,
-                    false,
-                    true,
-                    false,
-                    None,
-                );
+                active_task_checked = Some(checked);
             }
             Event::Rule => {
                 flush_spans(
@@ -400,7 +954,9 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
                     heading_level,
                     in_quote,
                     in_list_item,
+                    list_depth,
                     active_list_index,
+                    &mut active_task_checked,
                 );
                 blocks.push(RenderedBlock::ThematicBreak);
                 if top_depth == 0 {
@@ -416,15 +972,22 @@ fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, u
         }
     }
 
+    let final_list_depth = list_stack.len().saturating_sub(1).min(u8::MAX as usize) as u8;
     flush_spans(
         &mut blocks,
         &mut spans,
         heading_level,
         in_quote,
         in_list_item,
+        final_list_depth,
         active_list_index,
+        &mut active_task_checked,
     );
-    let checkpoint = select_safe_checkpoint(input, &boundaries);
+    let checkpoint = if allow_checkpoint {
+        select_safe_checkpoint(input, &boundaries)
+    } else {
+        None
+    };
     (blocks, checkpoint)
 }
 
@@ -478,15 +1041,19 @@ fn push_span(
     italic: bool,
     code: bool,
     strikethrough: bool,
+    math: bool,
     link_url: Option<&str>,
 ) {
     if text.is_empty() {
         return;
     }
-    if let Some(last) = spans.last_mut()
+    if !math
+        && !code
+        && let Some(last) = spans.last_mut()
+        && !last.math
+        && !last.code
         && last.bold == bold
         && last.italic == italic
-        && last.code == code
         && last.strikethrough == strikethrough
         && last.link_url.as_deref() == link_url
     {
@@ -499,6 +1066,7 @@ fn push_span(
         italic,
         code,
         strikethrough,
+        math,
         link_url: link_url.map(str::to_owned),
     });
 }
@@ -776,6 +1344,419 @@ fn hunk_line(line: &str, old: &mut HunkRange, new: &mut HunkRange) -> Option<Dif
     })
 }
 
+const MAX_DIFF_PAIR_CELLS: usize = 4_096;
+const MAX_DIFF_TOKEN_CELLS: usize = 16_384;
+const MAX_INLINE_DIFF_BYTES: usize = 2_048;
+
+#[derive(Debug, Clone, Copy)]
+struct DiffToken<'a> {
+    text: &'a str,
+    start_utf16: u32,
+    len_utf16: u32,
+}
+
+fn tokenize_for_inline_diff(line: &str) -> Vec<DiffToken<'_>> {
+    let mut tokens = Vec::new();
+    let mut iter = line.char_indices().peekable();
+    let mut utf16_pos: u32 = 0;
+
+    fn char_class(ch: char) -> u8 {
+        if ch.is_whitespace() {
+            0
+        } else if ch.is_alphanumeric() || ch == '_' {
+            1
+        } else {
+            2
+        }
+    }
+
+    while let Some(&(start_byte, first_ch)) = iter.peek() {
+        let cls = char_class(first_ch);
+        let start_u16 = utf16_pos;
+        let mut end_byte = start_byte;
+        let mut len_u16: u32 = 0;
+        if cls == 2 {
+            // Single punctuation/symbol token so `foo(a)` highlights `(` / `a` / `)` cleanly.
+            iter.next();
+            end_byte = start_byte + first_ch.len_utf8();
+            len_u16 = first_ch.len_utf16() as u32;
+        } else {
+            while let Some(&(b_idx, ch)) = iter.peek() {
+                if char_class(ch) != cls {
+                    break;
+                }
+                iter.next();
+                end_byte = b_idx + ch.len_utf8();
+                len_u16 += ch.len_utf16() as u32;
+            }
+        }
+        utf16_pos += len_u16;
+        tokens.push(DiffToken {
+            text: &line[start_byte..end_byte],
+            start_utf16: start_u16,
+            len_utf16: len_u16,
+        });
+    }
+    tokens
+}
+
+fn normalized_whitespace_eq(a: &str, b: &str) -> bool {
+    let mut ia = a.split_whitespace();
+    let mut ib = b.split_whitespace();
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(wa), Some(wb)) if wa == wb => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Fast similarity ratio in [0, 1000] based on shared non-whitespace token lengths.
+fn line_similarity_milli(a: &[DiffToken<'_>], b: &[DiffToken<'_>]) -> u32 {
+    if a.is_empty() && b.is_empty() {
+        return 1_000;
+    }
+    let mut freq: HashMap<&str, i32> = HashMap::new();
+    let mut total_a: u32 = 0;
+    for t in a {
+        if t.text.chars().all(char::is_whitespace) {
+            continue;
+        }
+        *freq.entry(t.text).or_insert(0) += 1;
+        total_a += t.len_utf16;
+    }
+    let mut total_b: u32 = 0;
+    let mut matched: u32 = 0;
+    for t in b {
+        if t.text.chars().all(char::is_whitespace) {
+            continue;
+        }
+        total_b += t.len_utf16;
+        if let Some(count) = freq.get_mut(t.text)
+            && *count > 0
+        {
+            *count -= 1;
+            matched += t.len_utf16;
+        }
+    }
+    let denom = total_a + total_b;
+    if denom == 0 {
+        return 0;
+    }
+    ((matched as u64 * 2_000) / denom as u64) as u32
+}
+
+fn merge_inline_spans(raw: Vec<DiffInlineSpan>) -> Vec<DiffInlineSpan> {
+    let mut out: Vec<DiffInlineSpan> = Vec::with_capacity(raw.len());
+    for span in raw {
+        if span.len_utf16 == 0 {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && last.changed == span.changed
+            && last.start_utf16 + last.len_utf16 == span.start_utf16
+        {
+            last.len_utf16 += span.len_utf16;
+            continue;
+        }
+        out.push(span);
+    }
+    out
+}
+
+/// Computes word-level inline diff spans in UTF-16 offsets for a homologous (removed, added) pair
+/// with `MAX_DIFF_TOKEN_CELLS` protection so minified lines never stall.
+fn compute_inline_word_diff(
+    old_text: &str,
+    new_text: &str,
+) -> (Vec<DiffInlineSpan>, Vec<DiffInlineSpan>) {
+    if old_text == new_text
+        || old_text.is_empty()
+        || new_text.is_empty()
+        || old_text.len() > MAX_INLINE_DIFF_BYTES
+        || new_text.len() > MAX_INLINE_DIFF_BYTES
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let old_toks = tokenize_for_inline_diff(old_text);
+    let new_toks = tokenize_for_inline_diff(new_text);
+    let m = old_toks.len();
+    let n = new_toks.len();
+    if m == 0 || n == 0 || m.saturating_mul(n) > MAX_DIFF_TOKEN_CELLS {
+        return (Vec::new(), Vec::new());
+    }
+    if line_similarity_milli(&old_toks, &new_toks) < 280 {
+        return (Vec::new(), Vec::new());
+    }
+
+    // Standard LCS DP over token slices (bounded by MAX_DIFF_TOKEN_CELLS <= 16,384 cells).
+    let cols = n + 1;
+    let mut dp = vec![0u32; (m + 1) * cols];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * cols + j] = if old_toks[i].text == new_toks[j].text {
+                dp[(i + 1) * cols + (j + 1)] + old_toks[i].len_utf16.max(1)
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+
+    let mut old_spans = Vec::with_capacity(m);
+    let mut new_spans = Vec::with_capacity(n);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < m && j < n {
+        if old_toks[i].text == new_toks[j].text {
+            old_spans.push(DiffInlineSpan {
+                start_utf16: old_toks[i].start_utf16,
+                len_utf16: old_toks[i].len_utf16,
+                changed: false,
+            });
+            new_spans.push(DiffInlineSpan {
+                start_utf16: new_toks[j].start_utf16,
+                len_utf16: new_toks[j].len_utf16,
+                changed: false,
+            });
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            old_spans.push(DiffInlineSpan {
+                start_utf16: old_toks[i].start_utf16,
+                len_utf16: old_toks[i].len_utf16,
+                changed: true,
+            });
+            i += 1;
+        } else {
+            new_spans.push(DiffInlineSpan {
+                start_utf16: new_toks[j].start_utf16,
+                len_utf16: new_toks[j].len_utf16,
+                changed: true,
+            });
+            j += 1;
+        }
+    }
+    while i < m {
+        old_spans.push(DiffInlineSpan {
+            start_utf16: old_toks[i].start_utf16,
+            len_utf16: old_toks[i].len_utf16,
+            changed: true,
+        });
+        i += 1;
+    }
+    while j < n {
+        new_spans.push(DiffInlineSpan {
+            start_utf16: new_toks[j].start_utf16,
+            len_utf16: new_toks[j].len_utf16,
+            changed: true,
+        });
+        j += 1;
+    }
+
+    (merge_inline_spans(old_spans), merge_inline_spans(new_spans))
+}
+
+/// Aligns a unified diff hunk into homologous side-by-side rows with word-level inline diff spans
+/// (inspired by `dandavison/delta`'s `align.rs` + `edits.rs`, bounded by `MAX_DIFF_PAIR_CELLS`).
+pub fn align_diff_hunk(lines: &[DiffLine], hide_whitespace: bool) -> Vec<AlignedDiffRow> {
+    let mut rows = Vec::with_capacity(lines.len());
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let line = &lines[idx];
+        if line.kind == DiffLineKind::Context {
+            rows.push(AlignedDiffRow {
+                left: AlignedDiffCell {
+                    line_number: line.old_line,
+                    text: line.text.clone(),
+                    kind: AlignedDiffCellKind::Context,
+                    source_index: Some(idx as u32),
+                    inline_spans: Vec::new(),
+                },
+                right: AlignedDiffCell {
+                    line_number: line.new_line,
+                    text: line.text.clone(),
+                    kind: AlignedDiffCellKind::Context,
+                    source_index: Some(idx as u32),
+                    inline_spans: Vec::new(),
+                },
+            });
+            idx += 1;
+            continue;
+        }
+
+        let mut removed: Vec<(usize, &DiffLine)> = Vec::new();
+        while idx < lines.len() && lines[idx].kind == DiffLineKind::Removed {
+            removed.push((idx, &lines[idx]));
+            idx += 1;
+        }
+        let mut added: Vec<(usize, &DiffLine)> = Vec::new();
+        while idx < lines.len() && lines[idx].kind == DiffLineKind::Added {
+            added.push((idx, &lines[idx]));
+            idx += 1;
+        }
+
+        let r_len = removed.len();
+        let a_len = added.len();
+
+        // Build aligned (Option<removed_idx>, Option<added_idx>) pairs.
+        let mut pairs: Vec<(Option<usize>, Option<usize>)> = Vec::with_capacity(r_len.max(a_len));
+        if r_len == 0 {
+            for a_i in 0..a_len {
+                pairs.push((None, Some(a_i)));
+            }
+        } else if a_len == 0 {
+            for r_i in 0..r_len {
+                pairs.push((Some(r_i), None));
+            }
+        } else if r_len.saturating_mul(a_len) <= MAX_DIFF_PAIR_CELLS {
+            let r_toks: Vec<_> = removed
+                .iter()
+                .map(|(_, l)| {
+                    if l.text.len() <= MAX_INLINE_DIFF_BYTES {
+                        tokenize_for_inline_diff(&l.text)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            let a_toks: Vec<_> = added
+                .iter()
+                .map(|(_, l)| {
+                    if l.text.len() <= MAX_INLINE_DIFF_BYTES {
+                        tokenize_for_inline_diff(&l.text)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+
+            // Needleman-Wunsch-style DP maximizing homologous similarity (min match threshold 350/1000).
+            let cols = a_len + 1;
+            let mut dp = vec![0i32; (r_len + 1) * cols];
+            let mut choice = vec![0u8; (r_len + 1) * cols]; // 1 = pair, 2 = skip removed, 3 = skip added
+            for i in (0..r_len).rev() {
+                for j in (0..a_len).rev() {
+                    let sim = line_similarity_milli(&r_toks[i], &a_toks[j]) as i32;
+                    let pair_bonus = if sim >= 350 { sim } else { -1 };
+                    let score_pair = if pair_bonus >= 0 {
+                        dp[(i + 1) * cols + (j + 1)] + pair_bonus
+                    } else {
+                        i32::MIN / 2
+                    };
+                    let score_del = dp[(i + 1) * cols + j];
+                    let score_ins = dp[i * cols + (j + 1)];
+                    if score_pair >= score_del && score_pair >= score_ins {
+                        dp[i * cols + j] = score_pair;
+                        choice[i * cols + j] = 1;
+                    } else if score_del >= score_ins {
+                        dp[i * cols + j] = score_del;
+                        choice[i * cols + j] = 2;
+                    } else {
+                        dp[i * cols + j] = score_ins;
+                        choice[i * cols + j] = 3;
+                    }
+                }
+            }
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < r_len && j < a_len {
+                match choice[i * cols + j] {
+                    1 => {
+                        pairs.push((Some(i), Some(j)));
+                        i += 1;
+                        j += 1;
+                    }
+                    2 => {
+                        pairs.push((Some(i), None));
+                        i += 1;
+                    }
+                    _ => {
+                        pairs.push((None, Some(j)));
+                        j += 1;
+                    }
+                }
+            }
+            while i < r_len {
+                pairs.push((Some(i), None));
+                i += 1;
+            }
+            while j < a_len {
+                pairs.push((None, Some(j)));
+                j += 1;
+            }
+        } else {
+            let count = r_len.max(a_len);
+            for k in 0..count {
+                pairs.push((
+                    if k < r_len { Some(k) } else { None },
+                    if k < a_len { Some(k) } else { None },
+                ));
+            }
+        }
+
+        for (r_opt, a_opt) in pairs {
+            let rem = r_opt.map(|k| removed[k]);
+            let add = a_opt.map(|k| added[k]);
+            let ws_only = hide_whitespace
+                && rem.is_some()
+                && add.is_some()
+                && normalized_whitespace_eq(&rem.unwrap().1.text, &add.unwrap().1.text);
+            let (left_spans, right_spans) = match (rem, add) {
+                (Some((_, rl)), Some((_, al))) if !ws_only => {
+                    compute_inline_word_diff(&rl.text, &al.text)
+                }
+                _ => (Vec::new(), Vec::new()),
+            };
+
+            let left = match rem {
+                Some((src_idx, rl)) => AlignedDiffCell {
+                    line_number: rl.old_line,
+                    text: rl.text.clone(),
+                    kind: if ws_only {
+                        AlignedDiffCellKind::WhitespaceMuted
+                    } else {
+                        AlignedDiffCellKind::Removed
+                    },
+                    source_index: Some(src_idx as u32),
+                    inline_spans: left_spans,
+                },
+                None => AlignedDiffCell {
+                    line_number: None,
+                    text: String::new(),
+                    kind: AlignedDiffCellKind::Empty,
+                    source_index: None,
+                    inline_spans: Vec::new(),
+                },
+            };
+
+            let right = match add {
+                Some((src_idx, al)) => AlignedDiffCell {
+                    line_number: al.new_line,
+                    text: al.text.clone(),
+                    kind: if ws_only {
+                        AlignedDiffCellKind::WhitespaceMuted
+                    } else {
+                        AlignedDiffCellKind::Added
+                    },
+                    source_index: Some(src_idx as u32),
+                    inline_spans: right_spans,
+                },
+                None => AlignedDiffCell {
+                    line_number: None,
+                    text: String::new(),
+                    kind: AlignedDiffCellKind::Empty,
+                    source_index: None,
+                    inline_spans: Vec::new(),
+                },
+            };
+
+            rows.push(AlignedDiffRow { left, right });
+        }
+    }
+
+    rows
+}
+
 const DEFAULT_RENDER_CACHE_CAPACITY: usize = 1_024;
 const NONE_LRU_IDX: usize = usize::MAX;
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -783,6 +1764,7 @@ const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 struct CachedRenderEntry {
     full_hash: u64,
     full_len: usize,
+    is_streaming: bool,
     reparse_offset: usize,
     reparse_prefix_hash: u64,
     has_link_ref_marker: bool,
@@ -826,6 +1808,15 @@ impl RenderCache {
     }
 
     pub fn get_or_parse(&mut self, item_id: &str, markdown: &str) -> Vec<RenderedBlock> {
+        self.get_or_parse_with_streaming(item_id, markdown, false)
+    }
+
+    pub fn get_or_parse_with_streaming(
+        &mut self,
+        item_id: &str,
+        markdown: &str,
+        is_streaming: bool,
+    ) -> Vec<RenderedBlock> {
         let bytes = markdown.as_bytes();
 
         if let Some(&idx) = self.index.get(item_id) {
@@ -840,7 +1831,10 @@ impl RenderCache {
                 let prefix_hash = fnv1a_64(&bytes[..entry.reparse_offset]);
                 if prefix_hash == entry.reparse_prefix_hash {
                     let full_hash = fnv1a_64_continue(prefix_hash, &bytes[entry.reparse_offset..]);
-                    if bytes.len() == entry.full_len && full_hash == entry.full_hash {
+                    if bytes.len() == entry.full_len
+                        && full_hash == entry.full_hash
+                        && entry.is_streaming == is_streaming
+                    {
                         let cached = entry.blocks.clone();
                         self.move_to_front(idx);
                         return cached;
@@ -849,7 +1843,8 @@ impl RenderCache {
                     if !contains_bracket_colon(&bytes[scan_from..]) {
                         let reparse_from = entry.reparse_offset;
                         let tail = &markdown[reparse_from..];
-                        let (tail_blocks, checkpoint) = parse_markdown_internal(tail);
+                        let (tail_blocks, checkpoint) =
+                            parse_markdown_internal(tail, is_streaming);
                         let mut blocks =
                             Vec::with_capacity(entry.frozen_blocks.len() + tail_blocks.len());
                         blocks.extend(entry.frozen_blocks.iter().cloned());
@@ -858,6 +1853,7 @@ impl RenderCache {
                         let entry_mut = &mut self.slots[idx].entry;
                         entry_mut.full_hash = full_hash;
                         entry_mut.full_len = bytes.len();
+                        entry_mut.is_streaming = is_streaming;
                         #[cfg(test)]
                         {
                             entry_mut.last_reparse_offset = reparse_from;
@@ -884,13 +1880,16 @@ impl RenderCache {
 
             let hash = fnv1a_64(bytes);
             let entry = &self.slots[idx].entry;
-            if bytes.len() == entry.full_len && hash == entry.full_hash {
+            if bytes.len() == entry.full_len
+                && hash == entry.full_hash
+                && entry.is_streaming == is_streaming
+            {
                 let cached = entry.blocks.clone();
                 self.move_to_front(idx);
                 return cached;
             }
 
-            let next_entry = build_entry(markdown, bytes, hash);
+            let next_entry = build_entry(markdown, bytes, hash, is_streaming);
             let blocks = next_entry.blocks.clone();
             self.slots[idx].entry = next_entry;
             self.move_to_front(idx);
@@ -898,7 +1897,7 @@ impl RenderCache {
         }
 
         let hash = fnv1a_64(bytes);
-        let entry = build_entry(markdown, bytes, hash);
+        let entry = build_entry(markdown, bytes, hash, is_streaming);
         let blocks = entry.blocks.clone();
         self.insert_new(item_id.to_string(), entry);
         blocks
@@ -966,9 +1965,14 @@ impl RenderCache {
     }
 }
 
-fn build_entry(markdown: &str, bytes: &[u8], full_hash: u64) -> CachedRenderEntry {
+fn build_entry(
+    markdown: &str,
+    bytes: &[u8],
+    full_hash: u64,
+    is_streaming: bool,
+) -> CachedRenderEntry {
     let has_link_ref_marker = contains_bracket_colon(bytes);
-    let (blocks, checkpoint) = parse_markdown_internal(markdown);
+    let (blocks, checkpoint) = parse_markdown_internal(markdown, is_streaming);
     let (reparse_offset, frozen_blocks, reparse_prefix_hash) = if has_link_ref_marker {
         (0, Vec::new(), FNV1A_OFFSET_BASIS)
     } else if let Some((offset, frozen_len)) = checkpoint {
@@ -983,6 +1987,7 @@ fn build_entry(markdown: &str, bytes: &[u8], full_hash: u64) -> CachedRenderEntr
     CachedRenderEntry {
         full_hash,
         full_len: bytes.len(),
+        is_streaming,
         reparse_offset,
         reparse_prefix_hash,
         has_link_ref_marker,
@@ -1034,12 +2039,93 @@ mod tests {
         let mut cache = RenderCache::default();
         let header = cache.get_or_parse("reply", TABLE_HEADER);
         assert_eq!(header.len(), 1);
+        match &header[0] {
+            RenderedBlock::Table { headers, rows, .. } => {
+                assert_eq!(headers.len(), 2);
+                assert!(rows.is_empty());
+            }
+            other => panic!("expected Table block, got {other:?}"),
+        }
 
         let markdown = format!("{TABLE_HEADER}\n| Basic | 10 |\n| Pro | 20 |");
-        let rows = cache.get_or_parse("reply", &markdown);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows.first(), header.first());
-        assert_eq!(rows, parse_markdown(&markdown));
+        let parsed = cache.get_or_parse("reply", &markdown);
+        assert_eq!(parsed.len(), 1);
+        match &parsed[0] {
+            RenderedBlock::Table { headers, rows, .. } => {
+                assert_eq!(headers.len(), 2);
+                assert_eq!(rows.len(), 2);
+            }
+            other => panic!("expected Table block, got {other:?}"),
+        }
+        assert_eq!(parsed, parse_markdown(&markdown));
+    }
+
+    #[test]
+    fn parses_gfm_tables_alignments_task_lists_and_math() {
+        let md = concat!(
+            "| Name | Score |\n",
+            "| :--- | ---: |\n",
+            "| **Alpha** | `99` |\n\n",
+            "- [x] Checked\n  - Nested child\n\n",
+            "Inline $x^2 + \\dfrac{1}{2}$ and \\(a \\implies b\\).\n\n",
+            "$$\n\\sum_{i=1}^n i\n$$\n\n",
+            "\\[E = mc^2\\]"
+        );
+        let blocks = parse_markdown(md);
+        assert!(matches!(
+            &blocks[0],
+            RenderedBlock::Table { alignments, headers, rows }
+            if alignments == &[TableAlignment::Left, TableAlignment::Right]
+                && headers.len() == 2
+                && rows.len() == 1
+        ));
+        assert!(matches!(
+            &blocks[1],
+            RenderedBlock::ListItem { depth: 0, task_checked: Some(true), .. }
+        ));
+        assert!(matches!(
+            &blocks[2],
+            RenderedBlock::ListItem { depth: 1, task_checked: None, .. }
+        ));
+        match &blocks[3] {
+            RenderedBlock::Paragraph { spans } => {
+                let math_spans: Vec<&str> = spans.iter().filter(|s| s.math).map(|s| s.text.as_str()).collect();
+                assert_eq!(math_spans, vec!["x^2 + \\frac{1}{2}", "a \\Rightarrow b"]);
+            }
+            other => panic!("expected paragraph with math spans, got {other:?}"),
+        }
+        assert!(matches!(&blocks[4], RenderedBlock::MathBlock { latex } if latex.contains("\\sum")));
+        assert!(matches!(&blocks[5], RenderedBlock::MathBlock { latex } if latex == "E = mc^2"));
+    }
+
+    #[test]
+    fn streaming_repair_stabilizes_setext_partial_tables_links_and_inline_markers() {
+        // Setext anti-flash: "Hello\n---" without trailing newline stays paragraph, not Heading.
+        let setext_blocks = parse_markdown_streaming("Hello\n---");
+        assert!(!matches!(setext_blocks.first(), Some(RenderedBlock::Heading { .. })));
+
+        // Unclosed bold and code markers close cleanly while streaming.
+        let bold_blocks = parse_markdown_streaming("Working on **streaming");
+        match &bold_blocks[0] {
+            RenderedBlock::Paragraph { spans } => {
+                assert!(spans.iter().any(|s| s.bold && s.text == "streaming"));
+            }
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+
+        // Incomplete trailing link strips unfinished URL tail instead of showing raw `[docs](https://`.
+        let link_blocks = parse_markdown_streaming("See [docs](https://exam");
+        match &link_blocks[0] {
+            RenderedBlock::Paragraph { spans } => {
+                let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+                assert_eq!(joined, "See docs");
+            }
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+
+        // Partial table separator line is suppressed until complete.
+        let partial_table = parse_markdown_streaming("| A | B |\n| :--");
+        assert!(matches!(partial_table.first(), Some(RenderedBlock::Paragraph { .. })));
     }
 
     #[test]
@@ -1337,5 +2423,72 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(cache.index.contains_key("a"));
         assert!(!cache.index.contains_key("b"));
         assert!(cache.index.contains_key("c"));
+    }
+
+    #[test]
+    fn align_diff_hunk_pairs_homologous_lines_and_emits_word_level_utf16_spans() {
+        let lines = vec![
+            DiffLine {
+                kind: DiffLineKind::Removed,
+                old_line: Some(10),
+                new_line: None,
+                text: "let timeout = 100;".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Removed,
+                old_line: Some(11),
+                new_line: None,
+                text: "let label = \"中文旧值\";".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(10),
+                text: "// inserted comment".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(11),
+                text: "let timeout = 250;".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(12),
+                text: "let label = \"中文新值\";".into(),
+            },
+        ];
+
+        let aligned = align_diff_hunk(&lines, false);
+        assert_eq!(aligned.len(), 3);
+        // Inserted comment stays unpaired on the right, preserving homologous pairing below it.
+        assert_eq!(aligned[0].left.kind, AlignedDiffCellKind::Empty);
+        assert_eq!(aligned[0].right.text, "// inserted comment");
+        // timeout line pairs cleanly and highlights only `100` -> `250`.
+        assert_eq!(aligned[1].left.text, "let timeout = 100;");
+        assert_eq!(aligned[1].right.text, "let timeout = 250;");
+        let changed_left: Vec<_> = aligned[1]
+            .left
+            .inline_spans
+            .iter()
+            .filter(|s| s.changed)
+            .collect();
+        let changed_right: Vec<_> = aligned[1]
+            .right
+            .inline_spans
+            .iter()
+            .filter(|s| s.changed)
+            .collect();
+        assert_eq!(changed_left.len(), 1);
+        assert_eq!(changed_right.len(), 1);
+        assert_eq!(changed_left[0].start_utf16, 14);
+        assert_eq!(changed_left[0].len_utf16, 3);
+        assert_eq!(changed_right[0].start_utf16, 14);
+        assert_eq!(changed_right[0].len_utf16, 3);
+        // CJK line also pairs cleanly with valid UTF-16 offsets.
+        assert_eq!(aligned[2].left.kind, AlignedDiffCellKind::Removed);
+        assert_eq!(aligned[2].right.kind, AlignedDiffCellKind::Added);
+        assert!(aligned[2].right.inline_spans.iter().any(|s| s.changed));
     }
 }

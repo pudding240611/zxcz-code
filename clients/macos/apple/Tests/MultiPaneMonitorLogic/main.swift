@@ -128,4 +128,44 @@ do {
     precondition(watch.contains("run integration tests."))
 }
 
+// 5. Spatial arrow-key grid navigation
+do {
+    precondition(MultiPaneSpatialNavigator.nextSlot(from: nil, direction: .right, columns: 2, slotCount: 4) == 0)
+    precondition(MultiPaneSpatialNavigator.nextSlot(from: 0, direction: .right, columns: 2, slotCount: 4) == 1)
+    precondition(MultiPaneSpatialNavigator.nextSlot(from: 0, direction: .down, columns: 2, slotCount: 4) == 2)
+    precondition(MultiPaneSpatialNavigator.nextSlot(from: 3, direction: .up, columns: 2, slotCount: 4) == 1)
+    precondition(MultiPaneSpatialNavigator.nextSlot(from: 3, direction: .left, columns: 2, slotCount: 4) == 2)
+    precondition(MultiPaneSpatialNavigator.nextSlot(from: 0, direction: .left, columns: 2, slotCount: 4) == 0)
+}
+
+// 6. Concurrent same-checkout file-edit conflict detector
+do {
+    let now: TimeInterval = 1_000
+    let activities = [
+        ThreadFileEditActivity(threadId: "t1", workspaceRoot: "/repo/app/", filePath: "./Sources/Core.swift", timestamp: 950),
+        ThreadFileEditActivity(threadId: "t2", workspaceRoot: "/repo/app", filePath: "Sources/Core.swift", timestamp: 980),
+        // Different checkout (worktree) should NOT conflict
+        ThreadFileEditActivity(threadId: "t3", workspaceRoot: "/repo/app-wt", filePath: "Sources/Core.swift", timestamp: 990),
+        // Old edit outside 5-minute window should NOT conflict
+        ThreadFileEditActivity(threadId: "t4", workspaceRoot: "/repo/app", filePath: "Sources/Old.swift", timestamp: 200),
+        ThreadFileEditActivity(threadId: "t1", workspaceRoot: "/repo/app", filePath: "Sources/Old.swift", timestamp: 990),
+    ]
+    let conflicts = ConcurrentFileConflictDetector.detect(activities: activities, windowSeconds: 300, now: now)
+    precondition(conflicts.count == 1, "Expected exactly 1 conflict, got \(conflicts.count)")
+    precondition(conflicts[0].filePath == "Sources/Core.swift")
+    precondition(conflicts[0].threadIds == ["t1", "t2"])
+    precondition(ConcurrentFileConflictDetector.extractFilePath(from: "Edited Sources/App.swift (+10 -2)") == "Sources/App.swift")
+}
+
+// 7. Immutable WorkbenchSplitTree ratio clamping & equal-split reset
+do {
+    let tree: WorkbenchSplitTree<String> = .split(direction: .horizontal, ratio: 0.56, first: .leaf("primary"), second: .leaf("secondary"))
+    let clamped = tree.updatingRootRatio(0.95)
+    precondition(clamped.rootRatio == WorkbenchSplitTree<String>.maxRatio)
+    let equal = clamped.equalized()
+    precondition(equal.rootRatio == 0.5)
+    let leftW = WorkbenchSplitTree<String>.resolvedPrimaryWidth(totalWidth: 1001, ratio: 0.5, dividerWidth: 1, minPrimary: 360, minSecondary: 320)
+    precondition(leftW == 500)
+}
+
 print("MultiPaneMonitorLogic tests passed.")

@@ -6,10 +6,18 @@ struct CommandPaletteView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.colorScheme) private var colorScheme
 
+    var onClose: (() -> Void)? = nil
+
     @State private var query = ""
     @State private var navigation = PaletteNavigation()
+    @State private var armedHover = PaletteArmedHover()
+    private let frecency = PaletteFrecencyStore()
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
+    private func closePalette() {
+        if let onClose { onClose() } else { dismiss() }
+    }
 
     private struct ResultItem: Identifiable {
         let id: PaletteResultID
@@ -56,7 +64,7 @@ struct CommandPaletteView: View {
                 icon: "plus.bubble",
                 isShortcut: true
             ) {
-                dismiss()
+                closePalette()
                 store.showNewThreadSheet = true
             }
         )
@@ -85,7 +93,7 @@ struct CommandPaletteView: View {
                     icon: "doc.text.magnifyingglass",
                     isShortcut: true
                 ) {
-                    dismiss()
+                    closePalette()
                     store.openDiffInspector()
                 }
             )
@@ -98,11 +106,11 @@ struct CommandPaletteView: View {
                 icon: "gauge.with.dots.needle.50percent",
                 isShortcut: true
             ) {
-                dismiss()
+                closePalette()
                 store.openControlCenter(.quota)
             },
             ResultItem(id: .command("dispatch"), title: "Open Dispatch Proposals", subtitle: "Triage", icon: "tray.full") {
-                dismiss()
+                closePalette()
                 store.openControlCenter(.dispatch)
             },
             ResultItem(
@@ -111,7 +119,7 @@ struct CommandPaletteView: View {
                 subtitle: "AGENTS.md · Skills · MCP",
                 icon: "person.text.rectangle"
             ) {
-                dismiss()
+                closePalette()
                 store.pendingSettingsSection = SettingsSection.serverEnvironmentProfile.rawValue
                 openSettings()
                 NotificationCenter.default.post(
@@ -129,7 +137,7 @@ struct CommandPaletteView: View {
                     icon: "safari",
                     isShortcut: true
                 ) {
-                    dismiss()
+                    closePalette()
                     store.openSelectedThreadInBrowser()
                 }
             )
@@ -142,11 +150,11 @@ struct CommandPaletteView: View {
                 icon: "arrow.clockwise",
                 isShortcut: true
             ) {
-                dismiss()
+                closePalette()
                 store.reconnectNow()
             },
             ResultItem(id: .command("updates"), title: "View Releases…", subtitle: "GitHub", icon: "arrow.down.app") {
-                dismiss()
+                closePalette()
                 store.openReleases()
             },
         ])
@@ -160,35 +168,69 @@ struct CommandPaletteView: View {
                     subtitle: thread.title,
                     icon: "list.bullet.clipboard"
                 ) {
-                    dismiss()
+                    closePalette()
                     store.setActiveThreadInteractionMode(nextMode)
                 },
                 at: 1
             )
         }
 
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return list }
-        return list.filter { $0.title.lowercased().contains(q) || $0.subtitle.lowercased().contains(q) }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let now = Date().timeIntervalSince1970
+        if trimmed.isEmpty {
+            return list.sorted { a, b in
+                let fa = frecency.score(for: a.id.frecencyKey, now: now)
+                let fb = frecency.score(for: b.id.frecencyKey, now: now)
+                if fa != fb { return fa > fb }
+                return false
+            }
+        }
+        return list.compactMap { item -> (ResultItem, Double)? in
+            guard let base = PaletteFuzzyMatcher.score(query: trimmed, candidate: item.title, secondary: item.subtitle) else {
+                return nil
+            }
+            let boost = frecency.score(for: item.id.frecencyKey, now: now)
+            return (item, base + boost)
+        }
+        .sorted { $0.1 > $1.1 }
+        .map(\.0)
     }
 
     private var matchingThreads: [ResultItem] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let matches = store.sidebar.threads.lazy.filter { thread in
-            !thread.archived && (q.isEmpty || thread.title.lowercased().contains(q)
-                || (thread.branch?.lowercased().contains(q) ?? false))
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let now = Date().timeIntervalSince1970
+        let active = store.sidebar.threads.filter { !$0.archived }
+        let ranked: [FfiThreadRow]
+        if trimmed.isEmpty {
+            ranked = Array(active.prefix(8))
+        } else {
+            ranked = active.compactMap { thread -> (FfiThreadRow, Double)? in
+                guard let base = PaletteFuzzyMatcher.score(
+                    query: trimmed,
+                    candidate: thread.title,
+                    secondary: thread.branch ?? ""
+                ) else { return nil }
+                let boost = frecency.score(for: PaletteResultID.thread(thread.id).frecencyKey, now: now)
+                return (thread, base + boost)
+            }
+            .sorted { $0.1 > $1.1 }
+            .prefix(12)
+            .map(\.0)
         }
-        return Array(matches.prefix(q.isEmpty ? 8 : 12)).map { thread in
+        return ranked.map { thread in
             ResultItem(id: .thread(thread.id), title: thread.title, subtitle: thread.branch ?? "",
                        icon: thread.isLiveRun ? "bolt.fill" : "bubble.left", isLive: thread.isLiveRun) {
-                dismiss()
+                closePalette()
                 store.selectThread(thread.id)
             }
         }
     }
 
     private func activate(_ id: PaletteResultID?) {
-        navigation.take(id, from: actions + matchingThreads, environmentID: store.connectionGeneration.uuidString)?.run()
+        if let row = navigation.take(id, from: actions + matchingThreads, environmentID: store.connectionGeneration.uuidString) {
+            frecency.recordUse(key: row.id.frecencyKey)
+            row.run()
+        }
     }
 
     @ViewBuilder
@@ -250,6 +292,11 @@ struct CommandPaletteView: View {
                     }
                     .buttonStyle(.plain)
                     .id(item.id)
+                    .onHover { hovering in
+                        if hovering, armedHover.handleHover(id: item.id.frecencyKey) {
+                            navigation.selected = item.id
+                        }
+                    }
                 }
             }
         }
@@ -266,9 +313,10 @@ struct CommandPaletteView: View {
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(theme.textSecondary)
                 PaletteSearchField(text: $query, move: { down in
+                    armedHover.disarmForKeyboardNavigation(currentHoverId: navigation.selected?.frecencyKey)
                     navigation.move(down: down, in: (actions + matchingThreads).map(\.id))
-                }, submit: { activate(navigation.selected) }, cancel: { dismiss() })
-                Button { dismiss() } label: {
+                }, submit: { activate(navigation.selected) }, cancel: { closePalette() })
+                Button { closePalette() } label: {
                     Text("Esc")
                         .font(AppTypography.monoCaption)
                         .foregroundStyle(theme.textSecondary)
@@ -283,7 +331,7 @@ struct CommandPaletteView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close command palette")
-                .onExitCommand { dismiss() }
+                .onExitCommand { closePalette() }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
@@ -307,7 +355,7 @@ struct CommandPaletteView: View {
                         }
                         .padding(8)
                     }
-                    .onExitCommand { dismiss() }
+                    .onExitCommand { closePalette() }
                     .onChange(of: navigation.selected) { _, id in
                         if let id { reader.scrollTo(id) }
                     }
@@ -317,7 +365,7 @@ struct CommandPaletteView: View {
             Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
 
             HStack(spacing: 12) {
-                Text("↑↓ Navigate · ↩ Run · Esc Close")
+                Text("↑↓ / ⌃N⌃P Navigate · ↩ Run · Esc Close")
                     .font(AppTypography.micro)
                     .foregroundStyle(theme.textSecondary)
                 Spacer()
@@ -328,6 +376,11 @@ struct CommandPaletteView: View {
         }
         .frame(width: 560, height: 424)
         .background(theme.canvas)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(theme.strongBorder, lineWidth: 0.85)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onChange(of: results, initial: true) { old, new in
             navigation.reconcile(from: old, to: new)
         }

@@ -178,6 +178,8 @@ struct ApprovalBannerView: View {
     @State private var feedbackText = ""
     @State private var form: UserInputFormState
     @State private var isSubmitting = false
+    @State private var latchedAskIdentity: String?
+    @State private var hasReviewedLongPrompt = false
     @State private var hoveredOptionIndex: Int?
     @State private var keyMonitor = PromptKeyMonitorBox()
     @FocusState private var isCardFocused: Bool
@@ -229,8 +231,27 @@ struct ApprovalBannerView: View {
             : UserInputFormState.canRespond(responseCapability: request.responseCapability)
     }
 
+    private var askIdentity: String {
+        "\(request.requestId):\(request.kind)"
+    }
+
+    private var isApprovalLatched: Bool {
+        latchedAskIdentity == askIdentity
+    }
+
+    private var requiresLongPromptReview: Bool {
+        guard isApproval, let prompt = request.prompt, !prompt.isEmpty else { return false }
+        if Self.looksLikeDiff(prompt) || request.kind == "file-change" { return false }
+        let lineCount = prompt.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+        return lineCount > 8 || prompt.count > 520
+    }
+
+    private var approveUnlocked: Bool {
+        !requiresLongPromptReview || hasReviewedLongPrompt
+    }
+
     private var controlsEnabled: Bool {
-        enabled && !isSubmitting
+        enabled && !isSubmitting && !isApprovalLatched
     }
 
     private var cardBackground: Color {
@@ -255,12 +276,52 @@ struct ApprovalBannerView: View {
             if let prompt = request.prompt, !prompt.isEmpty {
                 if Self.looksLikeDiff(prompt) || request.kind == "file-change" {
                     InlineApprovalDiffPreview(text: prompt)
+                } else if requiresLongPromptReview {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ScrollView(.vertical, showsIndicators: true) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(prompt)
+                                    .font(AppTypography.monoBody)
+                                    .foregroundStyle(theme.textPrimary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Color.clear
+                                    .frame(height: 1)
+                                    .onAppear {
+                                        hasReviewedLongPrompt = true
+                                    }
+                            }
+                            .padding(10)
+                        }
+                        .frame(maxHeight: 180)
+                        .background(theme.bgCodeBlock, in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                                .strokeBorder(hasReviewedLongPrompt ? theme.hairlineBorder : theme.statusWarning.opacity(0.45), lineWidth: 0.8)
+                        )
+
+                        if !hasReviewedLongPrompt {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.down.to.line")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(theme.statusWarning)
+                                Text("Long command — scroll to the end to inspect before approving.")
+                                    .font(AppTypography.caption)
+                                    .foregroundStyle(theme.statusWarningText)
+                                Spacer()
+                                Button("Mark Reviewed") {
+                                    hasReviewedLongPrompt = true
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
                 } else {
                     Text(prompt)
                         .font(AppTypography.monoBody)
                         .foregroundStyle(theme.textPrimary)
                         .textSelection(.enabled)
-                        .lineLimit(8)
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(theme.bgCodeBlock, in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
@@ -331,6 +392,8 @@ struct ApprovalBannerView: View {
         .onChange(of: request.requestId) { _, _ in
             feedbackText = ""
             isSubmitting = false
+            latchedAskIdentity = nil
+            hasReviewedLongPrompt = false
             hoveredOptionIndex = nil
             isCardFocused = false
             keyMonitor.focusState.clearFocus()
@@ -468,7 +531,8 @@ struct ApprovalBannerView: View {
             .font(.system(size: 12, weight: .medium))
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help("Approve for this session")
+            .disabled(!approveUnlocked)
+            .help(approveUnlocked ? "Approve for this session" : "Scroll to the end of the command first")
 
             Button {
                 reply("accept")
@@ -478,9 +542,10 @@ struct ApprovalBannerView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            .help("Approve once")
+            .disabled(!approveUnlocked)
+            .help(approveUnlocked ? "Approve once" : "Scroll to the end of the command first")
         }
-        .disabled(!enabled)
+        .disabled(!controlsEnabled)
     }
 
     @ViewBuilder
@@ -805,7 +870,9 @@ struct ApprovalBannerView: View {
     }
 
     private func reply(_ decision: String) {
-        guard enabled, isApproval, request.responseCapability == "live" else { return }
+        guard controlsEnabled, isApproval, request.responseCapability == "live" else { return }
+        if decision != "decline" && !approveUnlocked { return }
+        latchedAskIdentity = askIdentity
         let feedback = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
         respondApproval(decision, feedback.isEmpty ? nil : feedback)
         feedbackText = ""

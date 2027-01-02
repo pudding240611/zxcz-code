@@ -130,10 +130,14 @@ struct ZxczMacApp: App {
                 }
             )
             created.onSidebarUpdated = { [weak created] sidebar in
+                let envId = created?.activeProfile?.environmentId ?? "default"
                 AttentionNotifier.shared.update(
                     from: sidebar,
-                    environmentId: created?.activeProfile?.environmentId ?? "default"
+                    environmentId: envId
                 )
+                if let created {
+                    FloatingApprovalHUDController.shared.sync(store: created)
+                }
             }
             created.onAttentionEvents = { events, envId in
                 AttentionNotifier.shared.handleAttentionEvents(events, environmentId: envId)
@@ -165,11 +169,15 @@ private struct MainContentView: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openWindow) private var openWindow
+    @State private var prefs = MacPreferences.shared
+    @State private var liveSidebarWidth: Double? = nil
+    @State private var dragStartSidebarWidth: Double? = nil
     @State private var compactSession: WorkbenchSession = .primary
     @State private var showSidebar: Bool = true
     @State private var commandBridge = WorkbenchCommandBridge()
     @State private var threadHistory = ThreadNavigationHistory()
     @State private var pendingHistoryTargetId: String? = nil
+    @State private var attentionReturnThreadId: String? = nil
     @SceneStorage("zxcz.lastSelectedThreadId") private var savedThreadId: String = ""
     @SceneStorage("zxcz.lastSecondaryThreadId") private var savedSecondaryThreadId: String = ""
     @SceneStorage("zxcz.lastMainDestination") private var savedDestinationRaw: String = ""
@@ -208,6 +216,37 @@ private struct MainContentView: View {
         let pinnedIds = store.sidebarSections.flatMap(\.threads).filter(\.pinned).map(\.id)
         let sectionIds = store.sidebarSections.flatMap(\.threads).map(\.id)
         return ThreadSidebarNavigation.orderedThreadIds(pinnedIds: pinnedIds, sectionThreadIds: sectionIds)
+    }
+
+    private var rankedAttentionThreadIds: [String] {
+        let candidates = store.sidebar.threads
+            .filter { !$0.archived }
+            .map { thread in
+                AttentionTriageQueue.Candidate(
+                    threadId: thread.id,
+                    hasDanger: thread.remoteStopStatus?.state == "remote_state_unknown",
+                    hasPendingRequest: thread.pendingRequestId != nil,
+                    updatedAt: thread.updatedAt ?? ""
+                )
+            }
+        return AttentionTriageQueue.rankedThreadIds(from: candidates)
+    }
+
+    private func cycleAttentionThread(direction: Int) {
+        let ranked = rankedAttentionThreadIds
+        var returnId = attentionReturnThreadId
+        let target = AttentionTriageQueue.nextTarget(
+            currentThreadId: store.displayedSelectedThreadId,
+            rankedIds: ranked,
+            direction: direction,
+            returnThreadId: &returnId
+        )
+        attentionReturnThreadId = returnId
+        if let target {
+            store.showGridMonitor = false
+            store.mainDestination = .chat
+            _ = store.selectThread(target)
+        }
     }
 
     private var validNonArchivedThreadIds: Set<String> {
@@ -326,6 +365,13 @@ private struct MainContentView: View {
                     _ = store.selectThread(target)
                 }
             },
+            selectNextAttentionThread: {
+                cycleAttentionThread(direction: 1)
+            },
+            selectPreviousAttentionThread: {
+                cycleAttentionThread(direction: -1)
+            },
+            hasAttentionThreads: !rankedAttentionThreadIds.isEmpty,
             jumpToThread: { oneBasedIndex in
                 let ids = orderedSidebarThreadIds
                 if let target = ThreadSidebarNavigation.threadId(
@@ -372,21 +418,87 @@ private struct MainContentView: View {
         )
     }
 
+    private enum ActiveWorkbenchSheet: String, Identifiable {
+        case pairing, newThread, newProject, approvalsInbox, diffInspector, controlCenter, multiModel
+        var id: String { rawValue }
+    }
+
+    private var activeWorkbenchSheet: Binding<ActiveWorkbenchSheet?> {
+        Binding(
+            get: {
+                if store.showPairingSheet { return .pairing }
+                if store.showNewThreadSheet { return .newThread }
+                if store.showNewProjectSheet { return .newProject }
+                if store.showApprovalsInbox { return .approvalsInbox }
+                if store.showDiffInspector { return .diffInspector }
+                if store.showControlCenter { return .controlCenter }
+                if store.showMultiModelSheet { return .multiModel }
+                return nil
+            },
+            set: { next in
+                if next == nil {
+                    store.showPairingSheet = false
+                    store.showNewThreadSheet = false
+                    store.showNewProjectSheet = false
+                    store.showApprovalsInbox = false
+                    store.showDiffInspector = false
+                    store.showControlCenter = false
+                    store.showMultiModelSheet = false
+                }
+            }
+        )
+    }
+
     var body: some View {
-        @Bindable var bindable = store
+        VStack(spacing: 0) {
         HStack(spacing: 0) {
             if showSidebar {
+                let effectiveSidebarWidth = CGFloat(liveSidebarWidth ?? prefs.sidebarWidth)
                 SidebarView(
                     onSelectSecondSession: { compactSession = .secondary },
                     onToggleSidebar: {
                         withAnimation(.easeInOut(duration: 0.18)) { showSidebar.toggle() }
                     }
                 )
-                .frame(width: 244)
+                .frame(width: effectiveSidebarWidth)
                 .transition(.move(edge: .leading).combined(with: .opacity))
+
+                SidebarResizeHandle(
+                    theme: theme,
+                    isDragging: dragStartSidebarWidth != nil,
+                    onDragChanged: { delta in
+                        let start = dragStartSidebarWidth ?? prefs.sidebarWidth
+                        if dragStartSidebarWidth == nil {
+                            dragStartSidebarWidth = start
+                        }
+                        let raw = SidebarLayoutMetrics.clampWidth(start + delta)
+                        // Subtle 8pt magnetic snap to default width for crisp native macOS feel.
+                        let snapped = abs(raw - SidebarLayoutMetrics.defaultWidth) <= 8
+                            ? SidebarLayoutMetrics.defaultWidth
+                            : raw
+                        liveSidebarWidth = snapped
+                    },
+                    onDragEnded: { delta in
+                        let start = dragStartSidebarWidth ?? prefs.sidebarWidth
+                        let raw = SidebarLayoutMetrics.clampWidth(start + delta)
+                        let finalWidth = abs(raw - SidebarLayoutMetrics.defaultWidth) <= 8
+                            ? SidebarLayoutMetrics.defaultWidth
+                            : raw
+                        prefs.sidebarWidth = finalWidth
+                        liveSidebarWidth = nil
+                        dragStartSidebarWidth = nil
+                    },
+                    onResetWidth: {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            liveSidebarWidth = nil
+                            dragStartSidebarWidth = nil
+                            prefs.sidebarWidth = SidebarLayoutMetrics.defaultWidth
+                        }
+                    }
+                )
             }
 
-            // Inset floating rounded workspace canvas
+            // Flush VS Code Modern workspace canvas (no nested outer rounded box or wasted margin)
             ZStack(alignment: .topLeading) {
                 Group {
                     if store.showGridMonitor {
@@ -427,53 +539,82 @@ private struct MainContentView: View {
                             .foregroundStyle(theme.textSecondary)
                     }
                     .buttonStyle(QuietIconButtonStyle(size: 28, cornerRadius: AppRadius.sm))
-                    .padding(.leading, AppSpacing.md)
+                    .padding(.leading, 72)
                     .padding(.top, 9)
-                    .help("Show Sidebar")
+                    .help("Show Sidebar (⌘B)")
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: AppRadius.xl, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: AppRadius.xl, style: .continuous)
-                    .strokeBorder(theme.canvasBorder, lineWidth: 0.9)
-            )
-            .shadow(color: theme.canvasShadow, radius: 14, y: 4)
-            .padding(.top, AppSpacing.sm)
-            .padding(.trailing, AppSpacing.sm)
-            .padding(.bottom, AppSpacing.sm)
-            .padding(.leading, showSidebar ? 0 : AppSpacing.sm)
+            .overlay(alignment: .leading) {
+                if showSidebar {
+                    Rectangle()
+                        .fill(theme.hairlineBorder)
+                        .frame(width: 0.75)
+                }
+            }
+        }
+
+        WorkbenchStatusBarView(commandBridge: commandBridge)
         }
         .background(theme.bgShell)
         .borderlessOverlayScrollbars()
         .ignoresSafeArea(.container, edges: .top)
-        .sheet(isPresented: $bindable.showPairingSheet) {
-            if let presentation = store.pairingPresentation {
-                PairingSheet(presentation: presentation).id(presentation).environment(store)
+        .sheet(item: activeWorkbenchSheet) { sheet in
+            switch sheet {
+            case .pairing:
+                if let presentation = store.pairingPresentation {
+                    PairingSheet(presentation: presentation).id(presentation).environment(store)
+                }
+            case .newThread:
+                NewThreadSheet().environment(store)
+            case .newProject:
+                NewProjectSheet().environment(store)
+            case .approvalsInbox:
+                ApprovalsInboxSheet().environment(store)
+            case .diffInspector:
+                DiffInspectorView().environment(store)
+            case .controlCenter:
+                ControlCenterSheet().environment(store)
+            case .multiModel:
+                MultiModelSendSheet().environment(store)
             }
         }
-        .sheet(isPresented: $bindable.showNewThreadSheet) {
-            NewThreadSheet().environment(store)
+        .onChange(of: store.showCommandPalette) { _, show in
+            if show {
+                store.showQuickSwitcher = false
+                let targetStore = store
+                FloatingPalettePanelController.shared.show(
+                    kind: .commandPalette,
+                    size: NSSize(width: 560, height: 424),
+                    onDismiss: { targetStore.showCommandPalette = false }
+                ) {
+                    CommandPaletteView(onClose: {
+                        FloatingPalettePanelController.shared.dismiss(kind: .commandPalette)
+                    })
+                    .environment(targetStore)
+                    .preferredColorScheme(prefs.appearanceMode.colorScheme)
+                }
+            } else {
+                FloatingPalettePanelController.shared.dismiss(kind: .commandPalette)
+            }
         }
-        .sheet(isPresented: $bindable.showNewProjectSheet) {
-            NewProjectSheet().environment(store)
-        }
-        .sheet(isPresented: $bindable.showCommandPalette) {
-            CommandPaletteView().environment(store)
-        }
-        .sheet(isPresented: $bindable.showQuickSwitcher) {
-            QuickSwitcherView().environment(store)
-        }
-        .sheet(isPresented: $bindable.showApprovalsInbox) {
-            ApprovalsInboxSheet().environment(store)
-        }
-        .sheet(isPresented: $bindable.showDiffInspector) {
-            DiffInspectorView().environment(store)
-        }
-        .sheet(isPresented: $bindable.showControlCenter) {
-            ControlCenterSheet().environment(store)
-        }
-        .sheet(isPresented: $bindable.showMultiModelSheet) {
-            MultiModelSendSheet().environment(store)
+        .onChange(of: store.showQuickSwitcher) { _, show in
+            if show {
+                store.showCommandPalette = false
+                let targetStore = store
+                FloatingPalettePanelController.shared.show(
+                    kind: .quickSwitcher,
+                    size: NSSize(width: 680, height: 444),
+                    onDismiss: { targetStore.showQuickSwitcher = false }
+                ) {
+                    QuickSwitcherView(onClose: {
+                        FloatingPalettePanelController.shared.dismiss(kind: .quickSwitcher)
+                    })
+                    .environment(targetStore)
+                    .preferredColorScheme(prefs.appearanceMode.colorScheme)
+                }
+            } else {
+                FloatingPalettePanelController.shared.dismiss(kind: .quickSwitcher)
+            }
         }
         .onAppear {
             if !didRestoreLayoutPrefs {
@@ -490,6 +631,11 @@ private struct MainContentView: View {
             restoreSceneStateIfNeeded()
         }
         .onChange(of: store.selectedThreadId) { _, newValue in
+            AttentionNotifier.shared.markThreadViewed(
+                newValue,
+                environmentId: store.activeProfile?.environmentId ?? "default"
+            )
+            FloatingApprovalHUDController.shared.sync(store: store)
             if let newValue {
                 savedThreadId = newValue
                 if pendingHistoryTargetId == newValue {
@@ -507,6 +653,17 @@ private struct MainContentView: View {
         }
         .onChange(of: store.showGridMonitor) { _, newValue in
             savedShowGridMonitor = newValue
+            FloatingApprovalHUDController.shared.sync(store: store)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            AttentionNotifier.shared.markThreadViewed(
+                store.selectedThreadId,
+                environmentId: store.activeProfile?.environmentId ?? "default"
+            )
+            FloatingApprovalHUDController.shared.sync(store: store)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            FloatingApprovalHUDController.shared.sync(store: store)
         }
         .onChange(of: store.connectionGeneration) { _, _ in
             threadHistory.reset()
@@ -548,6 +705,9 @@ private struct MainContentView: View {
 private struct DedicatedThreadWindowView: View {
     @Environment(\.colorScheme) private var colorScheme
     let ref: ThreadWindowRef
+    @State private var prefs = MacPreferences.shared
+    @State private var liveSidebarWidth: Double? = nil
+    @State private var dragStartSidebarWidth: Double? = nil
     @State private var compactSession: WorkbenchSession = .primary
     @State private var commandBridge = WorkbenchCommandBridge()
     @State private var windowStore: ClientStore?

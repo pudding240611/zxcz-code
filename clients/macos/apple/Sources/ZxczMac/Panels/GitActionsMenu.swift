@@ -11,6 +11,7 @@ struct GitActionsMenu: View {
     let threadId: String?
     let projectId: String?
     let initialBranch: String?
+    var compactStatusBar: Bool = false
     let onMutated: () -> Void
 
     @State private var vcsStream = ManagedStreamController()
@@ -65,42 +66,45 @@ struct GitActionsMenu: View {
             showPopover.toggle()
             if showPopover { loadRefs() }
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 Image(systemName: "arrow.triangle.branch")
                     .font(.system(size: 10))
-                    .foregroundStyle(isDirty ? theme.accent : Color.secondary)
+                    .foregroundStyle(isDirty ? theme.accentText : theme.textTertiary)
                 Text(displayBranch)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 11, weight: compactStatusBar ? .regular : .medium, design: .monospaced))
+                    .foregroundStyle(compactStatusBar ? theme.textSecondary : theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .frame(maxWidth: 165)
+                    .frame(maxWidth: compactStatusBar ? 190 : 165, alignment: .leading)
                 if isDirty {
                     Circle()
-                        .fill(theme.accent)
+                        .fill(theme.accentText)
                         .frame(width: 5, height: 5)
                 }
                 if aheadCount > 0 {
                     Text("↑\(aheadCount)")
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.green)
+                        .foregroundStyle(theme.doneGreen)
                         .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                 }
                 if behindCount > 0 {
                     Text("↓\(behindCount)")
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(theme.statusWarning)
                         .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(theme.bgSubtle, in: Capsule())
-            .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+            .padding(.horizontal, compactStatusBar ? 2 : 8)
+            .padding(.vertical, compactStatusBar ? 1 : 3)
+            .background(compactStatusBar ? Color.clear : theme.bgSubtle, in: Capsule())
+            .overlay(Capsule().strokeBorder(compactStatusBar ? Color.clear : theme.borderSubtle, lineWidth: 0.7))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(displayBranch)
-        .popover(isPresented: $showPopover, arrowEdge: .bottom) {
+        .popover(isPresented: $showPopover, arrowEdge: compactStatusBar ? .top : .bottom) {
             popoverContent
         }
         .onAppear { startVcsStream() }

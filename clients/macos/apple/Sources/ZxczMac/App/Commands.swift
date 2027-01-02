@@ -77,6 +77,9 @@ struct WorkbenchFocusedActions {
     var canGoForward: Bool = false
     var selectPreviousThread: (() -> Void)?
     var selectNextThread: (() -> Void)?
+    var selectNextAttentionThread: (() -> Void)?
+    var selectPreviousAttentionThread: (() -> Void)?
+    var hasAttentionThreads: Bool = false
     var jumpToThread: ((Int) -> Void)?
     var jumpThreadTitles: [String] = []
 
@@ -386,6 +389,18 @@ struct ZxczMenuCommands: Commands {
             }
             .optionalKeyboardShortcut(menuShortcut(for: "go.quickSwitcher"))
             .disabled(!hasStore)
+
+            Button("Next Thread Needing Attention") {
+                actions?.selectNextAttentionThread?()
+            }
+            .optionalKeyboardShortcut(menuShortcut(for: "go.nextAttention"))
+            .disabled(actions?.selectNextAttentionThread == nil)
+
+            Button("Previous Thread Needing Attention") {
+                actions?.selectPreviousAttentionThread?()
+            }
+            .optionalKeyboardShortcut(menuShortcut(for: "go.previousAttention"))
+            .disabled(actions?.selectPreviousAttentionThread == nil)
 
             Divider()
 
