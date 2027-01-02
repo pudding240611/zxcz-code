@@ -189,6 +189,34 @@ describe("limitRecoveryCommand arming", () => {
       )?.commandId;
     };
     assert.notEqual(pushBackId("first-pull"), pushBackId("second-pull"));
+    assert.isBelow(pushBackId("pull".repeat(50))!.length, 100);
+  });
+
+  it("drops a wake pushed past the horizon and arms it again for the next route", () => {
+    const limited = failedThread(5_000, -8 * HOUR_MS);
+    const command = (autoResume: boolean, alternativeAtMs: number | null) => {
+      const result = limitRecoveryCommand(
+        {
+          ...limited,
+          limitRecovery: {
+            runId: limited.latestRunId!,
+            resetAt: limited.usageLimitResetAt!,
+            wakeAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+            source: "inherited",
+            autoResume,
+          },
+        },
+        true,
+        nowMs,
+        false,
+        undefined,
+        alternativeAtMs,
+      );
+      return result?.type === "thread.metadata.update" ? result.limitRecovery : null;
+    };
+    assert.isFalse(command(true, null)?.autoResume);
+    assert.isNull(command(false, null));
+    assert.isTrue(command(false, nowMs + HOUR_MS)?.autoResume);
   });
 
   it("does not arm distant resets or offline wakes outside the grace period", () => {

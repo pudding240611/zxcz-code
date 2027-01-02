@@ -7,6 +7,7 @@ import {
 import { buildQuotaContinuationPrompt } from "@t3tools/provider-core/server/handoffBudget";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Hash from "effect/Hash";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -23,6 +24,7 @@ import { turnItemsSinceContextBoundary } from "./contextBoundary.ts";
 import { resolveProjectAutoResumeLimitedThreads } from "@t3tools/shared/projectSettings";
 import {
   quotaWakeMs,
+  quotaWakeWithinHorizon,
   quotaScheduleDue,
   QUOTA_MAX_HORIZON_MS,
   QUOTA_OFFLINE_GRACE_MS,
@@ -65,6 +67,9 @@ export function limitRecoveryCommand(
     return null;
   const identity = `${thread.id}:${thread.latestRunId}:${resetMs}`;
   const recovery = thread.limitRecovery;
+  // The same schedule can come back after another route opened and closed, so ids name the one they
+  // replace. Hashed, because that id would otherwise contain every id before it.
+  const replaces = Hash.string(recovery?.requestId ?? "none") >>> 0;
   const failedAt = DateTime.formatIso(thread.latestRunCompletedAt ?? thread.updatedAt);
   const lineage = thread.quotaContinuation ?? {
     rootRunId: thread.latestRunId,
@@ -88,7 +93,7 @@ export function limitRecoveryCommand(
     const automatic =
       autoResume &&
       lineage.attemptCount < QUOTA_MAX_ATTEMPTS &&
-      wakeMs <= Date.parse(lineage.firstFailedAt) + QUOTA_MAX_HORIZON_MS &&
+      quotaWakeWithinHorizon(wakeMs, lineage) &&
       nowMs <= Date.parse(lineage.firstFailedAt) + QUOTA_MAX_HORIZON_MS &&
       nowMs - wakeMs <= QUOTA_OFFLINE_GRACE_MS;
     // A snooze lasts until the thread's own reset and would hold back an earlier wake.
@@ -96,7 +101,7 @@ export function limitRecoveryCommand(
     if (!automatic && (!shouldSnooze || matches)) return null;
     return {
       type: "thread.metadata.update",
-      commandId: CommandId.make(`limit-arm:${identity}:${automatic}`),
+      commandId: CommandId.make(`limit-arm:${identity}:${automatic}:${replaces}`),
       threadId: thread.id,
       limitRecovery: {
         runId: thread.latestRunId,
@@ -121,17 +126,15 @@ export function limitRecoveryCommand(
   ) {
     return {
       type: "thread.metadata.update",
-      // The same wake time can come back after another route opened and closed.
-      commandId: CommandId.make(
-        `limit-rearm:${identity}:${alternativeWakeMs}:${recovery.requestId ?? "legacy"}`,
-      ),
+      commandId: CommandId.make(`limit-rearm:${identity}:${alternativeWakeMs}:${replaces}`),
       threadId: thread.id,
       limitRecovery: {
         runId: thread.latestRunId,
         resetAt: thread.usageLimitResetAt,
         wakeAt: DateTime.formatIso(DateTime.makeUnsafe(alternativeWakeMs)),
         source: "inherited",
-        autoResume: true,
+        // When off, the next route that opens arms it again.
+        autoResume: quotaWakeWithinHorizon(alternativeWakeMs, lineage),
         snooze: false,
       },
     };

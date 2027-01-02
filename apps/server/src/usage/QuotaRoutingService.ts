@@ -609,11 +609,15 @@ function modelCooldownScope(driver: ProviderDriverKind, canonicalModel: string):
   return "default";
 }
 
-/** Whether one usage limit on an account stops both models. */
+/**
+ * Whether one usage limit on an account can stop both models. Claude's per-model limits sit on top
+ * of shared ones and a failure does not say which was hit, so only agy's separate pools count.
+ */
 export function sharesQuotaBucket(driver: ProviderDriverKind, model: string, other: string) {
   return (
+    driver !== "antigravity" ||
     modelCooldownScope(driver, canonicalModelId(driver, model)) ===
-    modelCooldownScope(driver, canonicalModelId(driver, other))
+      modelCooldownScope(driver, canonicalModelId(driver, other))
   );
 }
 

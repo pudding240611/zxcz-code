@@ -111,10 +111,8 @@ function makeHarness(input: {
   readonly providersRef: Ref.Ref<ReadonlyArray<ServerProvider>>;
   readonly adapters: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]>;
   readonly settings: Partial<ServerSettingsContract>;
-  /** Shared by two harnesses to act out a server restart. */
-  readonly layerDb?: typeof SqlitePersistence.layerMemory;
 }) {
-  const layerDb = input.layerDb ?? SqlitePersistence.layerMemory;
+  const layerDb = SqlitePersistence.layerMemory;
   const layerSettings = ServerSettings.layerTest(input.settings);
   const layerAdapters = ProviderAdapterRegistry.layerFromAdapters(input.adapters);
   const layerProviders = Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -1069,7 +1067,6 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
     const setup = Effect.fn(function* (autoResumeLimitedThreads = true) {
       yield* TestClock.setTime(NOW_MS);
       const providersRef = yield* Ref.make(agyAt(10, 10));
-      const db = yield* Layer.build(SqlitePersistence.layerMemory);
       const layer = makeHarness({
         providersRef,
         adapters: [makeAdapter(agy, driver)],
@@ -1077,7 +1074,6 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
           autoResumeLimitedThreads,
           providerInstances: { [agy]: { driver, enabled: true } },
         },
-        layerDb: Layer.succeedContext(db),
       });
       return { providersRef, layer };
     });
@@ -1190,6 +1186,7 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
         Stream.runHead,
         Effect.forkChild({ startImmediately: true }),
       );
+      yield* TestClock.setTime(Date.parse(RESET_ISO));
       yield* TestClock.adjust("15 minutes");
       yield* Fiber.join(second);
       const run = (yield* readRuns)[1]!;
@@ -1197,7 +1194,7 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
       assert.notEqual(run.queueHeld, true);
     });
 
-    it.effect("starts a queued message behind a limited turn once quota returns", () =>
+    it.effect("starts a queued message behind a limited turn once the limit resets", () =>
       Effect.gen(function* () {
         const { providersRef, layer } = yield* setup();
         yield* Effect.gen(function* () {
@@ -1207,6 +1204,9 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
           yield* endFirst("failed");
           assert.equal((yield* readRuns)[1]!.status, "queued");
           yield* Ref.set(providersRef, agyAt(10, 10));
+          // A reading that looks free before the reset must not spend the message.
+          yield* TestClock.adjust("1 hour");
+          assert.equal((yield* readRuns)[1]!.status, "queued");
           yield* awaitSecondStart;
         }).pipe(Effect.provide(layer));
       }),
@@ -1221,29 +1221,8 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
           yield* Ref.set(providersRef, agyAt(100, 100));
           yield* endFirst("failed");
           yield* Ref.set(providersRef, agyAt(10, 10));
-          yield* TestClock.adjust("1 hour");
+          yield* TestClock.adjust("6 hours");
           assert.equal((yield* readRuns)[1]!.status, "queued");
-        }).pipe(Effect.provide(layer));
-      }),
-    );
-
-    it.effect("keeps waiting for quota across a server restart", () =>
-      Effect.gen(function* () {
-        const { providersRef, layer } = yield* setup();
-        yield* Effect.gen(function* () {
-          yield* start;
-          yield* send("second", "queue_after_active");
-          yield* Ref.set(providersRef, agyAt(100, 100));
-          yield* endFirst("completed");
-          assert.equal((yield* readRuns)[1]!.status, "queued");
-        }).pipe(Effect.provide(layer));
-
-        yield* Ref.set(providersRef, agyAt(10, 10));
-        yield* Effect.gen(function* () {
-          const orchestrator = yield* Orchestrator.OrchestratorV2;
-          yield* orchestrator.recoverDelegatedTasks;
-          assert.equal((yield* readRuns)[1]!.status, "queued");
-          yield* awaitSecondStart;
         }).pipe(Effect.provide(layer));
       }),
     );

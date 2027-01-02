@@ -4419,6 +4419,13 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
       }),
   );
 
+  it("treats only agy's model pools as separate limits", () => {
+    const shares = QuotaRoutingService.sharesQuotaBucket;
+    assert.isFalse(shares(agyDriver, "claude-opus-5-5", "gemini-4-neon"));
+    assert.isTrue(shares(agyDriver, "gemini-helium", "gemini-4-neon"));
+    assert.isTrue(shares(claudeDriver, "claude-fable-5-2", "claude-sonnet-5-6"));
+  });
+
   describe("accounts with different model tiers", () => {
     const tiered = (slug: string, costTier: "low" | "high"): ServerProvider["models"][number] => ({
       slug,

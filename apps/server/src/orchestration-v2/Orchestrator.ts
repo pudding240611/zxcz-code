@@ -50,7 +50,7 @@ import {
   quotaThreadBlocked,
   quotaThreadClosed,
   quotaWakeMs,
-  QUOTA_MAX_HORIZON_MS,
+  quotaWakeWithinHorizon,
 } from "./usageLimitRecovery.ts";
 import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
 import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
@@ -2674,18 +2674,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const exhaustedQueueRetries = yield* FiberSet.make();
   const exhaustedQueueRetryThreads = new Set<ThreadId>();
-  const scheduleQueueRetry = (threadId: ThreadId, delayMs: number) =>
-    Effect.sleep(delayMs).pipe(
-      Effect.andThen(Effect.sync(() => exhaustedQueueRetryThreads.delete(threadId))),
-      Effect.andThen(
-        threadDispatch.withLock(threadId, startNextQueuedRun(threadId, { quotaRetry: true })),
-      ),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("Failed to retry a queue waiting for quota", { threadId, cause }),
-      ),
-      FiberSet.run(exhaustedQueueRetries),
-    );
-
   /** Limit recovery continues a limited run itself unless the user sent something after it. */
   const queueWaitsForQuota = Effect.fn("Orchestrator.queueWaitsForQuota")(function* (
     projection: OrchestrationV2ThreadProjection,
@@ -2712,6 +2700,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const retryExhaustedQueue = Effect.fn("Orchestrator.retryExhaustedQueue")(function* (
     projection: OrchestrationV2ThreadProjection,
     queuedRun: OrchestrationV2Run,
+    minDelayMs = EXHAUSTED_QUEUE_RETRY_MIN_MS,
   ): Effect.fn.Return<void, ProjectionStoreV2Error> {
     const { thread } = projection;
     if (Option.isNone(quotaRoutingOption) || exhaustedQueueRetryThreads.has(thread.id)) return;
@@ -2736,37 +2725,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ).pipe(Effect.catchDefect(() => Effect.succeed(null)));
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const delayMs = Math.min(
-      Math.max((routeAtMs ?? Number.POSITIVE_INFINITY) - nowMs, EXHAUSTED_QUEUE_RETRY_MIN_MS),
+      Math.max((routeAtMs ?? Number.POSITIVE_INFINITY) - nowMs, minDelayMs),
       EXHAUSTED_QUEUE_RETRY_MAX_MS,
     );
-    yield* scheduleQueueRetry(thread.id, delayMs);
-  });
-
-  /** The retry above lives in memory. Old queues stay put, so a restart cannot revive them. */
-  const recoverQuotaQueue = Effect.fn("Orchestrator.recoverQuotaQueue")(function* (
-    threadId: ThreadId,
-  ) {
-    if (
-      Option.isNone(quotaRoutingOption) ||
-      exhaustedQueueRetryThreads.has(threadId) ||
-      !(yield* projectionStore.canStartQueuedRun(threadId))
-    ) {
-      return;
-    }
-    const projection = yield* readCommandProjection(threadId);
-    const latest = latestExecutedRun(projection.runs);
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    if (
-      latest?.completedAt == null ||
-      (latest.status !== "completed" && latest.status !== "failed") ||
-      nowMs - DateTime.toEpochMillis(latest.completedAt) > QUOTA_MAX_HORIZON_MS ||
-      !(yield* queueWaitsForQuota(projection))
-    ) {
-      return;
-    }
-    exhaustedQueueRetryThreads.add(threadId);
-    // Quota is unknown right after a start; give the providers time to report it.
-    yield* scheduleQueueRetry(threadId, EXHAUSTED_QUEUE_RETRY_MIN_MS);
+    yield* Effect.sleep(delayMs).pipe(
+      Effect.andThen(Effect.sync(() => exhaustedQueueRetryThreads.delete(thread.id))),
+      Effect.andThen(
+        threadDispatch.withLock(thread.id, startNextQueuedRun(thread.id, { quotaRetry: true })),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to retry a queue waiting for quota", {
+          threadId: thread.id,
+          cause,
+        }),
+      ),
+      FiberSet.run(exhaustedQueueRetries),
+    );
   });
 
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(
@@ -2779,7 +2753,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
         readonly latestRunEnded?: boolean;
         readonly userStarted?: boolean;
-        /** Quota routing decides whether the earlier limit still applies. */
+        /** Once its reset has passed, a limit no longer holds the queue. */
         readonly quotaRetry?: boolean;
       },
     ) {
@@ -2900,15 +2874,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // A limited provider would fail and consume every waiting message.
       if (
         !switchedModel &&
-        options?.quotaRetry !== true &&
-        usageLimitHoldsQueue(
-          projection,
-          queuedRun.providerInstanceId,
-          options?.userStarted === true ? undefined : yield* DateTime.now,
-          sharesQuotaBucketWith(queuedDriver, modelSelection.model),
-        )
+        usageLimitHoldsQueue(projection, queuedRun.providerInstanceId, {
+          now: options?.userStarted === true ? undefined : yield* DateTime.now,
+          sharesBucket: sharesQuotaBucketWith(queuedDriver, modelSelection.model),
+          resetEndsHold: options?.quotaRetry === true,
+        })
       ) {
-        yield* retryExhaustedQueue(projection, storedQueuedRun);
+        // Routing may call the account usable long before the reset; do not ask it every minute.
+        yield* retryExhaustedQueue(
+          projection,
+          storedQueuedRun,
+          options?.quotaRetry === true ? EXHAUSTED_QUEUE_RETRY_MAX_MS : undefined,
+        );
         return;
       }
       // Waits without a hold: lowering the thread's mode starts the queue again.
@@ -9557,11 +9534,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         DateTime.toEpochMillis(now) < Date.parse(recovery.resetAt)
       ) {
         const limited = projection.runs.find(({ id }) => id === recovery.runId);
+        const lineage = limited === undefined ? undefined : quotaLineage(limited);
         const wakeMs = quotaWakeMs(
           command.threadId,
           recovery.runId,
           Date.parse(recovery.resetAt),
-          (limited?.quotaContinuation?.attemptCount ?? 0) + 1,
+          (lineage?.attemptCount ?? 0) + 1,
         );
         yield* emit(
           events,
@@ -9575,6 +9553,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             limitRecovery: {
               ...recovery,
               wakeAt: DateTime.formatIso(DateTime.makeUnsafe(wakeMs)),
+              autoResume: lineage !== undefined && quotaWakeWithinHorizon(wakeMs, lineage),
               requestId: command.commandId,
             },
           },
@@ -17516,12 +17495,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             nextInstanceId,
           );
           if (
-            usageLimitHoldsQueue(
-              { ...failure, runs },
-              nextInstanceId,
-              undefined,
-              sharesQuotaBucketWith(nextDriver, nextModelSelection.model),
-            )
+            usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId, {
+              sharesBucket: sharesQuotaBucketWith(nextDriver, nextModelSelection.model),
+            })
           ) {
             return yield* new OrchestratorDispatchError({
               commandId: command.commandId,
@@ -19119,7 +19095,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
     // A crash between a retried /compact's completion commit and its async handleRunUpdate
-    // reaction can leave restart-held queued runs paused. Queues waiting for quota lost their timer.
+    // reaction can leave restart-held queued runs paused.
     yield* projectionStore.getRecoveryThreadIds("queued-runs").pipe(
       Effect.flatMap((threadIds) =>
         Effect.forEach(
@@ -19131,7 +19107,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   ? threadDispatch
                       .withLock(threadId, startNextQueuedRun(threadId))
                       .pipe(Effect.asVoid)
-                  : recoverQuotaQueue(threadId),
+                  : Effect.void,
               ),
               Effect.catchCause((cause) =>
                 Effect.logWarning("Failed to release completed-run holds during recovery", {

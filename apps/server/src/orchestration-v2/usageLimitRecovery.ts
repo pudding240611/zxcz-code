@@ -27,6 +27,14 @@ export function quotaLineage(run: OrchestrationV2Run) {
   );
 }
 
+/** A later wake would be refused, so it must not be shown as scheduled. */
+export function quotaWakeWithinHorizon(
+  wakeMs: number,
+  lineage: Pick<ReturnType<typeof quotaLineage>, "firstFailedAt">,
+) {
+  return wakeMs <= Date.parse(lineage.firstFailedAt) + QUOTA_MAX_HORIZON_MS;
+}
+
 export function quotaScheduleDue(
   recovery: OrchestrationV2LimitRecovery,
   inheritedEnabled: boolean,
