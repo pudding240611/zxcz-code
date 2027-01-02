@@ -19,7 +19,7 @@ export function TerminalControlBar({
   return (
     <div
       data-slot="terminal-control-bar"
-      className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-muted/40 px-2.5 py-1 text-xs text-muted-foreground"
+      className="flex shrink-0 items-center justify-between gap-2 border-t border-border/70 bg-muted/40 px-2.5 py-1 text-xs text-muted-foreground"
     >
       <span className="truncate">
         <T>Read-only mirror</T>

@@ -1334,16 +1334,16 @@ function TerminalSessionViewport({
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-(--terminal-background)">
+      <div
+        ref={attachContainer}
+        tabIndex={-1}
+        className="relative min-h-0 flex-1 w-full overflow-hidden bg-(--terminal-background)"
+      />
       <TerminalControlBar
         readOnlyMirror={canOperateTerminal && readOnlyMirror}
         takingControl={takingControl}
         canTakeControl={canClaimControl}
         onTakeControl={() => void handleTakeControl()}
-      />
-      <div
-        ref={attachContainer}
-        tabIndex={-1}
-        className="relative min-h-0 flex-1 w-full overflow-hidden bg-(--terminal-background)"
       />
     </div>
   );

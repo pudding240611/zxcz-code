@@ -61,8 +61,9 @@ test(
           const terminal = screen.getByLabel("Terminal input");
           await terminal.focus();
           const takeControl = screen.getByRole("button", "Take control");
-          await app.screenshot("terminal-mirror");
           await expect(terminal).toHaveAttribute("readonly", "");
+          await takeControl.waitFor();
+          await app.screenshot("terminal-mirror");
           await takeControl.tap();
           await expect(takeControl).toBeHidden();
           expect(await terminal.getAttribute("readonly")).toBeNull();
