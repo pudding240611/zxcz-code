@@ -324,7 +324,7 @@ function ProviderUsageSettings({
   const instance = environment.serverConfig.settings.providerInstances[instanceId] ?? { driver };
   const modes = providerQuotaModes(driver);
   const isCoreRoutableDriver = CORE_ROUTABLE_DRIVERS.has(driver);
-  const supportsAutoRedeem = driver === "codex" || driver === "claudeAgent";
+  const supportsAutoRedeem = driver === "codex";
   const mode = resolveProviderQuotaMode(driver, instance.quotaMode, provider.auth.endpoint);
   const effectiveBillingKind = resolveProviderBillingKind(instance, driver);
   const autoRedeemEligible =

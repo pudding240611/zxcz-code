@@ -30,6 +30,7 @@ it("drops strict MCP mode, and only that, next to an administrator's managed-mcp
     environment: { HOME: "/home/user" },
     cwd: undefined,
     managedMcpConfig: true,
+    readsUsage: false,
     spawnVia: undefined,
   });
 
@@ -46,6 +47,52 @@ it("drops strict MCP mode, and only that, next to an administrator's managed-mcp
   assert.equal(options.env?.DISABLE_BUG_COMMAND, "1");
   assert.equal(options.env?.DISABLE_INSTALLATION_CHECKS, "1");
 });
+
+it.effect("lets only probes that read limits make the CLI's usage request", () =>
+  Effect.gen(function* () {
+    const environments: Array<NodeJS.ProcessEnv | undefined> = [];
+    let usageReads = 0;
+    const query = vi.spyOn(ClaudeSdk, "query").mockImplementation(({ options }) => {
+      environments.push(options?.env);
+      return {
+        initializationResult: async () => ({ account: { subscriptionType: "pro" }, commands: [] }),
+        usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
+          usageReads += 1;
+          return { rate_limits_available: true, rate_limits: null };
+        },
+      } as unknown as ReturnType<typeof ClaudeSdk.query>;
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => query.mockRestore()));
+    const configDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const settings = yield* decodeClaudeSettings({ binaryPath: "claude" });
+    // Instance environments arrive with the privacy defaults already merged in.
+    const environment = {
+      PATH: hostPath,
+      CLAUDE_CONFIG_DIR: configDir,
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    };
+    yield* probeClaudeCapabilities(settings, environment, undefined, "usageOnly");
+    assert.equal(usageReads, 1);
+    yield* probeClaudeCapabilities(
+      settings,
+      environment,
+      undefined,
+      "usageOnly",
+      Effect.succeed(false),
+    );
+    yield* probeClaudeCapabilities(settings, environment, undefined, false);
+    assert.equal(usageReads, 1);
+    assert.deepEqual(
+      environments.map((env) => env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC),
+      [undefined, "1", "1"],
+    );
+    for (const env of environments) {
+      assert.equal(env?.DISABLE_TELEMETRY, "1");
+      assert.equal(env?.DISABLE_ERROR_REPORTING, "1");
+      assert.equal(env?.DISABLE_AUTOUPDATER, "1");
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 // A shell trampoline would not do: dash drops the exported function, and the launcher exits 127.
 it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(

@@ -49,6 +49,8 @@ import {
   quotaScheduleDue,
   quotaThreadBlocked,
   quotaThreadClosed,
+  quotaWakeMs,
+  quotaWakeWithinHorizon,
 } from "./usageLimitRecovery.ts";
 import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
 import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
@@ -269,6 +271,7 @@ import {
   threadShellFromProjection,
   ProjectionStoreThreadNotFoundError,
   ProjectionStoreV2,
+  type ProjectionStoreV2Error,
   type ProjectionRecordField,
   type ProjectionTimelinePage,
   type ProjectionTimelinePageOptions,
@@ -1352,6 +1355,14 @@ const hasRunningDelegatedTasks = (subagents: ReadonlyArray<OrchestrationV2Subage
       isOrchestrationV2WorkActive(task.status),
   );
 
+const sharesQuotaBucketWith =
+  (driver: ProviderDriverKind | undefined, model: string) => (limitedModel: string) =>
+    driver === undefined || QuotaRoutingService.sharesQuotaBucket(driver, limitedModel, model);
+
+const EXHAUSTED_QUEUE_RETRY_MIN_MS = 60_000;
+/** Quota can also return early: a redeemed reset, a new account, or a changed fallback list. */
+const EXHAUSTED_QUEUE_RETRY_MAX_MS = 15 * 60_000;
+
 const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* () {
   const leaseReleaseScheduler = yield* EffectLeaseRecovery.makeLeaseReleaseScheduler();
   const checkpointService = yield* CheckpointServiceV2;
@@ -1489,6 +1500,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly activeProviderThread: OrchestrationV2ProviderThread | undefined;
       readonly modelSelection: ModelSelection;
       readonly freshContext: boolean;
+      readonly taskRole: OrchestrationV2Run["taskRole"];
+      /** Routes a reported limit still covers, whatever the latest quota reading says. */
+      readonly limited?: (selection: ModelSelection) => boolean;
     }) {
       if (Option.isNone(quotaRoutingOption)) return { status: "stay" as const };
       const quotaRouting = quotaRoutingOption.value;
@@ -1522,6 +1536,53 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const excludedInstances = new Set<ProviderInstanceId>([input.modelSelection.instanceId]);
       const maxCandidateAttempts = 8;
       let sawExhausted = false;
+      const fallbacks = QuotaRoutingService.resolveFallbackModelChain(
+        settings.modelOrchestration,
+        input.taskRole ?? "primary",
+        input.modelSelection.model,
+      ).map((entry) => ({ entry, rejected: new Set<ProviderInstanceId>() }));
+      // Every idle account for this model is limited: use another configured model, then one extra
+      // turn on an account that is busy but still has quota.
+      const selectStrandedRoute = Effect.fnUntraced(function* (sameModelUntried: boolean) {
+        const routes = fallbacks.map(({ entry, rejected }) => ({
+          model: entry.model,
+          sourceOptions: entry.options,
+          preferredInstanceId: entry.instanceId,
+          excludeInstanceIds: rejected,
+        }));
+        const sameModel = {
+          model: input.modelSelection.model,
+          ...(sourceDriver === undefined ? {} : { sourceDriver }),
+          sourceOptions: input.modelSelection.options,
+          excludeInstanceIds: excludedInstances,
+          excludeSameAccountAsInstanceId: input.modelSelection.instanceId,
+        };
+        for (const route of [
+          ...(sameModelUntried ? [sameModel] : []),
+          ...routes,
+          ...[sameModel, ...routes].map((candidate) => ({
+            ...candidate,
+            maxConcurrentTurnsPerAccount: QuotaRoutingService.STRANDED_TURN_CONCURRENCY,
+          })),
+        ]) {
+          const routed = yield* Effect.suspend(() =>
+            quotaRouting.selectForModel({
+              ...route,
+              projectId: input.projection.thread.projectId,
+              runtimeMode: input.projection.thread.runtimeMode,
+              remoteWorkspace,
+              disallowedDrivers,
+              allowBalanceRelay: settings.modelOrchestration.enabled,
+              settings,
+            }),
+          ).pipe(Effect.catchDefect(() => Effect.succeedNone));
+          if (Option.isSome(routed)) {
+            route.excludeInstanceIds.add(routed.value.modelSelection.instanceId);
+            return routed.value;
+          }
+        }
+        return null;
+      });
       for (let attempt = 0; attempt < maxCandidateAttempts; attempt += 1) {
         let target: ModelSelection;
         let reservationId: string | undefined;
@@ -1545,21 +1606,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               settings,
             }),
           ).pipe(Effect.catchDefect(() => Effect.succeed({ kind: "stay" as const })));
-          if (decision.kind === "stay") {
+          if (decision.kind === "stay" && input.limited?.(input.modelSelection) !== true) {
             return { status: "stay" as const };
           }
-          if (decision.kind === "all_exhausted") {
+          const selection =
+            decision.kind === "switch"
+              ? decision.selection
+              : yield* selectStrandedRoute(decision.kind === "stay");
+          if (selection === null) {
             return {
               status: "all_exhausted" as const,
               reason:
                 "All eligible accounts for this model are currently exhausted or cooling down.",
             };
           }
-          target = decision.selection.modelSelection;
-          reservationId = decision.selection.reservationId;
-          reason = decision.reason;
-          currentRemainingPercent = decision.currentRemainingPercent;
-          targetRemainingPercent = decision.targetRemainingPercent;
+          target = selection.modelSelection;
+          reservationId = selection.reservationId;
+          if (decision.kind === "switch") {
+            reason = decision.reason;
+            currentRemainingPercent = decision.currentRemainingPercent;
+            targetRemainingPercent = decision.targetRemainingPercent;
+          }
           if (reason === "exhausted_pre_turn_switch") {
             sawExhausted = true;
           }
@@ -1611,7 +1678,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? quotaRouting.releasePendingTurnReservation(reservationId)
             : Effect.void,
         ).pipe(Effect.catchDefect(() => Effect.void));
-        if (target.instanceId === input.modelSelection.instanceId) {
+        if (
+          target.instanceId === input.modelSelection.instanceId &&
+          target.model === input.modelSelection.model
+        ) {
           yield* releaseReservation;
           return sawExhausted
             ? {
@@ -1621,7 +1691,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               }
             : { status: "stay" as const };
         }
-        excludedInstances.add(target.instanceId);
+        if (target.model === input.modelSelection.model) excludedInstances.add(target.instanceId);
+        if (input.limited?.(target) === true) {
+          yield* releaseReservation;
+          continue;
+        }
 
         if (input.activeProviderThread !== undefined && !input.freshContext) {
           const targetCapabilities = yield* providerAdapters.get(target.instanceId).pipe(
@@ -2607,6 +2681,77 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // notifications until the rewind waiter has reacquired the thread lock.
   const rewindStarts = new Map<ThreadId, { runId: RunId; selected: boolean }>();
 
+  const exhaustedQueueRetries = yield* FiberSet.make();
+  const exhaustedQueueRetryThreads = new Set<ThreadId>();
+  /** Limit recovery continues a limited run itself unless the user sent something after it. */
+  const queueWaitsForQuota = Effect.fn("Orchestrator.queueWaitsForQuota")(function* (
+    projection: OrchestrationV2ThreadProjection,
+  ) {
+    const { thread } = projection;
+    if (quotaThreadClosed(thread)) return false;
+    const latest = latestExecutedRun(projection.runs);
+    if (latest?.status !== "failed") return true;
+    if (
+      usageLimitBlockedRun(projection.runs, projection.turnItems, null) === null ||
+      (thread.limitRecovery?.runId === latest.id && thread.limitRecovery.cancelled === true) ||
+      !resolveProjectAutoResumeLimitedThreads(
+        yield* serverSettings.getSettings.pipe(Effect.orDie),
+        thread.projectId,
+        serverSettings.managedPolicy,
+      )
+    ) {
+      return false;
+    }
+    return yield* projectionStore.quotaRecoveryHasNewerInput(thread.id, latest.id);
+  });
+
+  /** Check a queue that limit recovery does not own again as quota returns. */
+  const retryExhaustedQueue = Effect.fn("Orchestrator.retryExhaustedQueue")(function* (
+    projection: OrchestrationV2ThreadProjection,
+    queuedRun: OrchestrationV2Run,
+    minDelayMs = EXHAUSTED_QUEUE_RETRY_MIN_MS,
+  ): Effect.fn.Return<void, ProjectionStoreV2Error> {
+    const { thread } = projection;
+    if (Option.isNone(quotaRoutingOption) || exhaustedQueueRetryThreads.has(thread.id)) return;
+    if (!(yield* queueWaitsForQuota(projection))) return;
+    exhaustedQueueRetryThreads.add(thread.id);
+    const { modelOrchestration } = yield* serverSettings.getSettings.pipe(Effect.orDie);
+    const { model } = queuedRunModelSelection(projection, queuedRun);
+    const workspace = yield* resolveWorkspaceQuotaContext(projection);
+    const routeAtMs = yield* Effect.suspend(() =>
+      quotaRoutingOption.value.nextRouteAtMs({
+        model,
+        fallbackModels: QuotaRoutingService.resolveFallbackModelChain(
+          modelOrchestration,
+          queuedRun.taskRole ?? "primary",
+          model,
+        ).map((entry) => entry.model),
+        projectId: thread.projectId,
+        runtimeMode: thread.runtimeMode,
+        allowBalanceRelay: modelOrchestration.enabled,
+        ...workspace,
+      }),
+    ).pipe(Effect.catchDefect(() => Effect.succeed(null)));
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const delayMs = Math.min(
+      Math.max((routeAtMs ?? Number.POSITIVE_INFINITY) - nowMs, minDelayMs),
+      EXHAUSTED_QUEUE_RETRY_MAX_MS,
+    );
+    yield* Effect.sleep(delayMs).pipe(
+      Effect.andThen(Effect.sync(() => exhaustedQueueRetryThreads.delete(thread.id))),
+      Effect.andThen(
+        threadDispatch.withLock(thread.id, startNextQueuedRun(thread.id, { quotaRetry: true })),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to retry a queue waiting for quota", {
+          threadId: thread.id,
+          cause,
+        }),
+      ),
+      FiberSet.run(exhaustedQueueRetries),
+    );
+  });
+
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(
     function* (
       threadId: ThreadId,
@@ -2617,6 +2762,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
         readonly latestRunEnded?: boolean;
         readonly userStarted?: boolean;
+        /** Once its reset has passed, a limit no longer holds the queue. */
+        readonly quotaRetry?: boolean;
       },
     ) {
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
@@ -2686,6 +2833,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       let modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
       const queuedFreshContext = storedQueuedRun.freshContext === true;
+      if (options?.quotaRetry === true) {
+        if (!(yield* queueWaitsForQuota(projection))) return;
+        const { snoozedUntil } = projection.thread;
+        if (snoozedUntil != null && DateTime.isGreaterThan(snoozedUntil, yield* DateTime.now)) {
+          yield* retryExhaustedQueue(projection, storedQueuedRun);
+          return;
+        }
+      }
+      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      const limitNow = options?.userStarted === true ? undefined : yield* DateTime.now;
+      const limitHolds = ({ instanceId, model }: ModelSelection) =>
+        usageLimitHoldsQueue(projection, instanceId, {
+          now: limitNow,
+          sharesBucket: sharesQuotaBucketWith(
+            resolveProviderInstanceDriver(settings, instanceId),
+            model,
+          ),
+          resetEndsHold: options?.quotaRetry === true,
+        });
       let queuedPreTurnSwitchReason: QuotaRoutingService.PreTurnSwitchReason | null = null;
       if (
         Option.isSome(quotaRoutingOption) &&
@@ -2704,12 +2870,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
           modelSelection,
           freshContext: queuedFreshContext,
+          taskRole: storedQueuedRun.taskRole,
+          limited: limitHolds,
         });
         if (preTurnSwitch.status === "switched") {
           modelSelection = preTurnSwitch.modelSelection;
           queuedPreTurnSwitchReason = preTurnSwitch.reason;
         } else if (preTurnSwitch.status === "all_exhausted") {
           // Keep the queued run pending instead of firing into a confirmed exhausted/cooling account.
+          yield* retryExhaustedQueue(projection, storedQueuedRun);
           return;
         }
       }
@@ -2718,14 +2887,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         modelSelection,
         providerInstanceId: modelSelection.instanceId,
       };
+      const queuedDriver = resolveProviderInstanceDriver(settings, queuedRun.providerInstanceId);
       // A limited provider would fail and consume every waiting message.
-      if (
-        usageLimitHoldsQueue(
+      if (limitHolds(modelSelection)) {
+        // Routing may call the account usable long before the reset; do not ask it every minute.
+        yield* retryExhaustedQueue(
           projection,
-          queuedRun.providerInstanceId,
-          options?.userStarted === true ? undefined : yield* DateTime.now,
-        )
-      ) {
+          storedQueuedRun,
+          options?.quotaRetry === true ? EXHAUSTED_QUEUE_RETRY_MAX_MS : undefined,
+        );
         return;
       }
       // Waits without a hold: lowering the thread's mode starts the queue again.
@@ -2749,8 +2919,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failedRun.startedAt === null &&
         failedRun.workspacePreparation?.type === "worktree" &&
         projection.thread.worktreePath === null;
-      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
-      const queuedDriver = resolveProviderInstanceDriver(settings, queuedRun.providerInstanceId);
       const driverDisallowedForProject = isProviderDriverDisallowedForProject(
         settings,
         projection.thread.projectId,
@@ -2774,6 +2942,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const providerFailed =
         failureClass !== undefined &&
         failureClass !== "validation_error" &&
+        // The hold above already decided whether that limit covers this run.
+        failureClass !== "usage_limit" &&
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
       if (worktreeMissing || instanceDisabledForProject || providerFailed) {
         // A buffered wake prompts nothing: it replays output the CLI already produced.
@@ -8850,6 +9020,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           activeProviderThread: undefined,
           modelSelection: effectiveSteerModelSelection,
           freshContext,
+          taskRole,
         });
         if (preTurnSwitch.status === "switched") {
           effectiveSteerModelSelection = preTurnSwitch.modelSelection;
@@ -9346,11 +9517,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.quotaFailoverOfRunId === undefined &&
       goalCommand === null
     ) {
+      // A wake before the reset was armed for another route, so this one stays off limits.
+      const recovery = projection.thread.limitRecovery;
+      const limited = modelSelection;
+      const wokeBeforeReset =
+        command.usageLimitContinuationOfRunId !== undefined &&
+        recovery?.source === "inherited" &&
+        DateTime.toEpochMillis(yield* DateTime.now) < Date.parse(recovery.resetAt);
       const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
         projection,
         activeProviderThread,
         modelSelection,
         freshContext,
+        taskRole,
+        ...(wokeBeforeReset
+          ? {
+              limited: ({ instanceId, model }) =>
+                instanceId === limited.instanceId && model === limited.model,
+            }
+          : {}),
       });
       if (preTurnSwitch.status === "switched") {
         modelSelection = preTurnSwitch.modelSelection;
@@ -9361,6 +9546,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ) {
           projection = yield* getProjectionWithPendingEvents(command.threadId, events);
         }
+      }
+      if (wokeBeforeReset && preTurnSwitch.status !== "switched") {
+        const now = yield* DateTime.now;
+        const limitedRun = projection.runs.find(({ id }) => id === recovery.runId);
+        const lineage = limitedRun === undefined ? undefined : quotaLineage(limitedRun);
+        const wakeMs = quotaWakeMs(
+          command.threadId,
+          recovery.runId,
+          Date.parse(recovery.resetAt),
+          (lineage?.attemptCount ?? 0) + 1,
+        );
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "thread.metadata-updated",
+          threadId: command.threadId,
+          occurredAt: now,
+          payload: {
+            ...projection.thread,
+            limitRecovery: {
+              ...recovery,
+              wakeAt: DateTime.formatIso(DateTime.makeUnsafe(wakeMs)),
+              autoResume: lineage !== undefined && quotaWakeWithinHorizon(wakeMs, lineage),
+              requestId: command.commandId,
+            },
+          },
+        });
+        return;
       }
     }
     // A scheduled fresh run is a side conversation, so it must not drop the fork's context.
@@ -13352,7 +13566,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     idAllocator,
     runtimePolicy,
     checkpointService,
-    quotaRoutingOption,
     loadProjectionForCommand: (command, fields, filter) =>
       loadProjectionForCommand(command, fields, filter),
     emit,
@@ -13362,7 +13575,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ensureGoalCommandSupported,
     emitQueuedRunCancellation,
     disposeDelegatedCompletionCohort,
-    resolvePreTurnQuotaSwitch,
   });
 
   const subagentCount = (threadId: ThreadId) =>
@@ -17253,12 +17465,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           nextRun === undefined
             ? projection.thread.modelSelection
             : queuedRunModelSelection(projection, nextRun);
+        // A manual start only honors a usage limit on the latest executed run.
+        const latest = latestExecutedRun(runs);
+        const failure =
+          latest?.status !== "failed"
+            ? null
+            : yield* loadProjectionForCommand(command, ["turnItems", "providerSessions"], {
+                turnItemTypes: ["error"],
+                turnItemStatuses: ["failed"],
+                turnItemRunId: latest.id,
+              });
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+        const limitHolds = ({ instanceId, model }: ModelSelection) =>
+          failure !== null &&
+          usageLimitHoldsQueue({ ...failure, runs }, instanceId, {
+            sharesBucket: sharesQuotaBucketWith(
+              resolveProviderInstanceDriver(settings, instanceId),
+              model,
+            ),
+          });
         if (Option.isSome(quotaRoutingOption) && nextRun !== undefined) {
           const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
             projection,
             activeProviderThread: undefined,
             modelSelection: nextModelSelection,
             freshContext: nextRun.freshContext === true,
+            taskRole: nextRun.taskRole,
+            limited: limitHolds,
           });
           if (preTurnSwitch.status === "switched") {
             nextModelSelection = preTurnSwitch.modelSelection;
@@ -17273,26 +17506,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }
           }
         }
-        const nextInstanceId = nextModelSelection.instanceId;
-        // A manual start only honors a usage limit on the latest executed run.
-        const latest = latestExecutedRun(runs);
-        if (latest?.status === "failed" && latest.providerInstanceId === nextInstanceId) {
-          const failure = yield* loadProjectionForCommand(
-            command,
-            ["turnItems", "providerSessions"],
-            {
-              turnItemTypes: ["error"],
-              turnItemStatuses: ["failed"],
-              turnItemRunId: latest.id,
-            },
-          );
-          if (usageLimitHoldsQueue({ ...failure, runs }, nextInstanceId)) {
-            return yield* new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause: "Continue the limited thread before resuming its queue.",
-            });
-          }
+        if (limitHolds(nextModelSelection)) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Continue the limited thread before resuming its queue.",
+          });
         }
         // A later run can finish while an older worktree setup still blocks the queue.
         if (
@@ -19378,7 +19597,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (thread.limitRecovery.cancelled ||
               (thread.limitRecovery.resetAt === input.limitRecovery.resetAt &&
                 (thread.limitRecovery.source !== "inherited" ||
-                  thread.limitRecovery.autoResume === input.limitRecovery.autoResume)))
+                  (thread.limitRecovery.autoResume === input.limitRecovery.autoResume &&
+                    thread.limitRecovery.wakeAt === input.limitRecovery.wakeAt))))
           )
             return;
           const command = { type: "thread.metadata.update", ...input } as const;

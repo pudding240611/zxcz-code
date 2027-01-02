@@ -7,7 +7,6 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2InternalCommand,
-  type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadProjection,
@@ -25,10 +24,8 @@ import {
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
-import type * as QuotaRoutingService from "../../usage/QuotaRoutingService.ts";
 import type { CheckpointServiceV2 } from "../CheckpointService.ts";
 import { isActiveRun } from "../CommandPolicy.ts";
 import type { PendingOrchestrationEffectV2 } from "../EffectOutbox.ts";
@@ -110,15 +107,20 @@ export function queueTailModelSelection(
 }
 
 /**
- * The provider's latest run stopped on its usage limit and nothing ran after it.
- * With `now` (automatic starts), a run on another provider since does not lift
- * a reported reset still in the future; an unknown reset is lifted, as transient 429s are.
+ * The provider's latest run stopped on its usage limit and nothing ran after it. With `now`
+ * (automatic starts), a run on another provider since lifts only a passed or unknown reset.
+ * `resetEndsHold` lifts a passed reset even when nothing ran after it.
  */
 export function usageLimitHoldsQueue(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "turnItems" | "providerSessions">,
   providerInstanceId: ModelSelection["instanceId"],
-  now?: DateTime.Utc,
+  options: {
+    readonly now?: DateTime.Utc | undefined;
+    readonly sharesBucket?: (limitedModel: string) => boolean;
+    readonly resetEndsHold?: boolean;
+  } = {},
 ): boolean {
+  const { now, sharesBucket = () => true, resetEndsHold = false } = options;
   let latestSession: OrchestrationV2ThreadProjection["providerSessions"][number] | undefined;
   for (const session of projection.providerSessions) {
     if (
@@ -130,15 +132,19 @@ export function usageLimitHoldsQueue(
     }
   }
   const limited = usageLimitBlockedRun(
-    projection.runs.filter((run) => run.providerInstanceId === providerInstanceId),
+    projection.runs.filter(
+      (run) =>
+        run.providerInstanceId === providerInstanceId && sharesBucket(run.modelSelection.model),
+    ),
     projection.turnItems,
     latestSession?.lastError ?? null,
   );
   if (limited === null) return false;
-  if (latestExecutedRun(projection.runs)?.id === limited.id) return true;
+  const latest = latestExecutedRun(projection.runs)?.id === limited.id;
+  if (latest && !resetEndsHold) return true;
   if (now === undefined) return false;
   const resetAt = latestRootProviderFailure(limited, projection.turnItems)?.resetAt;
-  return resetAt != null && Date.parse(resetAt) > DateTime.toEpochMillis(now);
+  return resetAt == null ? latest : Date.parse(resetAt) > DateTime.toEpochMillis(now);
 }
 
 export function queuedRunCancellationEvents(
@@ -231,9 +237,6 @@ interface QueuedRunCommandHandlerDeps {
   readonly idAllocator: Pick<typeof IdAllocator.IdAllocatorV2.Service, "derive">;
   readonly runtimePolicy: Pick<typeof RuntimePolicyV2.Service, "resolve">;
   readonly checkpointService: Pick<typeof CheckpointServiceV2.Service, "prepareRootRunScope">;
-  readonly quotaRoutingOption: Option.Option<
-    typeof QuotaRoutingService.QuotaRoutingService.Service
-  >;
   readonly loadProjectionForCommand: <K extends ProjectionRecordField>(
     command: OrchestrationV2Command,
     fields: ReadonlyArray<K>,
@@ -279,18 +282,6 @@ interface QueuedRunCommandHandlerDeps {
     readonly cancelQueuedDelivery: boolean;
     readonly interruptedWakeTaskIds?: ReadonlyArray<NodeId>;
   }) => Effect.Effect<void, OrchestratorV2Error>;
-  readonly resolvePreTurnQuotaSwitch: (input: {
-    readonly projection: Pick<
-      OrchestrationV2ThreadProjection,
-      "thread" | "runs" | "providerThreads"
-    >;
-    readonly activeProviderThread: OrchestrationV2ProviderThread | undefined;
-    readonly modelSelection: ModelSelection;
-    readonly freshContext: boolean;
-  }) => Effect.Effect<
-    | { readonly status: "stay" | "all_exhausted" }
-    | { readonly status: "switched"; readonly modelSelection: ModelSelection }
-  >;
 }
 
 const mapDispatchError =
@@ -313,7 +304,6 @@ export function createQueuedRunCommandHandlers(deps: QueuedRunCommandHandlerDeps
     idAllocator,
     runtimePolicy,
     checkpointService,
-    quotaRoutingOption,
     loadProjectionForCommand,
     emit,
     nextTurnItemOrdinal,
@@ -322,7 +312,6 @@ export function createQueuedRunCommandHandlers(deps: QueuedRunCommandHandlerDeps
     ensureGoalCommandSupported,
     emitQueuedRunCancellation,
     disposeDelegatedCompletionCohort,
-    resolvePreTurnQuotaSwitch,
   } = deps;
 
   const dispatchQueuedRunReorder = Effect.fn("Orchestrator.dispatchQueuedRunReorder")(function* (
@@ -744,20 +733,8 @@ export function createQueuedRunCommandHandlers(deps: QueuedRunCommandHandlerDeps
         });
       }
       const now = yield* DateTime.now;
-      let effectiveModelSelection = state.run.modelSelection;
-      if (Option.isSome(quotaRoutingOption)) {
-        const preTurnSwitch = yield* resolvePreTurnQuotaSwitch({
-          projection,
-          activeProviderThread: state.providerThread,
-          modelSelection: state.run.modelSelection,
-          freshContext: state.run.freshContext === true,
-        });
-        if (preTurnSwitch.status === "switched") {
-          effectiveModelSelection = preTurnSwitch.modelSelection;
-        }
-      }
       const resolvedRuntimePolicy = yield* runtimePolicy
-        .resolve({ thread: projection.thread, modelSelection: effectiveModelSelection })
+        .resolve({ thread: projection.thread, modelSelection: state.run.modelSelection })
         .pipe(mapDispatchError(command));
       const checkpointScope = yield* checkpointService
         .prepareRootRunScope({

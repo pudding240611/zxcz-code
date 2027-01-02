@@ -5,7 +5,6 @@ import {
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
-  type ProviderDriverKind,
   type ProviderInstanceId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -19,26 +18,21 @@ import {
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
-import * as ServerConfig from "../config.ts";
-import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
-import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AutoResetCreditService from "../usage/AutoResetCreditService.ts";
 import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
-import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { turnItemsSinceContextBoundary } from "./contextBoundary.ts";
 import { quotaThreadBlocked } from "./usageLimitRecovery.ts";
+import { makeWorkspaceRoutingContext } from "./workspaceRoutingContext.ts";
 
 export const MAX_HOT_FAILOVER_HOPS = 3;
 const MAX_TOTAL_FAILOVER_ATTEMPTS = 8;
@@ -252,13 +246,6 @@ export const layer = Layer.effectDiscard(
     const usageLimitSourcesOption = yield* Effect.serviceOption(
       UsageLimitSources.UsageLimitSources,
     );
-    const projectServiceOption = yield* Effect.serviceOption(ProjectService.ProjectService);
-    const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-    const fsOption = yield* Effect.serviceOption(FileSystem.FileSystem);
-    const pathOption = yield* Effect.serviceOption(Path.Path);
-    const mcpSessionRegistryOption = yield* Effect.serviceOption(
-      McpSessionRegistry.McpSessionRegistry,
-    );
 
     if (Option.isNone(quotaRoutingOption)) return;
     const quotaRouting = quotaRoutingOption.value;
@@ -305,65 +292,7 @@ export const layer = Layer.effectDiscard(
           )
         : Effect.void;
 
-    const resolveWorkspaceRoutingContext = Effect.fnUntraced(function* (
-      threadId: OrchestrationV2AppThread["id"],
-      thread: OrchestrationV2AppThread,
-    ): Effect.fn.Return<{
-      readonly remoteWorkspace: boolean;
-      readonly disallowedDrivers: ReadonlyArray<ProviderDriverKind>;
-    }> {
-      let remoteWorkspace =
-        (Option.isSome(mcpSessionRegistryOption) &&
-          mcpSessionRegistryOption.value.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
-          mcpSessionRegistryOption.value.remoteRoutes.isKnownRemote(threadId)) ||
-        RemoteBinding.isRemotePlaceholderPath(thread.worktreePath);
-      let projectCwd: string | undefined;
-      if (Option.isSome(projectServiceOption)) {
-        const project = yield* projectServiceOption.value
-          .getById(thread.projectId, { includeDeleted: true })
-          .pipe(Effect.option);
-        if (Option.isNone(project)) {
-          remoteWorkspace = true;
-        } else {
-          projectCwd = Option.getOrUndefined(project.value)?.workspaceRoot;
-          if (RemoteBinding.isRemotePlaceholderPath(projectCwd)) {
-            remoteWorkspace = true;
-          }
-        }
-      }
-      let disallowedDrivers: ReadonlyArray<ProviderDriverKind> = [];
-      if (
-        Option.isSome(serverConfigOption) &&
-        Option.isSome(fsOption) &&
-        Option.isSome(pathOption)
-      ) {
-        const bindings = yield* RemoteBinding.loadBindings().pipe(
-          Effect.provideService(ServerConfig.ServerConfig, serverConfigOption.value),
-          Effect.provideService(FileSystem.FileSystem, fsOption.value),
-          Effect.provideService(Path.Path, pathOption.value),
-          Effect.option,
-        );
-        if (Option.isNone(bindings)) {
-          remoteWorkspace = true;
-        } else {
-          disallowedDrivers = RemoteBinding.extractBindingDisallowedProviders(
-            bindings.value,
-            thread.projectId,
-          );
-          if (
-            RemoteBinding.isRemoteProjectOrPlaceholder(
-              bindings.value,
-              thread.projectId,
-              projectCwd,
-              thread.worktreePath,
-            )
-          ) {
-            remoteWorkspace = true;
-          }
-        }
-      }
-      return { remoteWorkspace, disallowedDrivers };
-    });
+    const resolveWorkspaceRoutingContext = yield* makeWorkspaceRoutingContext;
 
     const handleCompletedRun = Effect.fn("QuotaFailoverWorker.handleCompletedRun")(function* (
       threadId: OrchestrationV2AppThread["id"],
@@ -620,7 +549,13 @@ export const layer = Layer.effectDiscard(
               : Effect.succeed(false),
           false,
         );
-        const autoFailoverEnabled = autoResumeEnabled || sameModelAccountFailover;
+        const fallbacks = QuotaRoutingService.resolveFallbackModelChain(
+          settings.modelOrchestration,
+          failedRun.taskRole ?? "primary",
+          failedRun.modelSelection.model,
+        );
+        const autoFailoverEnabled =
+          autoResumeEnabled || sameModelAccountFailover || fallbacks.length > 0;
 
         const canStillResumeAfterSleep = Effect.fnUntraced(function* () {
           const latest = yield* projections
@@ -942,10 +877,14 @@ export const layer = Layer.effectDiscard(
             })
             .pipe(Effect.result);
           if (result._tag === "Success") {
+            // A Stop or a newer message wins: the command is accepted but starts nothing.
+            if (!result.success.storedEvents.some(({ event }) => event.type === "run.created")) {
+              return "superseded";
+            }
             if (!useQuotaFailoverLink) {
               nonQuotaFailoverCountByThread.set(threadId, nonQuotaHops + 1);
             }
-            return true;
+            return "started";
           }
           yield* Effect.logWarning(eventName, {
             threadId,
@@ -954,90 +893,78 @@ export const layer = Layer.effectDiscard(
             targetModel: target.model,
             cause: result.failure,
           });
-          return false;
+          return "rejected";
         });
 
         const routeNowMs = DateTime.toEpochMillis(yield* DateTime.now);
         const attemptedRouteKeys = new Set<string>(triedRouteKeys);
         let dispatchAttempts = 0;
 
-        const sameModelExcludedInstances = new Set<ProviderInstanceId>(sameModelTriedInstanceIds);
-        while (dispatchAttempts < MAX_DISPATCH_ATTEMPTS) {
-          const nextRoute = yield* quotaRouting.selectForModel({
-            model: failedRun.modelSelection.model,
-            ...(failedDriver === undefined ? {} : { sourceDriver: failedDriver }),
-            sourceOptions: failedRun.modelSelection.options,
-            projectId: projection.thread.projectId,
-            runtimeMode: projection.thread.runtimeMode,
-            remoteWorkspace,
-            disallowedDrivers,
-            allowBalanceRelay: settings.modelOrchestration.enabled,
-            excludeInstanceIds: sameModelExcludedInstances,
-            excludeAccountKeys: triedAccountKeys,
-            excludeSameAccountAsInstanceId: failedRun.providerInstanceId,
-            nowMs: routeNowMs,
-          });
-          if (Option.isNone(nextRoute)) break;
-          const target = nextRoute.value.modelSelection;
-          const routeKey = `${target.instanceId}\0${target.model}`;
-          if (attemptedRouteKeys.has(routeKey)) {
-            sameModelExcludedInstances.add(target.instanceId);
-            continue;
-          }
-          attemptedRouteKeys.add(routeKey);
-          dispatchAttempts += 1;
-          if (yield* dispatchCandidate(target, "quota-failover.dispatch-failed")) return;
-          sameModelExcludedInstances.add(target.instanceId);
-        }
-
-        if (!settings.modelOrchestration.enabled || dispatchAttempts >= MAX_DISPATCH_ATTEMPTS)
-          return;
-
-        const chain = QuotaRoutingService.resolveOrchestrationModelChain(
-          settings.modelOrchestration,
-          failedRun.taskRole ?? "primary",
-        );
-        let matchIndex = chain.findIndex(
-          (entry) =>
-            entry.instanceId === failedRun.providerInstanceId &&
-            entry.model === failedRun.modelSelection.model,
-        );
-        if (matchIndex === -1) {
-          matchIndex = chain.findIndex((entry) => entry.model === failedRun.modelSelection.model);
-        }
-        if (matchIndex === -1) return;
-
-        for (const entry of chain.slice(matchIndex + 1)) {
-          const rejectedForEntry = new Set<ProviderInstanceId>();
-          while (dispatchAttempts < MAX_DISPATCH_ATTEMPTS) {
-            // Do not exclude the old model's instance/account so another bucket (e.g. Antigravity 3p -> gemini) stays eligible.
-            const nextRoute = yield* quotaRouting.selectForModel({
+        // The same model first, then every other configured model, including ones ranked above it.
+        const routes = [
+          {
+            input: {
+              model: failedRun.modelSelection.model,
+              ...(failedDriver === undefined ? {} : { sourceDriver: failedDriver }),
+              sourceOptions: failedRun.modelSelection.options,
+              excludeAccountKeys: triedAccountKeys,
+              excludeSameAccountAsInstanceId: failedRun.providerInstanceId,
+            },
+            rejected: new Set<ProviderInstanceId>(sameModelTriedInstanceIds),
+            failureEvent: "quota-failover.dispatch-failed",
+          },
+          // The failed account stays eligible here: another model may draw on a separate bucket.
+          ...fallbacks.map((entry) => ({
+            input: {
               model: entry.model,
               sourceOptions: entry.options,
               preferredInstanceId: entry.instanceId,
-              projectId: projection.thread.projectId,
-              runtimeMode: projection.thread.runtimeMode,
-              remoteWorkspace,
-              disallowedDrivers,
-              allowBalanceRelay: true,
-              excludeInstanceIds: rejectedForEntry,
-              nowMs: routeNowMs,
-            });
-            if (Option.isNone(nextRoute)) break;
-            const target = nextRoute.value.modelSelection;
-            const routeKey = `${target.instanceId}\0${target.model}`;
-            if (attemptedRouteKeys.has(routeKey)) {
-              rejectedForEntry.add(target.instanceId);
-              continue;
+            },
+            rejected: new Set<ProviderInstanceId>(),
+            failureEvent: "quota-failover.cross-model-dispatch-failed",
+          })),
+        ];
+        // Accounts at their concurrency cap still have quota, so one extra turn beats waiting hours.
+        for (const maxConcurrentTurnsPerAccount of [
+          undefined,
+          QuotaRoutingService.STRANDED_TURN_CONCURRENCY,
+        ]) {
+          for (const route of routes) {
+            while (dispatchAttempts < MAX_DISPATCH_ATTEMPTS) {
+              const nextRoute = yield* quotaRouting.selectForModel({
+                ...route.input,
+                projectId: projection.thread.projectId,
+                runtimeMode: projection.thread.runtimeMode,
+                remoteWorkspace,
+                disallowedDrivers,
+                allowBalanceRelay: settings.modelOrchestration.enabled,
+                excludeInstanceIds: route.rejected,
+                ...(maxConcurrentTurnsPerAccount === undefined
+                  ? {}
+                  : { maxConcurrentTurnsPerAccount }),
+                nowMs: routeNowMs,
+              });
+              if (Option.isNone(nextRoute)) break;
+              const target = nextRoute.value.modelSelection;
+              route.rejected.add(target.instanceId);
+              const routeKey = `${target.instanceId}\0${target.model}`;
+              let outcome: "started" | "superseded" | "rejected" = "rejected";
+              if (!attemptedRouteKeys.has(routeKey)) {
+                attemptedRouteKeys.add(routeKey);
+                dispatchAttempts += 1;
+                outcome = yield* dispatchCandidate(target, route.failureEvent);
+                if (outcome === "started") return;
+              }
+              const { reservationId } = nextRoute.value;
+              if (reservationId !== undefined) {
+                yield* callQuotaMethod(
+                  () => quotaRouting.releasePendingTurnReservation(reservationId),
+                  undefined,
+                );
+              }
+              if (outcome === "superseded") return;
             }
-            attemptedRouteKeys.add(routeKey);
-            dispatchAttempts += 1;
-            if (yield* dispatchCandidate(target, "quota-failover.cross-model-dispatch-failed")) {
-              return;
-            }
-            rejectedForEntry.add(target.instanceId);
           }
-          if (dispatchAttempts >= MAX_DISPATCH_ATTEMPTS) return;
         }
       }).pipe(Effect.ensuring(releaseProbeIfUnsettled));
     });

@@ -14595,6 +14595,19 @@ it.layer(makeLayerTest({ autoResumeLimitedThreads: true }))("usage-limit recover
               requestId: armCommand.commandId,
             },
       );
+      if (scenario === "stop") {
+        // Quota that returns early moves the same schedule.
+        const wakeAt = DateTime.formatIso(DateTime.add(now, { seconds: 1 }));
+        yield* orchestrator.autoArmLimitRecovery({
+          ...automaticArm,
+          commandId: CommandId.make("recovery:move-wake"),
+          limitRecovery: { ...arm.limitRecovery, wakeAt },
+        });
+        armedShell = (yield* orchestrator.getShellSnapshot()).threads.find(
+          (thread) => thread.id === threadId,
+        )!;
+        assert.equal(armedShell.limitRecovery?.wakeAt, wakeAt);
+      }
       if (snooze)
         assert.equal(DateTime.toEpochMillis(armedShell.snoozedUntil!), Date.parse(resetAt));
       if (scenario === "cancel-resume-keep-snooze") {

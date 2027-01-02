@@ -834,6 +834,8 @@ export interface ProjectionStoreV2Shape {
     readonly now: DateTime.Utc;
     readonly autoResume: boolean;
     readonly snooze: boolean;
+    /** Also return inherited schedules that are not due, to move them if quota returned early. */
+    readonly includeScheduled?: boolean;
   }) => Effect.Effect<ReadonlyArray<ProjectionLimitRecoveryCandidate>, ProjectionStoreV2Error>;
   /** Epoch ms of the next armed reset or snooze end after `now`, when a waiting thread becomes a candidate. */
   readonly getLimitRecoveryWakeAt: (
@@ -5511,13 +5513,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 json_extract(t.payload_json, '$.limitRecovery.runId') IS r.run_id
                 AND json_extract(t.payload_json, '$.limitRecovery.resetAt') IS json_extract(item.payload_json, '$.failure.resetAt')
                 AND json_extract(t.payload_json, '$.limitRecovery.autoResume') = 1
-                AND julianday(COALESCE(
-                  json_extract(t.payload_json, '$.limitRecovery.wakeAt'),
-                  json_extract(item.payload_json, '$.failure.resetAt')
-                )) <= julianday(${DateTime.formatIso(options.now)})
+                AND (
+                  julianday(COALESCE(
+                    json_extract(t.payload_json, '$.limitRecovery.wakeAt'),
+                    json_extract(item.payload_json, '$.failure.resetAt')
+                  )) <= julianday(${DateTime.formatIso(options.now)})
+                  OR (
+                    ${booleanInt(options.includeScheduled === true)}
+                    AND json_extract(t.payload_json, '$.limitRecovery.source') = 'inherited'
+                  )
+                )
                 AND (
                   json_extract(t.payload_json, '$.snoozedUntil') IS NULL
                   OR julianday(json_extract(t.payload_json, '$.snoozedUntil')) <= julianday(${DateTime.formatIso(options.now)})
+                  -- The limit's own snooze must not hide a route that opens before the reset.
+                  OR (
+                    ${booleanInt(options.includeScheduled === true)}
+                    AND json_extract(t.payload_json, '$.limitRecovery.source') = 'inherited'
+                    AND json_extract(t.payload_json, '$.limitRecovery.snooze') = 1
+                    AND julianday(json_extract(t.payload_json, '$.snoozedUntil')) = julianday(json_extract(t.payload_json, '$.limitRecovery.resetAt'))
+                  )
                 )
               )
               OR (

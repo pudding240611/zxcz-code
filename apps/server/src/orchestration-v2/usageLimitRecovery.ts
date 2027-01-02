@@ -27,6 +27,14 @@ export function quotaLineage(run: OrchestrationV2Run) {
   );
 }
 
+/** A later wake would be refused, so it must not be shown as scheduled. */
+export function quotaWakeWithinHorizon(
+  wakeMs: number,
+  lineage: Pick<ReturnType<typeof quotaLineage>, "firstFailedAt">,
+) {
+  return wakeMs <= Date.parse(lineage.firstFailedAt) + QUOTA_MAX_HORIZON_MS;
+}
+
 export function quotaScheduleDue(
   recovery: OrchestrationV2LimitRecovery,
   inheritedEnabled: boolean,
@@ -60,10 +68,12 @@ export function quotaThreadBlocked(
   delivery?: OrchestrationV2Run,
 ) {
   const { thread } = projection;
+  // A delivery may have moved the thread to another account or model with quota.
+  const expected = delivery ?? source;
   return (
     quotaThreadClosed(thread) ||
-    thread.providerInstanceId !== source.providerInstanceId ||
-    !modelSelectionsEqual(thread.modelSelection, source.modelSelection) ||
+    thread.providerInstanceId !== expected.providerInstanceId ||
+    !modelSelectionsEqual(thread.modelSelection, expected.modelSelection) ||
     source.workflowOwner !== undefined ||
     (thread.workflowRun !== undefined &&
       source.workflowOwner === undefined &&

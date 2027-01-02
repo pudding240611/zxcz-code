@@ -12,6 +12,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -4416,6 +4417,229 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
           assert.equal(decision.kind, "stay");
         }).pipe(Effect.provide(makePoolLayer(95, 88)));
       }),
+  );
+
+  it("treats only agy's model pools as separate limits", () => {
+    const shares = QuotaRoutingService.sharesQuotaBucket;
+    assert.isFalse(shares(agyDriver, "claude-opus-5-5", "gemini-4-neon"));
+    assert.isTrue(shares(agyDriver, "gemini-helium", "gemini-4-neon"));
+    assert.isTrue(shares(claudeDriver, "claude-fable-5-2", "claude-sonnet-5-6"));
+  });
+
+  describe("accounts with different model tiers", () => {
+    const tiered = (slug: string, costTier: "low" | "high"): ServerProvider["models"][number] => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: { costTier },
+    });
+    const flash = tiered("gemini-helium", "low");
+    const strong = tiered("gemini-4-neon", "high");
+    const account = (
+      id: string,
+      models: ServerProvider["models"],
+      usedPercent: number,
+      checkedAtOffsetHours = 0,
+      resetsInHours = 5,
+    ) =>
+      makeProvider({
+        id,
+        driver: agyDriver,
+        email: `${id}@example.com`,
+        models,
+        checkedAtOffsetHours,
+        windows: [
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "5h",
+            usedPercent,
+            resetsAt: iso(resetsInHours),
+          },
+        ],
+      });
+    const withRouter = <A, E>(
+      providers: Ref.Ref<ReadonlyArray<ServerProvider>>,
+      use: (router: QuotaRoutingService.QuotaRoutingService["Service"]) => Effect.Effect<A, E>,
+      refreshUsageLimits: (id?: ProviderInstanceId) => Effect.Effect<void> = () => Effect.void,
+    ) =>
+      Effect.gen(function* () {
+        const ids = (yield* Ref.get(providers)).map(({ instanceId }) => instanceId);
+        return yield* Effect.flatMap(QuotaRoutingService.QuotaRoutingService, use).pipe(
+          Effect.provide(
+            QuotaRoutingService.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.mock(ProviderRegistry.ProviderRegistry)({
+                    getProviders: Ref.get(providers),
+                    refreshUsageLimits,
+                  }),
+                  Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+                  ServerSettings.layerTest({
+                    providerInstances: Object.fromEntries(
+                      ids.map((id) => [id, { driver: agyDriver, enabled: true }]),
+                    ),
+                  }),
+                  Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                    list: () => Effect.succeed(ids),
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+      });
+
+    it.effect("spends Flash-only accounts on Flash work before accounts with stronger models", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const pick = (
+          model: string,
+          flashOnlyUsedPercent: number,
+          [strongResetHours, flashResetHours] = [5, 5],
+        ) =>
+          Effect.gen(function* () {
+            const providers = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+              account("agy_strong", [flash, strong], 5, 0, strongResetHours),
+              account("agy_flash", [flash], flashOnlyUsedPercent, 0, flashResetHours),
+            ]);
+            const picked = yield* withRouter(providers, (router) =>
+              router.selectForModel({ model, projectId, nowMs: NOW }),
+            );
+            return String(Option.getOrThrow(picked).modelSelection.instanceId);
+          });
+        assert.equal(yield* pick(flash.slug, 50), "agy_flash");
+        assert.equal(yield* pick(flash.slug, 100), "agy_strong");
+        assert.equal(yield* pick(strong.slug, 50), "agy_strong");
+        // Both reset soon, and the stronger account resets first.
+        assert.equal(yield* pick(flash.slug, 50, [0.5, 1]), "agy_flash");
+      }),
+    );
+
+    it.effect("waits for a slow usage read instead of choosing from the stale one", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const providers = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          account("agy_a", [flash], 5, -1),
+          account("agy_b", [flash], 50),
+        ]);
+        const picked = yield* withRouter(
+          providers,
+          (router) =>
+            Effect.gen(function* () {
+              const selection = yield* router
+                .selectForModel({ model: flash.slug, projectId, nowMs: NOW })
+                .pipe(Effect.forkChild({ startImmediately: true }));
+              yield* TestClock.adjust("5 seconds");
+              yield* TestClock.adjust("5 seconds");
+              return yield* Fiber.join(selection);
+            }),
+          () =>
+            Effect.sleep("5 seconds").pipe(
+              Effect.andThen(
+                Ref.set(providers, [account("agy_a", [flash], 5), account("agy_b", [flash], 50)]),
+              ),
+            ),
+        );
+        assert.equal(String(Option.getOrThrow(picked).modelSelection.instanceId), "agy_a");
+      }),
+    );
+  });
+
+  it.effect("nextRouteAtMs reports the earliest other account or fallback model", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const session = (id: string, usedPercent: number, resetHours: number) => ({
+        id,
+        kind: "session" as const,
+        label: "5h",
+        usedPercent,
+        resetsAt: iso(resetHours),
+      });
+      const bound = makeProvider({
+        id: "claudeAgent",
+        driver: claudeDriver,
+        email: "a@example.com",
+        models: [opusModel],
+        windows: [session("five_hour", 100, 1)],
+      });
+      const sibling = makeProvider({
+        id: "claudeAgent_2",
+        driver: claudeDriver,
+        email: "b@example.com",
+        models: [opusModel],
+        windows: [session("five_hour", 100, 3)],
+      });
+      const gemini = (usedPercent: number) =>
+        makeProvider({
+          id: "antigravity",
+          driver: agyDriver,
+          email: "c@example.com",
+          models: [geminiModel],
+          windows: [session("gemini-5h", usedPercent, 2)],
+        });
+      const nextAt = (
+        providers: ReadonlyArray<ServerProvider>,
+        fallbackModels: ReadonlyArray<string>,
+        busyTurns = 0,
+      ) =>
+        Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          for (let turn = 0; turn < busyTurns; turn += 1) {
+            yield* router.registerActiveTurn({
+              instanceId: ProviderInstanceId.make("antigravity"),
+              runId: `busy:${turn}`,
+            });
+          }
+          return yield* router.nextRouteAtMs({
+            excludeInstanceId: bound.instanceId,
+            model: opusModel.slug,
+            fallbackModels,
+            projectId: null,
+            allowBalanceRelay: false,
+          });
+        }).pipe(
+          Effect.provide(
+            QuotaRoutingService.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.mock(ProviderRegistry.ProviderRegistry)({
+                    getProviders: Effect.succeed(providers),
+                  }),
+                  Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+                  ServerSettings.layerTest({
+                    providerInstances: Object.fromEntries(
+                      providers.map(({ instanceId, driver }) => [
+                        instanceId,
+                        { driver, enabled: true },
+                      ]),
+                    ),
+                  }),
+                  Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                    list: () => Effect.succeed(providers.map(({ instanceId }) => instanceId)),
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+      const hour = 3_600_000;
+      // The bound account's own reset (1h) is not an alternative.
+      assert.equal(yield* nextAt([bound, sibling], []), NOW + 3 * hour);
+      assert.equal(
+        yield* nextAt([bound, sibling, gemini(100)], [geminiModel.slug]),
+        NOW + 2 * hour,
+      );
+      assert.equal(yield* nextAt([bound, sibling, gemini(10)], [geminiModel.slug]), NOW);
+      assert.equal(yield* nextAt([bound, sibling, gemini(10)], []), NOW + 3 * hour);
+      assert.isNull(yield* nextAt([bound], []));
+      // Another sign-in to the limited account is not another route.
+      const alias = { ...sibling, auth: bound.auth };
+      assert.isNull(yield* nextAt([bound, alias], []));
+      // An account too busy for even one extra turn is not open now, so look again at the next change.
+      const busy = yield* nextAt([bound, sibling, gemini(10)], [geminiModel.slug], 3);
+      assert.equal(busy, NOW + hour);
+    }),
   );
 
   it.effect(
