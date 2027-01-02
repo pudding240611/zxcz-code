@@ -574,7 +574,7 @@ export class GhosttyTerminalSurface {
   readonly canvas: HTMLCanvasElement;
   readonly input: HTMLTextAreaElement;
   readonly scrollbar: HTMLDivElement;
-  /** The drawn grid: the shared PTY grid, clamped per axis to the measured one. */
+  /** The grid the renderer uses to interpret the PTY output. */
   cols = 1;
   rows = 1;
 
@@ -582,12 +582,15 @@ export class GhosttyTerminalSurface {
   private measuredCols = 1;
   private measuredRows = 1;
   private sharedGrid: { readonly cols: number; readonly rows: number } | null = null;
+  private fitSharedGrid = false;
   private readonly context: CanvasRenderingContext2D;
   private readonly core: GhosttyTerminalCore;
   private readonly options: GhosttyTerminalSurfaceOptions;
   private visible: boolean;
   private hasSize = false;
+  private fontMetrics: GhosttyCellMetrics;
   private metrics: GhosttyCellMetrics;
+  private cellScale = 1;
   private fontFamily: string;
   private requestedFontFamily: string | undefined;
   private fontSize: number;
@@ -701,6 +704,7 @@ export class GhosttyTerminalSurface {
     this.context = context;
     this.core = core;
     this.mouseAnyEventTracking = core.isMouseAnyEventTracking();
+    this.fontMetrics = metrics;
     this.metrics = metrics;
     this.options = options;
     this.visible = options.visible ?? true;
@@ -877,8 +881,9 @@ export class GhosttyTerminalSurface {
   }
 
   private applyFontMetrics(): void {
-    this.metrics = measureGhosttyCell(this.context, this.fontSize, this.fontFamily);
-    this.core.resize(this.cols, this.rows, this.metrics.width, this.metrics.height);
+    this.fontMetrics = measureGhosttyCell(this.context, this.fontSize, this.fontFamily);
+    this.setCellScale(this.cellScale);
+    this.core.resize(this.cols, this.rows, this.fontMetrics.width, this.fontMetrics.height);
     this.inputLeft = -1;
     this.inputTop = -1;
     this.forceFullRender = true;
@@ -906,9 +911,9 @@ export class GhosttyTerminalSurface {
     }
     const metrics = measureGhosttyCell(this.context, this.fontSize, this.fontFamily);
     if (
-      metrics.width === this.metrics.width &&
-      metrics.height === this.metrics.height &&
-      metrics.baseline === this.metrics.baseline
+      metrics.width === this.fontMetrics.width &&
+      metrics.height === this.fontMetrics.height &&
+      metrics.baseline === this.fontMetrics.baseline
     ) {
       return;
     }
@@ -952,7 +957,7 @@ export class GhosttyTerminalSurface {
       // A resize can return to the painted size before its queued frame runs.
       this.pendingCanvasConfiguration = null;
     }
-    const grid = terminalGridSize(width, height, this.metrics, CONTENT_PADDING);
+    const grid = terminalGridSize(width, height, this.fontMetrics, CONTENT_PADDING);
     this.mountHeight = height;
     // onResize is the only PTY resize channel, so the first successful fit must
     // notify even when the measured grid equals the 1x1 construction sentinel.
@@ -973,24 +978,58 @@ export class GhosttyTerminalSurface {
 
   /**
    * Other clients can share this PTY, so the server owns its grid. Drawing that grid
-   * keeps wrapping and cursor positions in step with the PTY. Each axis is clamped to
-   * this surface's own fit: the server's grid lags a local resize, and read-only
-   * observers never constrain it.
+   * keeps wrapping and cursor positions in step with the PTY. A passive mirror scales
+   * the entire grid into its viewport while the controller can fit a pending PTY resize.
    */
-  setSharedGrid(grid: { readonly cols: number; readonly rows: number } | null): void {
+  setSharedGrid(
+    grid: { readonly cols: number; readonly rows: number } | null,
+    fitSharedGrid = false,
+  ): void {
     if (this.disposed) return;
-    if (this.sharedGrid?.cols === grid?.cols && this.sharedGrid?.rows === grid?.rows) return;
+    if (
+      this.sharedGrid?.cols === grid?.cols &&
+      this.sharedGrid?.rows === grid?.rows &&
+      this.fitSharedGrid === fitSharedGrid
+    ) {
+      return;
+    }
     this.sharedGrid = grid;
+    this.fitSharedGrid = fitSharedGrid;
     if (this.hasSize && this.applyGrid()) this.requestRender();
   }
 
+  private setCellScale(scale: number): void {
+    const { width, height, baseline } = this.fontMetrics;
+    this.cellScale = scale;
+    this.metrics =
+      scale === 1
+        ? this.fontMetrics
+        : { width: width * scale, height: height * scale, baseline: baseline * scale };
+    this.inputLeft = -1;
+    this.inputTop = -1;
+    this.forceFullRender = true;
+  }
+
   private applyGrid(): boolean {
-    const cols = Math.min(this.sharedGrid?.cols ?? this.measuredCols, this.measuredCols);
-    const rows = Math.min(this.sharedGrid?.rows ?? this.measuredRows, this.measuredRows);
-    if (cols === this.cols && rows === this.rows) return false;
+    const fixedGrid = this.fitSharedGrid ? this.sharedGrid : null;
+    const cols =
+      fixedGrid?.cols ?? Math.min(this.sharedGrid?.cols ?? this.measuredCols, this.measuredCols);
+    const rows =
+      fixedGrid?.rows ?? Math.min(this.sharedGrid?.rows ?? this.measuredRows, this.measuredRows);
+    const scale = fixedGrid
+      ? Math.min(
+          1,
+          Math.max(1, this.mount.clientWidth - CONTENT_PADDING * 2) /
+            (cols * this.fontMetrics.width),
+          Math.max(1, this.mountHeight - CONTENT_PADDING * 2) / (rows * this.fontMetrics.height),
+        )
+      : 1;
+    const scaleChanged = scale !== this.cellScale;
+    if (scaleChanged) this.setCellScale(scale);
+    if (cols === this.cols && rows === this.rows) return scaleChanged;
     this.cols = cols;
     this.rows = rows;
-    this.core.resize(cols, rows, this.metrics.width, this.metrics.height);
+    this.core.resize(cols, rows, this.fontMetrics.width, this.fontMetrics.height);
     this.forceFullRender = true;
     this.scrollbarDirty = true;
     return true;
@@ -2141,7 +2180,7 @@ export class GhosttyTerminalSurface {
       context: this.context,
       snapshot: this.snapshot,
       metrics: this.metrics,
-      fontSize: this.fontSize,
+      fontSize: this.fontSize * this.cellScale,
       fontFamily: this.fontFamily,
       padding: CONTENT_PADDING,
       originY: this.originY,

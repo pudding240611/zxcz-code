@@ -29,7 +29,7 @@ const fixture = vi.hoisted(() => ({
   pendingSurfaces: [] as Array<() => void>,
   typeIntoSurface: null as ((data: string) => void) | null,
   pressKey: null as ((event: KeyboardEvent) => boolean) | null,
-  writes: [] as Array<{ threadId: string; data: string; expectedPid?: number }>,
+  writes: [] as Array<{ threadId: string; data: string; expectedPid?: number; reply?: boolean }>,
   messages: [] as string[],
   resetSessions: () => {},
   terminalMetadata: (
@@ -37,6 +37,7 @@ const fixture = vi.hoisted(() => ({
   ): Atom.Atom<AsyncResult.AsyncResult<ReadonlyArray<TerminalSummary>>> =>
     Atom.make(AsyncResult.success([])),
   setMetadataPid: (_thread: ScopedThreadRef, _pid: number) => {},
+  setControlOwner: (_thread: ScopedThreadRef, _ownerClientId: string) => {},
   setSession: (
     _thread: ScopedThreadRef,
     _status: "closed" | "starting" | "running",
@@ -51,6 +52,7 @@ const fixture = vi.hoisted(() => ({
   surfaceOptions: [] as GhosttyTerminalSurfaceOptions[],
   reportedSize: null as { cols: number; rows: number } | null,
   resizeCommand: {},
+  claimControl: (_input: unknown) => {},
   runWrite: (): Promise<{ _tag: "Success" } | AsyncResult.Failure<void, unknown>> =>
     Promise.resolve({ _tag: "Success" }),
   runResize: (_input: unknown): Promise<AsyncResult.AsyncResult<unknown, unknown>> =>
@@ -146,6 +148,15 @@ vi.mock("../state/terminalSessions", async () => {
         : { output: { ...EMPTY_TERMINAL_SESSION_STATE.output, generation } }),
     });
   };
+  fixture.setControlOwner = (thread, ownerClientId) => {
+    const atom = session(thread.environmentId, thread.threadId);
+    appAtomRegistry.set(atom, {
+      ...appAtomRegistry.get(atom),
+      viewerId: "this-viewer",
+      ownerClientId,
+      hasControl: ownerClientId === "this-viewer",
+    });
+  };
   fixture.sessionEvent = (thread, type, pid = 123) => {
     const atom = session(thread.environmentId, thread.threadId);
     const current = appAtomRegistry.get(atom);
@@ -188,14 +199,18 @@ vi.mock("../state/session", () => ({
 vi.mock("../state/use-atom-command", () => ({
   useAtomCommand:
     (command: object) =>
-    async (args: { input: { threadId: string; data?: string; expectedPid?: number } }) => {
+    async (args: {
+      input: { threadId: string; data?: string; expectedPid?: number; reply?: boolean };
+    }) => {
       if (command === fixture.resizeCommand) return fixture.runResize(args);
+      if ("permissionAtom" in command) fixture.claimControl(args);
       if (args.input.data !== undefined) {
-        const { threadId, data, expectedPid } = args.input;
+        const { threadId, data, expectedPid, reply } = args.input;
         fixture.writes.push({
           threadId,
           data,
           ...(expectedPid === undefined ? {} : { expectedPid }),
+          ...(reply === undefined ? {} : { reply }),
         });
         return fixture.runWrite();
       }
@@ -308,6 +323,7 @@ function setup(originalStatus: "starting" | "exited" = "exited") {
   fixture.messages = [];
   fixture.surfaceOptions = [];
   fixture.reportedSize = null;
+  fixture.claimControl = () => {};
   fixture.runResize = () => Promise.resolve(AsyncResult.success(undefined));
   fixture.runWrite = () => Promise.resolve({ _tag: "Success" });
   fixture.supportsConditionalWrites = true;
@@ -689,4 +705,49 @@ it("resends a failed resize once in each writable session", async () => {
     input: { threadId: threadRef.threadId, terminalId: "term-1", cols: 57, rows: 41 },
   };
   expect(resizes).toEqual([resize, resize, resize]);
+});
+
+it("keeps a mirror passive and restores input and resize when the server hands off", async () => {
+  const { other: threadRef } = setup();
+  const resize = vi.fn(async () => AsyncResult.success(undefined));
+  fixture.runResize = resize;
+  const claim = vi.fn();
+  fixture.claimControl = claim;
+
+  await using screen = await render(
+    <AppAtomRegistryProvider>
+      <Drawer threadRef={threadRef} onCloseTerminal={() => {}} />
+    </AppAtomRegistryProvider>,
+  );
+  await act(() => fixture.setControlOwner(threadRef, "other-viewer"));
+  await act(async () => {
+    fixture.pendingSurfaces.shift()?.();
+  });
+  const options = fixture.surfaceOptions.at(-1)!;
+  await act(async () => {
+    fixture.typeIntoSurface?.("passive");
+    fixture.reportedSize = { cols: 57, rows: 41 };
+    options.onResize(57, 41);
+    options.onReply("\x1b[0n");
+  });
+  expect(resize).not.toHaveBeenCalled();
+  expect(fixture.writes).toEqual([
+    { threadId: threadRef.threadId, data: "\x1b[0n", reply: true, expectedPid: 123 },
+  ]);
+
+  const bar = screen.container.querySelector("[data-slot='terminal-control-bar']");
+  expect(bar?.textContent).toContain("Read-only mirror");
+  await act(async () => bar?.querySelector("button")?.click());
+  expect(claim).toHaveBeenCalledWith({
+    environmentId: threadRef.environmentId,
+    input: { threadId: threadRef.threadId, terminalId: "term-1" },
+  });
+  expect(resize).not.toHaveBeenCalled();
+  await act(async () => {
+    fixture.setControlOwner(threadRef, "this-viewer");
+    fixture.typeIntoSurface?.("typing");
+  });
+  expect(screen.container.querySelector("[data-slot='terminal-control-bar']")).toBeNull();
+  expect(resize).toHaveBeenCalledTimes(1);
+  expect(fixture.writes.at(-1)?.data).toBe("typing");
 });

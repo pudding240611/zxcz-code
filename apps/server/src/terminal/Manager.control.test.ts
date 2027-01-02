@@ -78,6 +78,43 @@ function makeHarness(options?: { readonly failResize?: () => boolean }) {
 it.layer(Layer.mergeAll(node, ProcessRunner.layer.pipe(Layer.provide(node))), {
   excludeTestServices: true,
 })("TerminalManager explicit control ownership", (it) => {
+  it.effect("assigns control only to attached viewers and keeps passive opens read-only", () =>
+    Effect.gen(function* () {
+      const { logsDir, manager, resizes, writes } = yield* makeHarness();
+      const target = {
+        threadId: ThreadId.make("thread-open-control"),
+        terminalId: DEFAULT_TERMINAL_ID,
+      };
+      const input = { ...target, cwd: logsDir, cols: 120, rows: 40 };
+
+      const opened = yield* manager.open(input, "unattached");
+      expect(opened.ownerClientId).toBeNull();
+      yield* manager.resize({ ...target, cols: 100, rows: 35 }, "unattached");
+      yield* manager.write({ ...target, data: "before attach" }, "unattached");
+      expect(resizes.at(-1)).toEqual({ cols: 100, rows: 35 });
+
+      const detach = yield* manager.attachStream(
+        { ...input, supportsExplicitControl: true },
+        () => Effect.void,
+        undefined,
+        "attached",
+      );
+      const passive = yield* manager.open(
+        { ...input, env: { NEW_VAR: "value" }, cols: 80, rows: 24 },
+        "unattached",
+      );
+      expect(passive).toMatchObject({ ownerClientId: "attached", pid: opened.pid });
+      expect(resizes).toEqual([
+        { cols: 120, rows: 40 },
+        { cols: 100, rows: 35 },
+        { cols: 120, rows: 40 },
+      ]);
+      yield* manager.write({ ...target, data: "from attached" }, "attached");
+      expect(writes).toEqual(["before attach", "from attached"]);
+      detach();
+    }),
+  );
+
   it.effect(
     "enforces owner-only write/resize, atomic claimControl handoff, and disconnect promotion",
     () =>
@@ -236,6 +273,16 @@ it.layer(Layer.mergeAll(node, ProcessRunner.layer.pipe(Layer.provide(node))), {
         yield* manager.resize({ threadId, terminalId, cols: 80, rows: 24 }, "mobile-legacy");
         expect(resizes.at(-1)).toEqual({ cols: 120, rows: 40 });
 
+        for (const data of ["\x1b[I", "\x1b[O", "\x1b[<35;2;3M", "\x1b[0n", "\x1b[0n\x1b[1;1R"]) {
+          yield* manager.write({ threadId, terminalId, data }, "mobile-legacy");
+        }
+        yield* manager.write(
+          { threadId, terminalId, data: "\x1b[MC\x22\x23", binary: true },
+          "mobile-legacy",
+        );
+        expect(writes).toEqual([]);
+        expect(resizes.at(-1)).toEqual({ cols: 120, rows: 40 });
+
         // Legacy client sends user write -> implicitly claims control and broadcasts to Web
         yield* manager.write({ threadId, terminalId, data: "ls\n" }, "mobile-legacy");
         expect(writes).toEqual(["ls\n"]);
@@ -248,6 +295,11 @@ it.layer(Layer.mergeAll(node, ProcessRunner.layer.pipe(Layer.provide(node))), {
         // Web is now passive until it calls claimControl
         yield* manager.write({ threadId, terminalId, data: "blocked\n" }, "web-new");
         expect(writes).toEqual(["ls\n"]);
+
+        const reply = "\x1b[1;1R";
+        yield* manager.write({ threadId, terminalId, data: reply, reply: true }, "web-new");
+        yield* manager.write({ threadId, terminalId, data: reply }, "mobile-legacy");
+        expect(writes).toEqual(["ls\n", reply]);
 
         detachLegacy();
         detachWeb();
@@ -320,6 +372,10 @@ it.layer(Layer.mergeAll(node, ProcessRunner.layer.pipe(Layer.provide(node))), {
         );
         yield* manager.write(
           { threadId, terminalId, data: "not-a-reply", reply: true },
+          "stream-a",
+        );
+        yield* manager.write(
+          { threadId, terminalId, data: "\x1b[?12;2$y\n", reply: true },
           "stream-a",
         );
         yield* manager.write(

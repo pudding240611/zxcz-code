@@ -2264,9 +2264,22 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   };
 
   const isValidTerminalQueryReply = (data: string): boolean =>
-    data.length > 0 &&
     data.length <= 512 &&
-    (data.startsWith("\u001b") || data.startsWith("\u009b") || data.startsWith("\u009d"));
+    /^(?:(?:\x1b\[|\x9b)(?:[0-9:;<=>?]*(?:[cnRtx]|\$y)|\?[0-9]+u)|(?:\x1b\]|\x9d|\x1bP|\x90)[^\x00-\x1f\x7f-\x9f]*(?:\x07|\x1b\\|\x9c))+$/.exec(
+      data,
+    )?.[0] === data;
+
+  const isLegacyTerminalFocusOrMotion = (data: string): boolean => {
+    if (data === "\x1b[I" || data === "\x1b[O") return true;
+    const mouse = /^\x1b\[(<)?(\d{1,3});\d+;\d+M$/.exec(data);
+    // Mouse motion sets bit 5. X10 and URXVT add 32 to the button code.
+    const button = data.startsWith("\x1b[M")
+      ? data.charCodeAt(3) - 32
+      : mouse?.[0] === data
+        ? Number(mouse[2]) - (mouse[1] ? 0 : 32)
+        : -1;
+    return button >= 0 && (button & 32) !== 0;
+  };
 
   const resetQueryResponders = (sessionKey: string) => {
     for (const viewer of terminalViewers.get(sessionKey)?.values() ?? []) {
@@ -2321,33 +2334,24 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     }
   };
 
-  /** Returns whether the viewer left and whether control ownership changed. */
-  const releaseViewer = (sessionKey: string, viewerId: string) => {
+  /** Returns the departing owner, if this was its last stream. */
+  const releaseViewer = (sessionKey: string, viewerId: string): string | undefined => {
     const viewers = terminalViewers.get(sessionKey);
     const viewer = viewers?.get(viewerId);
-    if (!viewers || !viewer)
-      return { left: false, ownerChanged: false, previousOwner: null as string | null };
+    if (!viewers || !viewer) return;
     viewer.streams -= 1;
-    if (viewer.streams > 0)
-      return { left: false, ownerChanged: false, previousOwner: null as string | null };
+    if (viewer.streams > 0) return;
     viewers.delete(viewerId);
-    if (viewers.size === 0) {
-      terminalViewers.delete(sessionKey);
-      const previousOwner = terminalControlOwners.get(sessionKey) ?? null;
-      const hadOwner = terminalControlOwners.delete(sessionKey);
-      return { left: true, ownerChanged: hadOwner, previousOwner };
+    if (viewers.size === 0) terminalViewers.delete(sessionKey);
+    if (getControlOwner(sessionKey) !== viewerId) return;
+    const nextOwner = viewers.keys().next().value;
+    if (nextOwner === undefined) {
+      terminalControlOwners.delete(sessionKey);
+    } else {
+      terminalControlOwners.set(sessionKey, nextOwner);
     }
-    if (terminalControlOwners.get(sessionKey) === viewerId) {
-      const nextOwner = viewers.keys().next().value;
-      if (nextOwner !== undefined) {
-        terminalControlOwners.set(sessionKey, nextOwner);
-      } else {
-        terminalControlOwners.delete(sessionKey);
-      }
-      resetQueryResponders(sessionKey);
-      return { left: true, ownerChanged: true, previousOwner: viewerId };
-    }
-    return { left: true, ownerChanged: false, previousOwner: null as string | null };
+    resetQueryResponders(sessionKey);
+    return viewerId;
   };
 
   // The first attached viewer to answer a query keeps answering until it detaches or falls behind.
@@ -2355,9 +2359,16 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     const viewers = terminalViewers.get(sessionKey);
     const viewer = viewerId === undefined ? undefined : viewers?.get(viewerId);
     if (viewerId !== undefined && (!viewer || viewer.behindStreams > 0)) return false;
-    if (viewer?.answersQueries) return true;
-    for (const other of viewers?.values() ?? []) {
-      if (other.answersQueries && other.behindStreams === 0) return false;
+    const ownerId = getControlOwner(sessionKey);
+    const owner = ownerId === null ? undefined : viewers?.get(ownerId);
+    // Older controllers may not implement query replies. Keep the elected responder for them.
+    if (owner?.supportsExplicitControl && owner.behindStreams === 0) {
+      if (viewerId !== ownerId) return false;
+    } else {
+      if (viewer?.answersQueries) return true;
+      for (const other of viewers?.values() ?? []) {
+        if (other.answersQueries && other.behindStreams === 0) return false;
+      }
     }
     for (const other of viewers?.values() ?? []) other.answersQueries = false;
     if (viewer) viewer.answersQueries = true;
@@ -3798,11 +3809,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       input.threadId,
       Effect.gen(function* () {
         const sessionKey = toSessionKey(input.threadId, input.terminalId);
-        if (viewerId !== undefined && !terminalControlOwners.has(sessionKey)) {
-          terminalControlOwners.set(sessionKey, viewerId);
-        }
-        const resolved = yield* resolveLaunchInputEnvironment(input);
-        const result = yield* openLocked(resolved);
+        const existing = yield* getSession(input.threadId, input.terminalId);
+        const result =
+          Option.isSome(existing) && existing.value.process && !isControlOwner(sessionKey, viewerId)
+            ? snapshot(existing.value)
+            : yield* resolveLaunchInputEnvironment(input).pipe(
+                Effect.flatMap((resolved) => openLocked(resolved)),
+              );
         return {
           ...result,
           ownerClientId: getControlOwner(sessionKey),
@@ -4008,11 +4021,11 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         withThreadLock(
           input.threadId,
           Effect.gen(function* () {
-            const released = releaseViewer(sessionKey, viewer);
-            if (released.ownerChanged) {
+            const previousOwner = releaseViewer(sessionKey, viewer);
+            if (previousOwner !== undefined) {
               const session = yield* getSession(input.threadId, input.terminalId);
               if (Option.isSome(session)) {
-                releaseOwnerPaste(session.value, released.previousOwner);
+                releaseOwnerPaste(session.value, previousOwner);
               }
               yield* applySharedGrid(input.threadId, input.terminalId, true);
             }
@@ -4152,7 +4165,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       });
     return Stream.unwrap(
       Effect.acquireRelease(
-        Effect.sync(() => retainViewerOnce(input, viewerId, null, input.supportsExplicitControl)),
+        withThreadLock(
+          input.threadId,
+          Effect.sync(() => retainViewerOnce(input, viewerId, null, input.supportsExplicitControl)),
+        ),
         (release) =>
           Effect.sync(() => {
             setBehind(false);
@@ -4291,28 +4307,31 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       });
     }
     const sessionKey = toSessionKey(input.threadId, terminalId);
-    if (input.reply) {
-      if (!isValidTerminalQueryReply(input.data)) {
-        return false;
-      }
-      const ownerId = terminalControlOwners.get(sessionKey);
-      const ownerViewer =
-        ownerId === undefined ? undefined : terminalViewers.get(sessionKey)?.get(ownerId);
-      const ownerCanReply = ownerViewer !== undefined && ownerViewer.behindStreams === 0;
-      if (ownerCanReply && viewerId !== ownerId) {
-        return false;
-      }
-      if (!acceptsQueryReply(sessionKey, viewerId)) {
-        return false;
-      }
-    } else if (!isControlOwner(sessionKey, viewerId)) {
-      const attachedViewer =
-        viewerId === undefined ? undefined : terminalViewers.get(sessionKey)?.get(viewerId);
+    const viewer =
+      viewerId === undefined ? undefined : terminalViewers.get(sessionKey)?.get(viewerId);
+    const legacy = viewer?.supportsExplicitControl === false;
+    // Older native renderers send terminal-generated replies through the ordinary input channel.
+    const validReply =
+      !phase && !input.binary && (input.reply || legacy) && isValidTerminalQueryReply(input.data);
+    if (input.reply && !validReply) return false;
+    const writeError = (cause: unknown) =>
+      new TerminalWriteError({
+        threadId: input.threadId,
+        terminalId,
+        terminalPid: process.pid,
+        cause,
+      });
+    if (phase && (viewerId === undefined || input.binary || (bracketed && input.plainWrite))) {
+      return yield* writeError("Invalid split terminal write");
+    }
+    if (phase === "start" && bracketed && !input.data.startsWith(TERMINAL_BRACKETED_PASTE_START)) {
+      return yield* writeError("Missing start of bracketed paste");
+    }
+    if (!validReply && !isControlOwner(sessionKey, viewerId)) {
       if (
         viewerId !== undefined &&
-        attachedViewer &&
-        attachedViewer.streams > 0 &&
-        !attachedViewer.supportsExplicitControl
+        legacy &&
+        (phase === "start" || (phase === undefined && !isLegacyTerminalFocusOrMotion(input.data)))
       ) {
         // Legacy clients (without a Take control UI) implicitly claim control on user-initiated write.
         yield* withThreadLock(
@@ -4323,13 +4342,6 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         return false;
       }
     }
-    const writeError = (cause: unknown) =>
-      new TerminalWriteError({
-        threadId: input.threadId,
-        terminalId,
-        terminalPid: process.pid,
-        cause,
-      });
     const writeData = (data: string, binary?: boolean) =>
       Effect.try({
         try: () => {
@@ -4338,12 +4350,6 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         },
         catch: writeError,
       });
-    if (
-      phase &&
-      (viewerId === undefined || input.binary || input.reply || (bracketed && input.plainWrite))
-    ) {
-      return yield* writeError("Invalid split terminal write");
-    }
     if (phase === "continue" || phase === "end" || phase === "abort") {
       const paste = activePastes.get(process);
       if (!paste || paste.owner !== viewerId || paste.bracketed !== bracketed) {
@@ -4381,9 +4387,6 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         if (session.process !== process || session.status !== "running") {
           return yield* new TerminalNotRunningError({ threadId: input.threadId, terminalId });
         }
-        if (!input.reply && !isControlOwner(sessionKey, viewerId)) {
-          return false;
-        }
         continue;
       }
       if (canWrite === undefined) break;
@@ -4393,12 +4396,17 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       }
       if (!activePastes.has(process)) break;
     }
+    if (session.process !== process || session.status !== "running") {
+      return yield* new TerminalProcessChangedError();
+    }
+    if (
+      validReply ? !acceptsQueryReply(sessionKey, viewerId) : !isControlOwner(sessionKey, viewerId)
+    ) {
+      return false;
+    }
     if (phase !== "start" || viewerId === undefined) {
       yield* writeData(input.data, input.binary);
       return true;
-    }
-    if (bracketed && !input.data.startsWith(TERMINAL_BRACKETED_PASTE_START)) {
-      return yield* writeError("Missing start of bracketed paste");
     }
 
     const paste = {
@@ -4461,7 +4469,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       return;
     }
     // A caller that is not attached cannot override an owned session or attached viewers.
-    if (terminalControlOwners.has(sessionKey) || sharedViewerGrid(sessionKey)) return;
+    if (terminalControlOwners.has(sessionKey)) return;
     const session = yield* getSession(input.threadId, input.terminalId);
     if (Option.isNone(session)) {
       return;

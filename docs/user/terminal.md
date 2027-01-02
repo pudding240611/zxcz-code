@@ -2,6 +2,8 @@
 
 zxcz Code includes integrated terminals running on the environment's host machine, with persistent scrollback across reconnects.
 
+When you open a terminal that another device controls, the web and desktop drawer shows a read-only mirror. Choose **Take control** to send input and fit the terminal to your window. When the controller disconnects, control passes to the next attached viewer. Older clients request control by sending input.
+
 ## Choose a shell
 
 Set `ZXCZ_TERMINAL_SHELL` (legacy `T3CODE_TERMINAL_SHELL` still works as a fallback when unset or blank) in the zxcz Code server's environment to an executable name or full path (no quotes or arguments) to override the platform default shell for new terminals. This does not affect agent commands or project setup/settle scripts.
