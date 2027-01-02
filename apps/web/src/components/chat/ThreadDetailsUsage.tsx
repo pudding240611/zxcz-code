@@ -34,6 +34,7 @@ import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { LocalUsageEstimate } from "../usage/LocalUsageEstimate";
 import { ProviderReportedCheck } from "../usage/ProviderReportedCheck";
+import { UsageVerificationActions } from "../usage/UsageVerificationActions";
 import { formatContextWindowCompactionMessage } from "./compaction.logic";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import {
@@ -152,14 +153,19 @@ function InstanceRows({
   const notice = limitsNotice(limits, m);
   if (notice) {
     return (
-      <UsageRow
-        label={gt("Limits", { $context: "usage limits row label" })}
-        fill={null}
-        tone={null}
-        value={gt("Unavailable")}
-        tooltip={<span className="text-foreground">{notice}</span>}
-        opensUsage
-      />
+      <>
+        <UsageRow
+          label={gt("Limits", { $context: "usage limits row label" })}
+          fill={null}
+          tone={null}
+          value={gt("Unavailable")}
+          tooltip={<span className="text-foreground">{notice}</span>}
+          opensUsage
+        />
+        {limits.unavailable?.actionUrl ? (
+          <UsageVerificationActions url={limits.unavailable.actionUrl} showCopy={false} />
+        ) : null}
+      </>
     );
   }
   return limits.windows.map((window) => <LimitRow key={window.id} window={window} now={now} />);

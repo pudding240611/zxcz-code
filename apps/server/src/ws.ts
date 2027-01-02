@@ -1756,6 +1756,15 @@ export const layerWsRpc = (
       const processResourceMonitor = yield* ProcessResourceMonitor.ProcessResourceMonitor;
       const resourceTelemetry = yield* ResourceTelemetry.ResourceTelemetry;
       const relayClient = yield* RelayClient.RelayClient;
+      const withVisibleUsageActions = (providers: ReadonlyArray<ServerProvider>) =>
+        currentSession.scopes.includes(AuthProvidersManageScope)
+          ? providers
+          : providers.map((provider) => {
+              const limits = provider.usageLimits;
+              if (!limits?.unavailable?.actionUrl) return provider;
+              const { actionUrl: _actionUrl, ...unavailable } = limits.unavailable;
+              return { ...provider, usageLimits: { ...limits, unavailable } };
+            });
       // Webhook URLs start agents; expose them only to operate-scoped sessions while keeping tasks readable.
       const withVisibleWebhookUrls = (result: ScheduledTaskListResult): ScheduledTaskListResult =>
         currentSession.scopes.includes(AuthOrchestrationOperateScope)
@@ -2023,7 +2032,7 @@ export const layerWsRpc = (
         readonly catalogDigests?: boolean;
       }) {
         const keybindingsConfig = yield* keybindings.loadConfigState;
-        const currentProviders = yield* providerRegistry.getProviders;
+        const currentProviders = withVisibleUsageActions(yield* providerRegistry.getProviders);
         const commandProviders = options.usageLimitsCommand
           ? withUsageLimitsCommands(currentProviders, yield* usageLimitSources.current)
           : currentProviders;
@@ -2928,6 +2937,7 @@ export const layerWsRpc = (
             if (input.omitProviders === true && (instanceId === undefined || cwd === undefined)) {
               return { providers: [] };
             }
+            providers = withVisibleUsageActions(providers);
             if (input.workspaceSnapshotsOnDemand !== true) return { providers };
             const commandProviders =
               input.usageLimitsCommand === true
@@ -4118,6 +4128,7 @@ export const layerWsRpc = (
                 (providers, sources) =>
                   usageLimitsCommand ? withUsageLimitsCommands(providers, sources) : providers,
               ).pipe(
+                Stream.map(withVisibleUsageActions),
                 // Stripped before the de-dupe below, so snapshot-only changes send nothing.
                 Stream.mapEffect((commandProviders) =>
                   workspaceSnapshotsOnDemand

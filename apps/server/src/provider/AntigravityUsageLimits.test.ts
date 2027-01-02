@@ -63,6 +63,19 @@ const USAGE_OUTPUT = JSON.stringify({
   },
 });
 
+const VERIFICATION_URL =
+  "https://accounts.google.com/v3/signin/continue?plt=fixture&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser";
+
+function verificationStderr(url: string) {
+  return `Error: Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.
+
+Alternatively, try signing in with another personal Google account.
+
+Please verify your account in your browser to continue:
+${url}
+`;
+}
+
 function fakeChild(pid: number, onKill: () => void = () => {}) {
   const stdin = new NodeStream.PassThrough();
   const stdout = new NodeStream.PassThrough();
@@ -118,6 +131,8 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
     readonly stdout?: string;
     readonly stderr?: string;
     readonly exitCode?: number;
+    readonly authStderr?: string;
+    readonly authExitCode?: number;
     readonly blocked?: boolean;
     readonly pid?: number;
   } = {},
@@ -139,6 +154,7 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
   }>();
   const stopped = yield* Deferred.make<void>();
   let launches = 0;
+  let usageStderr = options.stderr;
   const allowed = yield* Ref.make(true);
   const killedGroups: Array<{ readonly pid: number; readonly signal: NodeJS.Signals }> = [];
   let killedHandles = 0;
@@ -178,16 +194,19 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
     if (args[0] === "--version") {
       queueMicrotask(() => finishChild(child, 0, "agy 1.5.22\n"));
     } else if (args[0] === "login") {
-      queueMicrotask(() => finishChild(child, 0, "Logged in\n"));
+      queueMicrotask(() => {
+        const code = options.authExitCode ?? (options.authStderr === undefined ? 0 : 1);
+        finishChild(child, code, code === 0 ? "Logged in\n" : "", options.authStderr);
+      });
     } else {
       expect(args).toEqual(["usage", "--json"]);
       launches += 1;
       finishUsage = () => {
         finishChild(
           child,
-          options.exitCode ?? (options.stderr === undefined ? 0 : 1),
+          options.exitCode ?? (usageStderr === undefined ? 0 : 1),
           options.stdout ?? USAGE_OUTPUT,
-          options.stderr,
+          usageStderr,
         );
         Deferred.doneUnsafe(stopped, Effect.void);
       };
@@ -205,6 +224,10 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
     pid: mockPid,
     launches: Effect.sync(() => launches),
     allowed,
+    setUsageStderr: (stderr: string | undefined) =>
+      Effect.sync(() => {
+        usageStderr = stderr;
+      }),
     finishUsage: Effect.sync(() => finishUsage()),
     exitUsage: Effect.sync(() => exitUsage()),
     tokenPath,
@@ -238,6 +261,86 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
 });
 
 it.layer(NodeServices.layer)("Antigravity official usage limits", (it) => {
+  it.effect(
+    "publishes account verification over healthy cached windows and recovers on refresh",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeFixture();
+        const usage = yield* fixture.create;
+        yield* usage.refresh(false);
+        const healthy = (yield* usage.get)?.usageLimits;
+        expect(healthy?.windows).toHaveLength(3);
+
+        yield* fixture.setUsageStderr(verificationStderr(VERIFICATION_URL));
+        yield* usage.refreshOnDemand({ force: true });
+        const blocked = yield* usage.get;
+        expect(blocked?.usageLimits?.windows).toEqual([]);
+        expect(blocked?.usageLimits?.unavailable).toMatchObject({
+          diagnosticCode: "antigravity_account_verification_required",
+          actionUrl: VERIFICATION_URL,
+        });
+        expect(blocked?.usageLimits?.unavailable?.message).not.toContain(VERIFICATION_URL);
+        expect(blocked?.quotaDiagnostics?.lastSuccessAt).toBe(healthy?.checkedAt);
+
+        yield* fixture.setUsageStderr("HTTP 503 Service Unavailable");
+        yield* usage.refreshOnDemand({ force: true });
+        expect((yield* usage.get)?.usageLimits).toEqual(blocked?.usageLimits);
+
+        yield* fixture.setUsageStderr(undefined);
+        yield* TestClock.adjust("30 seconds");
+        yield* usage.refresh(false);
+        const recovered = (yield* usage.get)?.usageLimits;
+        expect(recovered?.unavailable).toBeUndefined();
+        expect(recovered?.windows).toEqual(healthy?.windows);
+      }),
+  );
+
+  it.effect("accepts a successful auth precheck even with verification text on stderr", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({
+        authExitCode: 0,
+        authStderr: verificationStderr(VERIFICATION_URL),
+      });
+      const usage = yield* fixture.create;
+      yield* usage.refresh(false);
+      expect((yield* usage.get)?.usageLimits?.windows).toHaveLength(3);
+    }),
+  );
+
+  it.effect("passes through verification from the auth precheck without running usage", () =>
+    Effect.gen(function* () {
+      const actionUrl = "https://myaccount.google.com/verify?state=fixture";
+      const fixture = yield* makeFixture({ authStderr: verificationStderr(actionUrl) });
+      const usage = yield* fixture.create;
+      yield* usage.refresh(false);
+      expect((yield* usage.get)?.usageLimits?.unavailable).toMatchObject({
+        diagnosticCode: "antigravity_account_verification_required",
+        actionUrl,
+      });
+      expect(yield* fixture.launches).toBe(0);
+    }),
+  );
+
+  it.effect.each([
+    "javascript:alert(1)",
+    "http://accounts.google.com/verify",
+    "https://accounts.google.com.evil.example/verify",
+    "https://accounts.google.com:8443/verify",
+    "https://someone:secret@accounts.google.com/verify",
+    "https://accounts.google.com/verify this",
+    "https://[",
+    `https://accounts.google.com/verify?state=${"x".repeat(16_384)}`,
+  ])("omits an unsafe verification link (case %#)", (url) =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({ stderr: verificationStderr(url) });
+      const usage = yield* fixture.create;
+      yield* usage.refresh(false);
+      const unavailable = (yield* usage.get)?.usageLimits?.unavailable;
+      expect(unavailable?.diagnosticCode).toBe("antigravity_account_verification_required");
+      expect(unavailable?.actionUrl).toBeUndefined();
+    }),
+  );
+
   it.effect("uses a private home and publishes official vendor buckets with check time", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

@@ -15,6 +15,7 @@ import {
   ProviderRoutingPriority,
 } from "./providerInstance.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
+import { SignInUrl } from "./providerSetup.ts";
 
 export const QuotaDiagnostics = Schema.Struct({
   lastSuccessAt: Schema.optionalKey(IsoDateTime),
@@ -27,6 +28,7 @@ const UsageLimitDiagnosticCode = Schema.Literals([
   "antigravity_cli_unsupported",
   "antigravity_sign_in_required",
   "antigravity_oauth_required",
+  "antigravity_account_verification_required",
   "antigravity_usage_failed",
 ]);
 
@@ -85,6 +87,7 @@ export const ServerProviderUsageLimits = Schema.Struct({
       reason: Schema.Literals(["unsupported", "probeFailed"]),
       message: Schema.optional(TrimmedNonEmptyString),
       diagnosticCode: ForwardCompatibleOptional(UsageLimitDiagnosticCode),
+      actionUrl: Schema.optionalKey(SignInUrl),
     }),
   ),
 });

@@ -18,6 +18,7 @@ import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
 import { LocalUsageEstimate } from "../usage/LocalUsageEstimate";
 import { ProviderReportedCheck } from "../usage/ProviderReportedCheck";
 import { LimitWindows, ResetCredits } from "../usage/UsageLimits";
+import { UsageVerificationActions } from "../usage/UsageVerificationActions";
 import { ComposerBanner } from "./ComposerBanner";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 
@@ -178,6 +179,12 @@ function UsageLimitsBannerBody({
               )}
               {account.driver === "antigravity" && !notice ? (
                 <ProviderReportedCheck checkedAt={account.limits.checkedAt} />
+              ) : null}
+              {account.limits.unavailable?.actionUrl ? (
+                <UsageVerificationActions
+                  url={account.limits.unavailable.actionUrl}
+                  showCopy={false}
+                />
               ) : null}
               {externalUsage ? (
                 <Button

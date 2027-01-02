@@ -32,7 +32,7 @@ import {
   usesChatGptSharing,
   resolveNewThreadModelSelection,
 } from "./usageLimits.ts";
-import { collectLimitNotices } from "./usageLimitsCopy.ts";
+import { collectLimitNoticeRows, collectLimitNotices } from "./usageLimitsCopy.ts";
 
 const now = Date.parse("2026-09-03T12:00:00.000Z");
 
@@ -2150,6 +2150,41 @@ describe("external usage settings", () => {
       [EnvironmentId.make("c"), host],
     ]);
     expect(collectLimitNotices(presentations)).toEqual(["Host · codex: Could not read limits."]);
+  });
+
+  it("keeps verification actions tied to provider instances with the same display name", () => {
+    const providers = ["work", "personal"].map((id) =>
+      provider({
+        driver: ProviderDriverKind.make("antigravity"),
+        instanceId: ProviderInstanceId.make(id),
+        displayName: "Antigravity",
+        quotaMode: "provider_reported",
+        usageLimits: {
+          checkedAt: "2026-09-03T11:00:00.000Z",
+          windows: [],
+          unavailable: {
+            reason: "probeFailed",
+            diagnosticCode: "antigravity_account_verification_required",
+            actionUrl: `https://accounts.google.com/verify?state=${id}`,
+          },
+        },
+      }),
+    );
+    const presentations = new Map([
+      [
+        EnvironmentId.make("host"),
+        { entry: { target: { label: "Host" } }, serverConfig: { providers } },
+      ],
+    ]);
+    const rows = collectLimitNoticeRows(presentations);
+    expect(rows).toMatchObject(
+      ["work", "personal"].map((id) => ({
+        message: `Antigravity [${id}]: Google requires account verification for Antigravity. Verify your account in your browser, then refresh limits.`,
+        actionUrl: `https://accounts.google.com/verify?state=${id}`,
+      })),
+    );
+    expect(new Set(rows.map(({ key }) => key)).size).toBe(2);
+    expect(collectLimitNotices(presentations)).toEqual(rows.map(({ message }) => message));
   });
 
   it("names the providers a hub lists when it has no account zxcz Code reads", () => {

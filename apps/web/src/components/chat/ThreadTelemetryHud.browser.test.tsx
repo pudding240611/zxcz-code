@@ -1,7 +1,7 @@
 import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import type { TurnTelemetrySnapshot } from "@t3tools/client-runtime/turn-telemetry";
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
@@ -84,6 +84,36 @@ const sampleTelemetry: TurnTelemetrySnapshot = {
 it("returns nothing when telemetry, context window, and quotas are absent", async () => {
   await using screen = await render(<ThreadTelemetryHud />);
   expect(screen.container.querySelector("[data-thread-telemetry-hud]")).toBeNull();
+});
+
+it("opens the verification link for the thread's Antigravity account", async () => {
+  const actionUrl = "https://accounts.google.com/verify?state=thread";
+  const instanceId = ProviderInstanceId.make("antigravity");
+  const provider: ServerProvider = {
+    ...sampleProvider,
+    instanceId,
+    driver: ProviderDriverKind.make("antigravity"),
+    quotaMode: "provider_reported",
+    usageLimits: {
+      checkedAt: sampleProvider.checkedAt,
+      windows: [],
+      unavailable: {
+        reason: "probeFailed",
+        diagnosticCode: "antigravity_account_verification_required",
+        actionUrl,
+      },
+    },
+  };
+  await using screen = await render(
+    <ThreadTelemetryHud
+      providerInstanceId={instanceId}
+      providers={[sampleProvider, provider]}
+      showContext={false}
+    />,
+  );
+  using open = vi.spyOn(window, "open").mockReturnValue(null);
+  await screen.getByRole("button", { name: "Verify account" }).click();
+  expect(open).toHaveBeenCalledWith(actionUrl, "_blank", "noopener,noreferrer");
 });
 
 it("renders metric tiles, segmented context bar, and quota mini-cards", async () => {

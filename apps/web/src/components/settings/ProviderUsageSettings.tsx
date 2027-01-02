@@ -37,6 +37,7 @@ import { toastManager } from "../ui/toast";
 import { LocalUsageEstimate } from "../usage/LocalUsageEstimate";
 import { ProviderReportedCheck } from "../usage/ProviderReportedCheck";
 import { LimitWindows } from "../usage/UsageLimits";
+import { UsageVerificationActions } from "../usage/UsageVerificationActions";
 import { ProviderQuotaSourceSettings } from "./ProviderQuotaSourceSettings";
 import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
 
@@ -316,7 +317,12 @@ function AntigravityReportedQuota({
     <div className="flex flex-col gap-2 rounded-lg border p-3">
       <p className="text-xs font-medium">{providerReportedQuotaTitle("Antigravity", m)}</p>
       {notice ? (
-        <p className="text-xs text-muted-foreground">{notice}</p>
+        <div>
+          <p className="text-xs text-muted-foreground">{notice}</p>
+          {limits.unavailable?.actionUrl ? (
+            <UsageVerificationActions url={limits.unavailable.actionUrl} />
+          ) : null}
+        </div>
       ) : (
         <>
           <ProviderReportedCheck checkedAt={limits.checkedAt} />

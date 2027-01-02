@@ -6,7 +6,7 @@ import {
   UsageLimitSourceId,
 } from "@t3tools/contracts";
 import { CHATGPT_USAGE_URL } from "@t3tools/shared/usageLimits";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
@@ -66,6 +66,50 @@ describe("UsageLimitsPooled ChatGPT usage card", () => {
       .element(screen.getByText("View usage in ChatGPT with your connected account."))
       .toBeVisible();
   });
+});
+
+it("shows verification actions only for accounts with a verification link", async () => {
+  const actionUrl = "https://accounts.google.com/verify?state=fixture";
+  const providers = ["work", "personal"].map((id) => ({
+    ...managedChatGpt(id, "Antigravity"),
+    driver: ProviderDriverKind.make("antigravity"),
+    quotaMode: "provider_reported" as const,
+    usageLimits: {
+      checkedAt,
+      windows: [],
+      unavailable: {
+        reason: "probeFailed" as const,
+        diagnosticCode: "antigravity_account_verification_required" as const,
+        ...(id === "work" ? { actionUrl } : {}),
+      },
+    },
+  }));
+  const presentations = new Map([
+    [
+      EnvironmentId.make("desk"),
+      { entry: { target: { label: "Desk" } }, serverConfig: { providers } },
+    ],
+  ]);
+  await using screen = await render(
+    <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
+  );
+  const notice = screen.getByRole("alert").getByText(/Antigravity \[work\]: Google requires/);
+  await expect.element(notice).toBeVisible();
+  const verify = notice.getByRole("button", { name: "Verify account" });
+  const copy = notice.getByRole("button", { name: "Copy link" });
+  await expect.element(verify).toBeVisible();
+  await expect.element(copy).toBeVisible();
+  const personal = screen.getByRole("alert").getByText(/Antigravity \[personal\]: Google requires/);
+  await expect.element(personal).toBeVisible();
+  await expect.element(personal.getByRole("button")).not.toBeInTheDocument();
+  await expect.element(screen.getByText(actionUrl, { exact: false })).not.toBeInTheDocument();
+
+  using open = vi.spyOn(window, "open").mockReturnValue(null);
+  using write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+  await verify.click();
+  expect(open).toHaveBeenCalledWith(actionUrl, "_blank", "noopener,noreferrer");
+  await copy.click();
+  expect(write).toHaveBeenCalledWith(actionUrl);
 });
 
 describe("UsageLimitsPooled next refill", () => {
