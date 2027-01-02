@@ -491,6 +491,21 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       expect(yield* selfUpdate.checkAutomaticUpdate).toBe("deferred");
       expect(order).not.toContain("accept");
       yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'busy'`;
+
+      // A live turn defers; one left running by a failed run or a deleted thread does not.
+      yield* sql`INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+        VALUES ('ended', 'thread', 1, 'replay', 'completed', '2026-01-01', '{}')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_run_attempts (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+        VALUES ('attempt', 'thread', 'ended', 1, 'node', 'replay', 'provider-thread', 'running', '{}')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_provider_turns (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, payload_json)
+        VALUES ('turn', 'thread', 'provider-thread', 'node', 'attempt', 1, 'running', '{}')`;
+      expect(yield* selfUpdate.checkAutomaticUpdate).toBe("deferred");
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'failed' WHERE run_id = 'ended'`;
+      yield* sql`INSERT INTO orchestration_v2_projection_provider_turns (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, payload_json)
+        VALUES ('orphan', 'deleted', 'deleted-provider-thread', 'node', 'purged', 1, 'running', '{}')`;
+      expect(yield* selfUpdate.checkAutomaticUpdate).toBe("deferred");
+      yield* sql`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
+        VALUES ('deleted', 'project', 'Deleted', 'replay', 'full-access', 'default', '2026-01-01', '2026-01-01', '2026-01-02', '{}')`;
       expect(yield* selfUpdate.checkAutomaticUpdate).toBe("accepted");
       expect(order.at(-1)).toBe("accept");
     }).pipe(Effect.provide(Layer.merge(ServerSettings.layerTest(), Sqlite.layerMemory))),
