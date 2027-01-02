@@ -219,6 +219,40 @@ describe("limitRecoveryCommand arming", () => {
     assert.isTrue(command(false, nowMs + HOUR_MS)?.autoResume);
   });
 
+  it("falls back to the thread's own reset when a snooze outlasts an early wake", () => {
+    const wakeAfterSnooze = (resetAgoMs: number, earlyWakeAgoMs: number, autoResume = true) => {
+      const limited = failedThread(4 * HOUR_MS, resetAgoMs);
+      const command = limitRecoveryCommand(
+        {
+          ...limited,
+          limitRecovery: {
+            runId: limited.latestRunId!,
+            resetAt: limited.usageLimitResetAt!,
+            wakeAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - earlyWakeAgoMs)),
+            source: "inherited",
+            autoResume: true,
+          },
+        },
+        autoResume,
+        nowMs,
+        false,
+        undefined,
+        resetAgoMs < 0 ? null : undefined,
+      );
+      return command?.type === "thread.metadata.update"
+        ? Date.parse(command.limitRecovery?.wakeAt ?? "") - (nowMs - resetAgoMs)
+        : null;
+    };
+    for (const resetAgoMs of [-HOUR_MS, 10 * 60_000]) {
+      const afterReset = wakeAfterSnooze(resetAgoMs, 2 * HOUR_MS);
+      assert.isNotNull(afterReset);
+      assert.isAtLeast(afterReset!, 0);
+      assert.isAtMost(afterReset!, 60_000);
+    }
+    assert.isNull(wakeAfterSnooze(HOUR_MS, 2 * HOUR_MS));
+    assert.isNull(wakeAfterSnooze(-HOUR_MS, 2 * HOUR_MS, false));
+  });
+
   it("does not arm distant resets or offline wakes outside the grace period", () => {
     assert.isNull(limitRecoveryCommand(failedThread(0, -6 * HOUR_MS - 1), true, nowMs));
     assert.isNull(limitRecoveryCommand(failedThread(HOUR_MS, 32 * 60_000), true, nowMs));

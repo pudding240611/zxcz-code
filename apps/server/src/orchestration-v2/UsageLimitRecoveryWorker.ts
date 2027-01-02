@@ -114,15 +114,24 @@ export function limitRecoveryCommand(
     };
   }
   const due = quotaScheduleDue(recovery, autoResume, lineage, nowMs);
+  const scheduledMs = Date.parse(recovery.wakeAt ?? recovery.resetAt);
+  const ownWakeMs = quotaWakeMs(thread.id, thread.latestRunId, resetMs, lineage.attemptCount + 1);
+  // A snooze can outlast an early wake; the thread's own reset still counts then.
+  const missedEarlyWake =
+    autoResume &&
+    scheduledMs < ownWakeMs &&
+    nowMs - scheduledMs > QUOTA_OFFLINE_GRACE_MS &&
+    nowMs - ownWakeMs <= QUOTA_OFFLINE_GRACE_MS;
   // Before the thread's own reset, a wake is only as good as the route it was armed for.
   if (
-    alternativeAtMs !== undefined &&
-    nowMs < resetMs &&
     recovery.source === "inherited" &&
     recovery.autoResume &&
-    (due
-      ? alternativeAtMs === null || alternativeAtMs > nowMs
-      : alternativeWakeMs < Date.parse(recovery.wakeAt ?? recovery.resetAt))
+    (missedEarlyWake ||
+      (alternativeAtMs !== undefined &&
+        nowMs < resetMs &&
+        (due
+          ? alternativeAtMs === null || alternativeAtMs > nowMs
+          : alternativeWakeMs < scheduledMs)))
   ) {
     return {
       type: "thread.metadata.update",

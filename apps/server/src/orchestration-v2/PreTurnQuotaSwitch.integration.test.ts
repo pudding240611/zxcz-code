@@ -1033,16 +1033,17 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
       }),
   );
 
-  describe("one limited agy account", () => {
-    const driver = ProviderDriverKind.make("antigravity");
+  describe("behind a limited turn", () => {
+    const agyDriver = ProviderDriverKind.make("antigravity");
     const agy = ProviderInstanceId.make("antigravity");
+    const otherAgy = ProviderInstanceId.make("antigravity_2");
     const opus = { instanceId: agy, model: "claude-opus-5-5" };
     const neon = { instanceId: agy, model: "gemini-4-neon" };
     const threadId = ThreadId.make("thread:one-account");
     const agyAt = (opusUsed: number, neonUsed: number): ReadonlyArray<ServerProvider> => {
       const base = makeProvider({
         id: "antigravity",
-        driver,
+        driver: agyDriver,
         model: opus.model,
         email: "agy@example.com",
         usedPercent: opusUsed,
@@ -1064,15 +1065,33 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
         },
       ];
     };
-    const setup = Effect.fn(function* (autoResumeLimitedThreads = true) {
+    const setup = Effect.fn(function* (
+      autoResumeLimitedThreads = true,
+      driver = agyDriver,
+      fallback?: typeof opus,
+    ) {
       yield* TestClock.setTime(NOW_MS);
       const providersRef = yield* Ref.make(agyAt(10, 10));
       const layer = makeHarness({
         providersRef,
-        adapters: [makeAdapter(agy, driver)],
+        adapters: [makeAdapter(agy, driver), makeAdapter(otherAgy, driver)],
         settings: {
           autoResumeLimitedThreads,
-          providerInstances: { [agy]: { driver, enabled: true } },
+          providerInstances: {
+            [agy]: { driver, enabled: true },
+            [otherAgy]: { driver, enabled: true },
+          },
+          ...(fallback === undefined
+            ? {}
+            : {
+                modelOrchestration: {
+                  enabled: true,
+                  autoAdaptEffort: true,
+                  primaryOrchestrator: opus,
+                  primaryOrchestratorFallbacks: [fallback],
+                  roleBindings: {},
+                },
+              }),
         },
       });
       return { providersRef, layer };
@@ -1242,7 +1261,44 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
       }),
     );
 
-    it.effect("moves an early wake back to the reset when its route is taken first", () =>
+    it.effect("keeps a message off the same Claude account while its usage is unknown", () =>
+      Effect.gen(function* () {
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+        const fable = { instanceId: agy, model: "claude-fable-5-2" };
+        const { providersRef, layer } = yield* setup(true, claudeDriver, fable);
+        const [{ usageLimits: _usageLimits, ...account }] = agyAt(0, 0) as [ServerProvider];
+        yield* Ref.set(providersRef, [
+          {
+            ...account,
+            driver: claudeDriver,
+            models: [opus.model, fable.model].map((slug) => ({
+              slug,
+              name: slug,
+              isCustom: false,
+              capabilities: null,
+            })),
+          },
+        ]);
+        yield* Effect.gen(function* () {
+          const quotaRouting = yield* QuotaRoutingService.QuotaRoutingService;
+          yield* start;
+          yield* send("second", "queue_after_active");
+          yield* quotaRouting.recordFailure({
+            instanceId: agy,
+            model: opus.model,
+            resetAt: RESET_ISO,
+          });
+          yield* endFirst("failed");
+          assert.equal((yield* readRuns)[1]!.status, "queued");
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
+    it.effect.each([
+      ["is taken first", 100, false],
+      ["is gone and the limited account looks free", 10, false],
+      ["is open and the limited account looks free", 10, true],
+    ] as const)("handles an early wake when its route %s", ([, usedPercent, otherOpen]) =>
       Effect.gen(function* () {
         const { providersRef, layer } = yield* setup();
         yield* Effect.gen(function* () {
@@ -1264,6 +1320,12 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
             },
           });
           yield* TestClock.adjust("2 minutes");
+          const [account] = agyAt(usedPercent, usedPercent);
+          const auth = { status: "authenticated" as const, email: "other@example.com" };
+          yield* Ref.set(providersRef, [
+            account!,
+            ...(otherOpen ? [{ ...account!, instanceId: otherAgy, auth }] : []),
+          ]);
           yield* orchestrator.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make("resume:early"),
@@ -1277,7 +1339,11 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
             createdBy: "agent",
             creationSource: "server",
           });
-          assert.lengthOf(yield* readRuns, 1);
+          assert.deepEqual(
+            (yield* readRuns).slice(1).map((run) => run.providerInstanceId),
+            otherOpen ? [otherAgy] : [],
+          );
+          if (otherOpen) return;
           const { limitRecovery } = yield* projections.getThread(threadId);
           assert.isTrue(limitRecovery?.autoResume);
           assert.isAtLeast(Date.parse(limitRecovery?.wakeAt ?? ""), Date.parse(RESET_ISO));
