@@ -4,7 +4,7 @@ import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullReq
 import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@t3tools/provider-core/server/handoffBudget";
+import { prepareHandoffCommandItem } from "@t3tools/provider-core/server/handoffBudget";
 import { makeThreadFind } from "./ThreadFind.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import type {
@@ -348,17 +348,12 @@ const limitCommandInput = (text: string) =>
 function compactHandoffItem(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
     case "command_execution": {
-      // Keep one extra unit so limitCommandOutput still detects truncation.
-      const keep = HANDOFF_COMMAND_OUTPUT_CHARS + 1;
-      const { input, output, title } = item;
+      const command = prepareHandoffCommandItem(item);
       return {
-        ...item,
-        input: limitCommandInput(input),
-        // Some agents title a command with its whole text.
-        title: title === null ? null : limitCommandInput(title),
-        ...(output !== undefined && output.length > keep
-          ? { output: copyText(output.slice(-keep)) }
-          : {}),
+        ...command,
+        input: copyText(command.input),
+        title: item.title === null ? null : limitCommandInput(item.title),
+        ...(command.output === undefined ? {} : { output: copyText(command.output) }),
       };
     }
     case "file_change": {

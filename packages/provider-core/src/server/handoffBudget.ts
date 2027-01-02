@@ -138,7 +138,6 @@ export function handoffBudget(input: {
   );
 }
 
-export const HANDOFF_COMMAND_OUTPUT_CHARS = 2_000;
 const REFERENCE_COMMAND_INLINE_CHARS = 400;
 const REFERENCE_COMMAND_INLINE_LINES = 8;
 const REFERENCE_FENCE_INLINE_CHARS = 700;
@@ -149,14 +148,6 @@ const REFERENCE_DUPLICATE_BLOCK_MIN_CHARS = 240;
 const REFERENCE_DUPLICATE_BLOCK_MIN_LINES = 6;
 const REFERENCE_COMMAND_INPUT_MAX_CHARS = 240;
 const REFERENCE_ERROR_TAIL_CHARS = 260;
-
-// Keep handed-off command evidence small so it cannot crowd out conversation; verdicts are at the tail.
-export function limitCommandOutput(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
-  if (item.type !== "command_execution" || item.output === undefined) return item;
-  if (item.output.length <= HANDOFF_COMMAND_OUTPUT_CHARS) return item;
-  const tail = item.output.slice(-HANDOFF_COMMAND_OUTPUT_CHARS).replace(/^[\uDC00-\uDFFF]/u, "");
-  return { ...item, output: `[truncated]\n${tail}` };
-}
 
 const ERROR_LINE_PATTERN =
   /\b(?:error|failed|failure|exception|traceback|assertionerror|typeerror|referenceerror|syntaxerror|fatal|panic|ts\d{4}|err_[a-z0-9_]+|exit\s+code\s+[1-9]\d*|enoent|eacces|econnrefused)\b|^\s*(?:FAIL|ERROR|✖|×)\b/iu;
@@ -186,17 +177,17 @@ const BRANCH_STOP_WORDS = new Set([
 ]);
 
 const CREDENTIAL_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s"',;)}\]]+/giu, "$1[REDACTED]"],
+  [/\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)(?!\[REDACTED\])[^\s"',;)}\]]+/giu, "$1[REDACTED]"],
   [
     /\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/gu,
     "[REDACTED]",
   ],
   [
-    /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|token)\s*[:=]\s*['"]?)([^\s'",;)}\]]{6,})/giu,
+    /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|token)['"]?\s*[:=]\s*['"]?)(?!\[REDACTED\])[^\s'",;)}\]]{6,}/giu,
     "$1[REDACTED]",
   ],
   [
-    /([?&](?:token|access_token|api_key|apikey|key|secret|password|sig|signature|auth)=)([^&#\s"']+)/giu,
+    /([?&](?:token|access_token|api_key|apikey|key|secret|password|sig|signature|auth)=)(?!\[REDACTED\])[^&#\s"']+/giu,
     "$1[REDACTED]",
   ],
 ];
@@ -222,7 +213,7 @@ const isAuthorityStopChar = (code: number): boolean =>
   code === 60 ||
   code === 62;
 
-/** Linear-time URL `scheme://user:pass@host` scrubber (no regex backtracking on long tokens). */
+/** Scans each URL authority once, including HTTP URLs that use a token as the username. */
 function scrubUrlCredentials(text: string): string {
   if (!text.includes("://")) return text;
   let out = "";
@@ -238,20 +229,18 @@ function scrubUrlCredentials(text: string): string {
     }
     const authorityStart = sep + 3;
     if (schemeStart < sep && isAsciiLetter(text.charCodeAt(schemeStart))) {
+      const isHttp = /^https?$/iu.test(text.slice(schemeStart, sep));
       let i = authorityStart;
       let colonPos = -1;
       let atPos = -1;
       while (i < text.length) {
         const code = text.charCodeAt(i);
-        if (code === 64) {
-          atPos = i;
-          break;
-        }
-        if (isAuthorityStopChar(code)) break;
+        if (isAuthorityStopChar(code) || (isHttp && code === 92)) break;
+        if (code === 64) atPos = i;
         if (code === 58 && colonPos === -1) colonPos = i;
         i += 1;
       }
-      if (atPos !== -1 && colonPos > authorityStart && colonPos + 1 < atPos) {
+      if (atPos > authorityStart && (isHttp || (colonPos >= authorityStart && colonPos < atPos))) {
         out += text.slice(copied, authorityStart);
         out += "[REDACTED]";
         copied = atPos;
@@ -511,9 +500,11 @@ function normalizeBlockKey(body: string): string {
   return body.trim().replace(/\r\n/gu, "\n");
 }
 
-function compactCommandForReferenceFirst(
+const COMMAND_COMPACTED = Symbol("handoffCommandCompacted");
+
+export function prepareHandoffCommandItem(
   item: Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }>,
-): { readonly text: string; readonly compacted: boolean } {
+) {
   // Sanitize thinking blocks and credentials BEFORE any extraction or tail truncation.
   const sanitizedInput = sanitizeHandoffText(item.input);
   const sanitizedOutput = sanitizeHandoffText(item.output ?? "");
@@ -523,12 +514,10 @@ function compactCommandForReferenceFirst(
     lines <= REFERENCE_COMMAND_INLINE_LINES
   ) {
     return {
-      text: [
-        `Command: ${sanitizedInput}`,
-        `Exit code: ${item.exitCode ?? "unknown"}`,
-        sanitizedOutput,
-      ].join("\n"),
-      compacted: false,
+      ...item,
+      input: safeSliceHead(sanitizedInput, REFERENCE_COMMAND_INPUT_MAX_CHARS),
+      ...(item.output === undefined ? {} : { output: sanitizedOutput }),
+      [COMMAND_COMPACTED]: sanitizedInput.length > REFERENCE_COMMAND_INPUT_MAX_CHARS,
     };
   }
   const failed =
@@ -547,15 +536,21 @@ function compactCommandForReferenceFirst(
         )
       : "";
   const parts = [
-    `Command: ${safeSliceHead(sanitizedInput.replace(/\s+/gu, " ").trim(), REFERENCE_COMMAND_INPUT_MAX_CHARS)}`,
-    `Exit code: ${item.exitCode ?? "unknown"}`,
     `[Output omitted: ${sanitizedOutput.length} chars, ${lines} lines; recover via ${formatRecoveryPointer(item.threadId, item.id)}]`,
     ...(errors.length > 0 ? [`Errors: ${errors.join(" | ")}`] : []),
     ...(compactTail.length > 0 ? [`Tail: ${compactTail}`] : []),
     ...(files.length > 0 ? [`Files: ${files.join(", ")}`] : []),
     ...(refs.length > 0 ? [`Refs: ${refs.join(", ")}`] : []),
   ];
-  return { text: sanitizeHandoffText(parts.join("\n")), compacted: true };
+  return {
+    ...item,
+    input: safeSliceHead(
+      sanitizedInput.replace(/\s+/gu, " ").trim(),
+      REFERENCE_COMMAND_INPUT_MAX_CHARS,
+    ),
+    output: sanitizeHandoffText(parts.join("\n")),
+    [COMMAND_COMPACTED]: true,
+  };
 }
 
 function compactUnfencedDiffs(
@@ -786,20 +781,11 @@ export function prepareReferenceFirstHistory(
 
     let message: OrchestrationV2HistoricalMessage | null;
     if (item.type === "command_execution") {
-      const compact = compactCommandForReferenceFirst(item);
-      if (compact.compacted) compactedCount += 1;
-      message = {
-        role: "assistant",
-        text: compact.text,
-        threadId: item.threadId,
-        runId: item.runId,
-        itemId: item.id,
-        providerThreadId: item.providerThreadId,
-        status: item.status,
-        kind: item.type,
-      };
+      const command = COMMAND_COMPACTED in item ? item : prepareHandoffCommandItem(item);
+      if (command[COMMAND_COMPACTED] === true) compactedCount += 1;
+      message = historicalMessage(command);
     } else {
-      message = historicalMessage(limitCommandOutput(item));
+      message = historicalMessage(item);
       if (
         message !== null &&
         (item.type === "assistant_message" ||
@@ -954,11 +940,16 @@ export function selectHistory(input: {
   readonly coverage: string;
   readonly omittedItems?: number;
   readonly omittedItemIds?: ReadonlyArray<string>;
+  readonly itemThreads?: ReadonlyMap<string, string>;
   readonly budget: number;
 }) {
   const messages = input.messages;
   const selected = new Set<number>();
   const priorOmittedIds = input.omittedItemIds ?? [];
+  const itemLabel = (id: string) => {
+    const thread = input.itemThreads?.get(id);
+    return thread === undefined ? id : `${id} (thread ${thread})`;
+  };
   const omittedList = (ids: ReadonlyArray<string>, total: number) =>
     ids.length === 0
       ? ""
@@ -966,8 +957,13 @@ export function selectHistory(input: {
   const maxOmitted = (input.omittedItems ?? 0) + messages.length;
   // Reserve room for the widest IDs so the final list cannot exceed it; cap it at an eighth of the budget.
   const widestIds = [...priorOmittedIds, ...messages.map((message) => message.itemId)]
-    .toSorted((a, b) => b.length - a.length)
-    .slice(0, MAX_LISTED_OMITTED_ITEMS);
+    .map((id) => {
+      const label = itemLabel(id);
+      return { label, bytes: jsonByteLength(label) };
+    })
+    .toSorted((a, b) => b.bytes - a.bytes)
+    .slice(0, MAX_LISTED_OMITTED_ITEMS)
+    .map(({ label }) => label);
   while (
     widestIds.length > 0 &&
     jsonByteLength(omittedList(widestIds, maxOmitted)) > input.budget / 8
@@ -1013,7 +1009,11 @@ export function selectHistory(input: {
   return {
     messages: messages.filter((_, index) => selected.has(index)),
     omittedItemIds,
-    context: contextFor(selected.size, omittedItems, [...priorOmittedIds, ...omittedItemIds]),
+    context: contextFor(
+      selected.size,
+      omittedItems,
+      [...priorOmittedIds, ...omittedItemIds].slice(-MAX_LISTED_OMITTED_ITEMS).map(itemLabel),
+    ),
     omittedItems,
   };
 }
@@ -1023,15 +1023,17 @@ export function handoffCoverage(input: {
   readonly coveredRunOrdinals: OrchestrationV2ContextHandoff["coveredRunOrdinals"];
   readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
 }): string {
+  const multipleSources = input.items.some((item) => item.threadId !== input.threadId);
+  const source = multipleSources ? "<item's source threadId>" : input.threadId;
   return [
     `Provider context handoff. Thread: ${input.threadId}. Covered app runs: ${input.coveredRunOrdinals.from}-${input.coveredRunOrdinals.to}.`,
     `Source item range: ${input.items.at(0)?.id ?? "none"} through ${input.items.at(-1)?.id ?? "none"}.`,
-    `Recover an omitted item only when the request needs it, with thread_read({threadId:"${input.threadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Items included below need no read. Run/item IDs identify historical activity; no foreign tool calls are replayed.`,
+    `Recover an omitted item only when the request needs it, with thread_read({threadId:"${source}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Items included below need no read. Run/item IDs identify historical activity; no foreign tool calls are replayed.`,
   ].join("\n");
 }
 
 const THINKING_BLOCK_PATTERN =
-  /<(?:thinking|thought|antthinking|redacted_thinking)\b[^>]*>[\s\S]*?(?:<\/(?:thinking|thought|antthinking|redacted_thinking)>|$)/giu;
+  /<(\/?)(thinking|thought|antthinking|redacted_thinking)(?=[\s/>]|$)/giu;
 const CONSTRAINT_LINE_PATTERN =
   /\b(?:must|never|do\s+not|don't|only|avoid|keep|without|strictly|forbidden|no\s+longer)\b|(?:必须|严禁|不要|禁止|仅允许|不得|避免)/iu;
 const DECISION_LINE_PATTERN =
@@ -1048,11 +1050,35 @@ const ORPHAN_TOOL_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"]>([
 const INCOMPLETE_ITEM_STATUSES = new Set<OrchestrationV2TurnItem["status"]>(["pending", "running"]);
 
 function stripCrossAccountReasoningMetadata(text: string): string {
-  if (!THINKING_BLOCK_PATTERN.test(text)) return text;
-  THINKING_BLOCK_PATTERN.lastIndex = 0;
-  return text
-    .replace(THINKING_BLOCK_PATTERN, "")
-    .replace(/\n{3,}/g, "\n\n")
+  const tags = new RegExp(THINKING_BLOCK_PATTERN);
+  const open: Array<string> = [];
+  const kept: Array<string> = [];
+  let copied = 0;
+  let removed = false;
+  for (let match = tags.exec(text); match !== null; match = tags.exec(text)) {
+    const name = match[2]!.toLowerCase();
+    const closing = match[1] === "/";
+    if (closing && open.at(-1) !== name) continue;
+    const end = text.indexOf(">", tags.lastIndex);
+    if (open.length === 0) {
+      kept.push(text.slice(copied, match.index));
+      removed = true;
+    }
+    if (end === -1)
+      return kept
+        .join("")
+        .replace(/\n{3,}/gu, "\n\n")
+        .trim();
+    if (closing) open.pop();
+    else if (text[end - 1] !== "/") open.push(name);
+    tags.lastIndex = end + 1;
+    copied = tags.lastIndex;
+  }
+  if (!removed) return text;
+  if (open.length === 0) kept.push(text.slice(copied));
+  return kept
+    .join("")
+    .replace(/\n{3,}/gu, "\n\n")
     .trim();
 }
 

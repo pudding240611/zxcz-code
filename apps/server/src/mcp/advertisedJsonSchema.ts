@@ -13,6 +13,7 @@ const SCHEMA_MAP_KEYS = new Set([
   "patternProperties",
   "$defs",
   "definitions",
+  "dependencies",
   "dependentSchemas",
 ]);
 
@@ -174,15 +175,18 @@ const compact = (schema: Json, optional: boolean): Json => {
     if (key === "additionalProperties" && value === true) continue;
     if (SAFE_INTEGER_BOUNDS[key] === value) continue;
     if (isNonStringEnum(key, value)) continue;
-    result[key] =
-      key === "properties" && Predicate.isObject(value)
-        ? Object.fromEntries(
-            Object.entries(value).map(([name, property]) => [
-              name,
-              compact(property, !required.has(name)),
-            ]),
-          )
-        : compact(value, false);
+    if (LITERAL_SCHEMA_KEYS.has(key)) {
+      result[key] = value;
+    } else if (key === "properties" && Predicate.isObject(value)) {
+      result[key] = Object.fromEntries(
+        Object.entries(value).map(([name, property]) => [
+          name,
+          compact(property, !required.has(name)),
+        ]),
+      );
+    } else {
+      result[key] = compact(value, false);
+    }
   }
   if (Array.isArray(result.anyOf)) {
     const branches = result.anyOf

@@ -391,7 +391,9 @@ describe("structured cross-account handoff", () => {
         text: [
           "Fix the proxy retry handler.",
           "<thinking>",
-          "We must never leak sk-multiline-secret-1234567890abcdef here.",
+          "We must never leak the first private note.",
+          "<thought>Nested private note.</thought>",
+          "We must never leak the last private note.",
           "</thinking>",
           "Must keep backward compatibility.",
         ].join("\n"),
@@ -407,7 +409,7 @@ describe("structured cross-account handoff", () => {
           class: "provider_error",
           code: "provider_error",
           message:
-            "Proxy failed via https://proxyuser:proxypass@proxy.internal:8080 with token sk-err-secret-1234567890abcdef",
+            'Proxy failed via https://proxyuser:proxypass@proxy.internal:8080 with token sk-err-secret-1234567890abcdef, {"password": "local-fixture-secret"}; https://fixture-userinfo@git.internal/repo',
           retryable: false,
         },
       },
@@ -449,12 +451,14 @@ describe("structured cross-account handoff", () => {
     const joined = compacted.messages.map((m) => m.text).join("\n");
     // 1. Multiline thinking with "must" never leaks into Constraints or history.
     expect(checkpoint).toContain("Must keep backward compatibility.");
-    expect(checkpoint).not.toContain("sk-multiline-secret-1234567890abcdef");
-    expect(joined).not.toContain("sk-multiline-secret-1234567890abcdef");
+    expect(checkpoint).not.toContain("private note");
+    expect(joined).not.toContain("private note");
 
     // 2. Error failure.message credentials are redacted.
     expect(joined).not.toContain("proxypass");
     expect(joined).not.toContain("sk-err-secret-1234567890abcdef");
+    expect(joined).not.toContain("local-fixture-secret");
+    expect(joined).not.toContain("fixture-userinfo");
     expect(joined).toContain("https://[REDACTED]@proxy.internal:8080");
 
     // 3. Diagnostic line past 2,000 chars selected into checkpoint is redacted.

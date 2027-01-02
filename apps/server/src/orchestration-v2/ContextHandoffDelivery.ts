@@ -111,6 +111,25 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     if (pending.length === 0 || (input.deferInline && input.inject === undefined))
       return NOTHING_INLINE;
     const budget = typeof input.budget === "number" ? input.budget : yield* input.budget;
+    const sourceThreadIds = new Set<string>();
+    const itemThreads = new Map<string, string>();
+    for (const handoff of pending) {
+      const history = handoff.history;
+      const sourceThreadId =
+        /^Provider context handoff\. Thread: (.+?)\. Covered app runs: /u.exec(
+          history?.coverage ?? "",
+        )?.[1] ?? handoff.threadId;
+      sourceThreadIds.add(sourceThreadId);
+      for (const message of history?.messages ?? []) {
+        sourceThreadIds.add(message.threadId);
+        itemThreads.set(message.itemId, message.threadId);
+      }
+      for (const id of history?.omittedItemIds ?? []) {
+        const threadId = history?.omittedItemThreads?.[id] ?? itemThreads.get(id) ?? sourceThreadId;
+        sourceThreadIds.add(threadId);
+        itemThreads.set(id, threadId);
+      }
+    }
     let coverage = pending
       .map(
         (handoff) =>
@@ -123,19 +142,11 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     const coverageCap = Math.min(4_000, budget / 2);
     if (measureHistoryCost([], coverage) > coverageCap) {
       const strategies = Array.from(new Set(pending.map((handoff) => handoff.strategy)));
-      const sourceThreadIds = Array.from(
-        new Set([
-          ...pending.flatMap((handoff) =>
-            (handoff.history?.messages ?? []).map((message) => message.threadId),
-          ),
-          ...pending.map((handoff) => handoff.threadId),
-        ]),
-      );
-      const defaultThreadId = input.providerThread.appThreadId ?? pending[0]!.threadId;
+      const sources = [...sourceThreadIds];
       const recoveryHint =
-        sourceThreadIds.length > 1
-          ? `Source threads: ${sourceThreadIds.slice(0, 6).join(", ")}. Recover an omitted item only when the request needs it, using that item's source threadId with thread_read({threadId:"<source threadId>",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null.`
-          : `Recover an omitted item only when the request needs it, with thread_read({threadId:"${sourceThreadIds[0] ?? defaultThreadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null.`;
+        sources.length > 1
+          ? `Source threads: ${sources.slice(0, 6).join(", ")}. Recover an omitted item only when the request needs it, using that item's source threadId with thread_read({threadId:"<source threadId>",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null.`
+          : `Recover an omitted item only when the request needs it, with thread_read({threadId:"${sources[0]}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null.`;
       const fallback = `Context handoff (${strategies.join(", ")}). ${pending.length} handoff records; detailed coverage references omitted. ${recoveryHint} Follow fork/handoff source references in activity. Items included below need no read.`;
       const checkpoint = latestStructuredCheckpoint(pending);
       const withCheckpoint = checkpoint ? `${fallback}\n\n${checkpoint}` : fallback;
@@ -173,6 +184,7 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
         pending.reduce((sum, handoff) => sum + (handoff.history?.omittedItems ?? 0), 0) +
         coalesced.supersededIds.length,
       omittedItemIds: priorOmittedIds,
+      ...(sourceThreadIds.size > 1 ? { itemThreads } : {}),
       budget,
     });
     const historyCost = measureHistoryCost(selected.messages, selected.context);

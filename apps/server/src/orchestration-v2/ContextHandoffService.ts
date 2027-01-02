@@ -557,17 +557,24 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         );
       const runStatuses = new Map(input.runs?.map((run) => [run.id, run.status]));
       const sanitizedItems = sanitizeItemsForCrossAccountHandoff(input.items);
+      const sourceThreadId = input.sourceThreadId ?? input.threadId;
       const baseCoverage = handoffCoverage({
         ...input,
         items: sanitizedItems,
-        threadId: input.sourceThreadId ?? input.threadId,
+        threadId: sourceThreadId,
       });
+      const itemThreads = new Map(
+        sanitizedItems
+          .filter((item) => item.threadId !== sourceThreadId)
+          .map((item) => [item.id, item.threadId]),
+      );
       const compacted = prepareReferenceFirstHistory(sanitizedItems, { runStatuses });
       const initialSelected = selectHistory({
         messages: compacted.messages,
         coverage: baseCoverage,
         omittedItems: compacted.supersededItemIds.length,
         omittedItemIds: compacted.supersededItemIds,
+        itemThreads,
         budget: historyBudget,
       });
       // Embed the 6-section structured checkpoint in coverage when history is truncated or
@@ -587,10 +594,17 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
             coverage,
             omittedItems: compacted.supersededItemIds.length,
             omittedItemIds: compacted.supersededItemIds,
+            itemThreads,
             budget: historyBudget,
           })
         : initialSelected;
       const allOmittedItemIds = [...compacted.supersededItemIds, ...selected.omittedItemIds];
+      const omittedItemThreads = Object.fromEntries(
+        allOmittedItemIds.flatMap((id) => {
+          const thread = itemThreads.get(id);
+          return thread === undefined ? [] : [[id, thread] as const];
+        }),
+      );
       return {
         id: handoffId,
         transferId: input.transferId,
@@ -608,6 +622,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           coverage,
           omittedItems: selected.omittedItems,
           omittedItemIds: allOmittedItemIds,
+          ...(Object.keys(omittedItemThreads).length === 0 ? {} : { omittedItemThreads }),
         },
         createdByProviderInstanceId: null,
         createdAt: input.createdAt,

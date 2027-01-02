@@ -85,6 +85,20 @@ it("keeps the minimum length of a nonempty array and the distinct prefix of a tu
   });
 });
 
+it("preserves literal data through the advertised schema compaction step", () => {
+  const literal = {
+    anyOf: [{ type: "object" }, { type: "string", contentMediaType: "application/json" }],
+    additionalProperties: true,
+    maximum: Number.MAX_SAFE_INTEGER,
+    required: ["z", "a", "z"],
+  };
+  const tool = Tool.dynamic("literal_data", {
+    parameters: { type: "object", properties: { value: { const: literal } } },
+  });
+
+  expect(advertisedJsonSchema(tool).properties).toEqual({ value: { const: literal } });
+});
+
 it("merges disjoint string tags only when the multi-value branches share their constraints", () => {
   const first = Schema.Struct({ op: Schema.Literals(["a", "b"]), value: Schema.String });
   const tool = Tool.make("filters", {
