@@ -145,10 +145,6 @@ struct ProviderModelOptionDescriptor: Equatable, Hashable, Identifiable, Sendabl
         return kind == .select && (ThreadModelSelectionResolver.reasoningEffortOptionIds.contains(id) || id == "thinking")
     }
 
-    var isSpeedControl: Bool {
-        (kind == .select && id == "serviceTier") || (kind == .boolean && id == "fastMode")
-    }
-
     var isEditable: Bool {
         switch kind {
         case .boolean: return true
@@ -221,6 +217,8 @@ struct ResolvedThreadModelTarget: Equatable, Sendable {
     let displayModelName: String
 
     var supportsEffortEditing: Bool {
+        // A model that advertises its options accepts only those; the built-in levels are for models that don't.
+        if !optionDescriptors.isEmpty, reasoningDescriptor?.options.isEmpty ?? true { return false }
         if let explicit = effortOptionId?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
             return !excludedReasoningOptionIds.contains(explicit)
         }
@@ -366,7 +364,8 @@ enum ThreadModelSelectionResolver {
         selection: ThreadModelSelectionDescriptor?
     ) -> ResolvedFastControl? {
         guard let descriptors = target?.optionDescriptors else { return nil }
-        if let tier = descriptors.first(where: { $0.kind == .select && $0.id == "serviceTier" }) {
+        // More than two tiers (e.g. Ultrafast) don't fit a toggle and stay in the option menu.
+        if let tier = descriptors.first(where: { $0.kind == .select && $0.id == "serviceTier" && $0.options.count == 2 }) {
             let fastChoice = tier.options.first(where: {
                 $0.id == "priority" || $0.label.caseInsensitiveCompare("Fast") == .orderedSame
             })
@@ -403,11 +402,11 @@ enum ThreadModelSelectionResolver {
     static func secondaryOptionDescriptors(for target: ResolvedThreadModelTarget?) -> [ProviderModelOptionDescriptor] {
         guard let descriptors = target?.optionDescriptors else { return [] }
         let reasoningId = target?.reasoningDescriptor?.id ?? target?.effortOptionId
-        let hasFastToggle = fastControl(for: target, selection: nil) != nil
+        let fastOptionId = fastControl(for: target, selection: nil)?.optionId
         return descriptors.filter { descriptor in
             guard descriptor.isEditable else { return false }
             if descriptor.isReasoning || descriptor.id == reasoningId { return false }
-            if hasFastToggle && descriptor.isSpeedControl { return false }
+            if descriptor.id == fastOptionId { return false }
             return true
         }
     }
@@ -469,7 +468,6 @@ enum ThreadModelSelectionResolver {
                 case (.select, .text(let val)):
                     let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return nil }
-                    if descriptor.options.isEmpty { return ThreadModelOptionDescriptor(id: opt.id, value: .text(trimmed)) }
                     guard let matched = descriptor.options.first(where: { $0.id.caseInsensitiveCompare(trimmed) == .orderedSame }) else {
                         return nil
                     }

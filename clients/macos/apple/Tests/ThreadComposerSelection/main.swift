@@ -320,6 +320,52 @@ private func checkModelSelectionAndEffort() {
     ])
     let removedEffort = ThreadModelSelectionResolver.updatingOption(id: "reasoningEffort", value: nil, in: toggledOff)
     precondition(removedEffort == [.init(id: "serviceTier", value: .text("default"))])
+
+    // Three service tiers use the option menu, so Ultrafast stays visible and selectable.
+    let ultrafastTier = ProviderModelOptionDescriptor(
+        id: "serviceTier", label: "Service Tier", kind: .select,
+        options: [
+            .init(id: "default", label: "Standard", isDefault: true),
+            .init(id: "priority", label: "Fast"),
+            .init(id: "ultrafast", label: "Ultrafast"),
+        ],
+        defaultTextValue: "default"
+    )
+    // Haiku 4.5 advertises only a boolean, so no effort level may be written to it.
+    let thinkingOnly = ProviderModelOptionDescriptor(id: "thinking", label: "Thinking", kind: .boolean, defaultBoolValue: true)
+    let edgeProviders: [ProviderCatalogDescriptor] = [
+        .init(instanceId: "codex", driver: "codex", displayName: "Codex", enabled: true, models: [
+            ProviderModelDescriptor(slug: "gpt-tiers", name: "Tiers", optionDescriptors: [ultrafastTier]),
+        ]),
+        .init(instanceId: "claudeAgent", driver: "claudeAgent", displayName: "Claude", enabled: true, models: [
+            ProviderModelDescriptor(slug: "claude-haiku-4-5", name: "Claude Haiku 4.5", optionDescriptors: [thinkingOnly]),
+        ]),
+    ]
+    let tiersSel = ThreadModelSelectionDescriptor(
+        instanceId: "codex", provider: "codex", model: "gpt-tiers",
+        options: [.init(id: "serviceTier", value: .text("ultrafast"))]
+    )
+    let tiersTarget = ThreadModelSelectionResolver.resolveTarget(selection: tiersSel, providers: edgeProviders)!
+    precondition(ThreadModelSelectionResolver.fastControl(for: tiersTarget, selection: tiersSel) == nil)
+    precondition(ThreadModelSelectionResolver.secondaryOptionDescriptors(for: tiersTarget) == [ultrafastTier])
+    precondition(ThreadModelSelectionResolver.effectiveTextValue(for: ultrafastTier, in: tiersSel) == "ultrafast")
+
+    let haikuSel = ThreadModelSelectionDescriptor(
+        instanceId: "claudeAgent", provider: "claudeAgent", model: "claude-haiku-4-5", options: []
+    )
+    let haikuTarget = ThreadModelSelectionResolver.resolveTarget(selection: haikuSel, providers: edgeProviders)!
+    precondition(!haikuTarget.supportsEffortEditing)
+    precondition(ThreadModelSelectionResolver.secondaryOptionDescriptors(for: haikuTarget) == [thinkingOnly])
+    precondition(codex1Target.supportsEffortEditing && claudeRichTarget.supportsEffortEditing)
+
+    // A select whose values were all filtered as prompt-injected accepts nothing.
+    let allInjected = ProviderModelDescriptor(
+        slug: "injected", name: "Injected",
+        optionDescriptors: [ProviderModelOptionDescriptor(id: "effort", label: "Effort", kind: .select)]
+    )
+    precondition(ThreadModelSelectionResolver.compatibleOptions(
+        from: [.init(id: "effort", value: .text("ultrathink"))], for: allInjected
+    ).isEmpty)
 }
 
 private func checkPerVisitPopupsAndTpsReset() {

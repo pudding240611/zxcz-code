@@ -1628,8 +1628,8 @@ impl ZxczClientCore {
     pub fn dispatch_prepared_thread_action(
         &self,
         action: Arc<PreparedThreadAction>,
-    ) -> Result<(), CoreError> {
-        self.execute_write(&action.0).map(|_| ())
+    ) -> Result<Option<u64>, CoreError> {
+        self.execute_write(&action.0).map(|receipt| receipt_sequence(&receipt))
     }
 
     pub fn thread_archive(&self, environment_id: String) -> Result<Arc<ThreadArchive>, CoreError> {
@@ -2730,6 +2730,11 @@ impl ZxczClientCore {
     }
 
 
+}
+
+/// Event sequence the command committed at; a live thread at or past it reflects the command.
+fn receipt_sequence(receipt: &Value) -> Option<u64> {
+    receipt.get("sequence").and_then(Value::as_u64)
 }
 
 const MAX_PENDING_THREAD_SNAPSHOTS: usize = 64;

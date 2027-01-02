@@ -370,13 +370,19 @@ final class ClientStore {
         let providerInstanceId: String
         let driver: String
         let model: String
+        /// False for option edits: they keep the same model, so a matching model proves nothing.
+        let confirmsOnMatch: Bool
         let initiatedVisitId: UInt64?
-        let initiatedSequence: UInt64?
         var acknowledged: Bool = false
+        var acknowledgedSequence: UInt64?
     }
     private var pendingModelSwitches: [ComposerDraftState.Origin: PendingModelSwitch] = [:]
     var isActiveThreadModelSwitchPending: Bool {
         composer.visit.map { pendingModelSwitches[$0.origin] != nil } ?? false
+    }
+    /// The server replaces the whole selection, so a switch must wait for an in-flight option edit.
+    var isActiveThreadOptionEditPending: Bool {
+        composer.visit.flatMap { pendingModelSwitches[$0.origin] }.map { !$0.confirmsOnMatch } ?? false
     }
     struct LoadedCheckpointDiff: Sendable {
         let parsed: FfiParsedDiff
@@ -1109,7 +1115,7 @@ final class ClientStore {
                     try core.openPreparedThread(open: open)
                     if let seen {
                         do {
-                            try core.dispatchPreparedThreadAction(action: seen)
+                            _ = try core.dispatchPreparedThreadAction(action: seen)
                         } catch CoreError.NotConnected {
                             // Best-effort read-receipt while still connecting; thread open itself succeeded.
                         }
@@ -1326,12 +1332,14 @@ final class ClientStore {
         secondary: Bool = false,
         sidebarAction: Bool = false,
         completed: (() -> Void)? = nil,
+        acknowledged: ((UInt64?) -> Void)? = nil,
         onFailureOrStale: (() -> Void)? = nil
     ) -> Task<Void, Never>? {
         dispatch(
             on: connectionGeneration,
             threadId: threadId,
             completed: completed,
+            acknowledged: acknowledged,
             secondary: secondary,
             sidebarAction: sidebarAction,
             onFailureOrStale: onFailureOrStale
@@ -1353,6 +1361,7 @@ final class ClientStore {
         let origin = ComposerDraftState.Origin(environment: environment, thread: thread)
         let alreadySelected: Bool
         if let pending = pendingModelSwitches[origin] {
+            guard pending.confirmsOnMatch else { return nil }
             alreadySelected = pending.providerInstanceId == providerInstanceId && pending.model == model
         } else {
             alreadySelected = ThreadModelSelectionResolver.isSelected(
@@ -1363,26 +1372,101 @@ final class ClientStore {
             )
         }
         guard !alreadySelected else { return nil }
+        return dispatchActiveThreadSelection(
+            .setModel(
+                providerInstanceId: providerInstanceId,
+                driver: driver,
+                model: model,
+                reasoningEffort: reasoningEffort,
+                effortOptionId: effortOptionId,
+                preservedOptions: preservedOptions
+            ),
+            providerInstanceId: providerInstanceId,
+            driver: driver,
+            model: model,
+            confirmsOnMatch: true
+        )
+    }
+
+    @discardableResult
+    func setActiveThreadModel(
+        providerInstanceId: String,
+        driver: String,
+        model: String,
+        reasoningEffort: String? = nil,
+        effortOptionId: String? = nil,
+        preservedOptions: [FfiModelSelectionOption] = []
+    ) -> Task<Void, Never>? {
+        dispatchActiveThreadSelection(
+            .setModel(
+                providerInstanceId: providerInstanceId,
+                driver: driver,
+                model: model,
+                reasoningEffort: reasoningEffort,
+                effortOptionId: effortOptionId,
+                preservedOptions: preservedOptions
+            ),
+            providerInstanceId: providerInstanceId,
+            driver: driver,
+            model: model,
+            confirmsOnMatch: false
+        )
+    }
+
+    @discardableResult
+    func setActiveThreadModelOptions(
+        providerInstanceId: String,
+        driver: String,
+        model: String,
+        options: [ThreadModelOptionDescriptor]
+    ) -> Task<Void, Never>? {
+        guard !isActiveThreadModelSwitchPending else { return nil }
+        return dispatchActiveThreadSelection(
+            .setModelOptions(
+                providerInstanceId: providerInstanceId,
+                driver: driver,
+                model: model,
+                options: options.map(\.ffi)
+            ),
+            providerInstanceId: providerInstanceId,
+            driver: driver,
+            model: model,
+            confirmsOnMatch: false
+        )
+    }
+
+    /// Holds the thread's selection lock until the live thread reflects this write.
+    private func dispatchActiveThreadSelection(
+        _ change: FfiThreadEdit,
+        providerInstanceId: String,
+        driver: String,
+        model: String,
+        confirmsOnMatch: Bool
+    ) -> Task<Void, Never>? {
+        guard let environment = activeProfile?.environmentId, let thread = actionableSelectedThreadId else { return nil }
+        let origin = ComposerDraftState.Origin(environment: environment, thread: thread)
         let next = PendingModelSwitch(
             id: UUID(),
             providerInstanceId: providerInstanceId,
             driver: driver,
             model: model,
-            initiatedVisitId: selectedVisitId,
-            initiatedSequence: activeThread?.sequence,
-            acknowledged: false
+            confirmsOnMatch: confirmsOnMatch,
+            initiatedVisitId: selectedVisitId
         )
         pendingModelSwitches[origin] = next
-        return setActiveThreadModel(
-            providerInstanceId: providerInstanceId,
-            driver: driver,
-            model: model,
-            reasoningEffort: reasoningEffort,
-            effortOptionId: effortOptionId,
-            preservedOptions: preservedOptions,
-            completed: { [weak self] in
+        // Switching model/account immediately invalidates any active quota backoff fence for this thread.
+        cancelQuotaWait(for: thread)
+        return edit(
+            thread,
+            change,
+            acknowledged: { [weak self] sequence in
                 guard let self, var current = self.pendingModelSwitches[origin], current.id == next.id else { return }
+                if sequence == nil, !confirmsOnMatch {
+                    self.pendingModelSwitches.removeValue(forKey: origin)
+                    return
+                }
                 current.acknowledged = true
+                current.acknowledgedSequence = sequence
                 self.pendingModelSwitches[origin] = current
                 if let active = self.activeThread,
                    active.threadId == origin.thread,
@@ -1402,58 +1486,6 @@ final class ClientStore {
                     self?.pendingModelSwitches.removeValue(forKey: origin)
                 }
             }
-        )
-    }
-
-    @discardableResult
-    func setActiveThreadModel(
-        providerInstanceId: String,
-        driver: String,
-        model: String,
-        reasoningEffort: String? = nil,
-        effortOptionId: String? = nil,
-        preservedOptions: [FfiModelSelectionOption] = [],
-        completed: (() -> Void)? = nil,
-        onFailureOrStale: (() -> Void)? = nil
-    ) -> Task<Void, Never>? {
-        guard let thread = actionableSelectedThreadId else {
-            onFailureOrStale?()
-            return nil
-        }
-        // Switching model/account immediately invalidates any active quota backoff fence for this thread.
-        cancelQuotaWait(for: thread)
-        return edit(
-            thread,
-            .setModel(
-                providerInstanceId: providerInstanceId,
-                driver: driver,
-                model: model,
-                reasoningEffort: reasoningEffort,
-                effortOptionId: effortOptionId,
-                preservedOptions: preservedOptions
-            ),
-            completed: completed,
-            onFailureOrStale: onFailureOrStale
-        )
-    }
-
-    @discardableResult
-    func setActiveThreadModelOptions(
-        providerInstanceId: String,
-        driver: String,
-        model: String,
-        options: [ThreadModelOptionDescriptor]
-    ) -> Task<Void, Never>? {
-        guard !isActiveThreadModelSwitchPending, let thread = actionableSelectedThreadId else { return nil }
-        cancelQuotaWait(for: thread)
-        return edit(
-            thread,
-            .setModelOptions(
-                providerInstanceId: providerInstanceId,
-                driver: driver,
-                model: model,
-                options: options.map(\.ffi)
-            )
         )
     }
 
@@ -2804,6 +2836,7 @@ final class ClientStore {
         on generation: UUID,
         threadId: String? = nil,
         completed: (() -> Void)? = nil,
+        acknowledged: ((UInt64?) -> Void)? = nil,
         finished: (() -> Void)? = nil,
         secondary: Bool = false,
         sidebarAction: Bool = false,
@@ -2849,7 +2882,8 @@ final class ClientStore {
             ) { result in
                 finished?()
                 switch result {
-                case .success:
+                case .success(let sequence):
+                    acknowledged?(sequence)
                     if !secondary || self.secondaryVisitId == capturedSecondaryVisit {
                         completed?()
                     }
@@ -3122,7 +3156,7 @@ final class ClientStore {
         sequence: UInt64? = nil
     ) {
         guard let pending = pendingModelSwitches[origin] else { return }
-        if ThreadModelSelectionResolver.isSelected(
+        if pending.confirmsOnMatch, ThreadModelSelectionResolver.isSelected(
             providerInstanceId: pending.providerInstanceId,
             driver: pending.driver,
             modelSlug: pending.model,
@@ -3132,9 +3166,14 @@ final class ClientStore {
             return
         }
         if isAuthoritativeLiveSnapshot && pending.acknowledged {
-            let isNewVisit = visitId != nil && pending.initiatedVisitId != visitId
-            let sequenceAdvanced = sequence != nil && (pending.initiatedSequence == nil || sequence! > pending.initiatedSequence!)
-            if isNewVisit || sequenceAdvanced {
+            // Unrelated events also advance the thread, so only one at or past the receipt settles it.
+            let isSettled: Bool
+            if let acknowledgedSequence = pending.acknowledgedSequence {
+                isSettled = sequence.map { $0 >= acknowledgedSequence } ?? false
+            } else {
+                isSettled = visitId != nil && pending.initiatedVisitId != visitId
+            }
+            if isSettled {
                 pendingModelSwitches.removeValue(forKey: origin)
             }
         }

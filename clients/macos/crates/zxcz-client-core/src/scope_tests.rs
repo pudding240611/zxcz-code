@@ -288,3 +288,9 @@ fn prepare_rich_message_uses_transactional_draft_revision_and_session_scope() {
         Err(CoreError::NotConnected)
     ));
 }
+
+#[test]
+fn command_receipt_exposes_its_sequence() {
+    assert_eq!(crate::receipt_sequence(&serde_json::json!({ "sequence": 42 })), Some(42));
+    assert_eq!(crate::receipt_sequence(&serde_json::json!({})), None);
+}

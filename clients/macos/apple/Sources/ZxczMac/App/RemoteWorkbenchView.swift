@@ -970,6 +970,7 @@ private struct WorkspaceSessionPane: View {
                         }
                     },
                     onSelect: { provider, model in
+                        guard !store.isActiveThreadOptionEditPending else { return }
                         showModelPopover = false
                         guard owns(visit), canAct else { return }
                         let currentMode = thread.interactionMode == "plan" ? "plan" : "default"
@@ -1007,6 +1008,7 @@ private struct WorkspaceSessionPane: View {
                         )
                     }
                 )
+                .disabled(store.isActiveThreadOptionEditPending)
             }
         } else if selection != nil || thread?.modelLabel != nil {
             let modelDisplay = ThreadModelSelectionResolver.displayModelName(
@@ -2276,7 +2278,10 @@ private struct WorkspaceSessionPane: View {
                         .menuIndicator(.hidden)
                         .fixedSize()
                         .disabled(!canAct || store.isActiveThreadModelSwitchPending)
-                        .help("Reasoning effort (⌃⇧E)")
+                        .help(
+                            store.resolvedMenuBindingsById["thread.cycleEffort"]?.displayShortcut
+                                .map { "Reasoning effort (\($0))" } ?? "Reasoning effort"
+                        )
                     }
 
                     if let target, let fast = ThreadModelSelectionResolver.fastControl(for: target, selection: selection) {
@@ -2813,7 +2818,7 @@ private struct WorkspaceSessionPane: View {
                                         preservedOptions: []
                                     )
                                 )
-                                try core.dispatchPreparedThreadAction(action: action)
+                                _ = try core.dispatchPreparedThreadAction(action: action)
                             }
                         } catch is CancellationError {
                             return
