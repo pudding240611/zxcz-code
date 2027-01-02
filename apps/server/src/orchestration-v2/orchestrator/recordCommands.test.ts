@@ -18,6 +18,7 @@ import type {
 
 import { DelegatedStopScope } from "../DispatchModeLimit.ts";
 import type { PendingOrchestrationEffectV2 } from "../EffectOutbox.ts";
+import { OrchestratorDispatchError } from "./errors.ts";
 import { askedForLinkedMachine, createRecordCommandHandlers } from "./recordCommands.ts";
 import {
   TEST_NOW,
@@ -304,6 +305,40 @@ describe("orchestrator/recordCommands", () => {
         expect(recordedSecretEvents.map((event) => event.type)).toEqual(["turn-item.updated"]);
         expect(recordedSecretEvents[0]?.payload).toBe(terminalSecret);
       }),
+  );
+
+  it.effect("rejects a new link request after a stop reaches a still-running run", () =>
+    Effect.gen(function* () {
+      const run = makeTestRun({ status: "running", queuePosition: null, startedAt: TEST_NOW });
+      const projection = makeTestProjection({ runs: [run] });
+      const handlers = createRecordCommandHandlers({
+        projectionStore: {
+          getRunCardRecords: () => Effect.succeed(projection),
+          getThreadRecords: (_threadId, fields) =>
+            Effect.succeed(pickProjectionRecords(projection, fields)),
+        },
+        idAllocator: testIdAllocator,
+        emit: (events) => makeTestEmit(events),
+        nextTurnItemOrdinal: () => Effect.succeed(1),
+        providerTurnForRun: () => undefined,
+        stopReachedRun: () => Effect.succeed(true),
+        dispatchMessage: () => Effect.void,
+      });
+      const events = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+      const effects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
+
+      const result = yield* Effect.result(
+        handlers.dispatchLinkRequestRecord(makeCommand({ linkStatus: "pending" }), events, effects),
+      );
+
+      expect(result._tag).toBe("Failure");
+      if (result._tag === "Failure") {
+        expect(result.failure).toBeInstanceOf(OrchestratorDispatchError);
+        expect(result.failure.cause).toBe(`Run ${run.id} is not active.`);
+      }
+      expect(yield* Ref.get(events)).toEqual([]);
+      expect(yield* Ref.get(effects)).toEqual([]);
+    }),
   );
 
   it.effect(

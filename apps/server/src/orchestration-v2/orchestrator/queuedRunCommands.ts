@@ -226,7 +226,7 @@ export function preparedRunState(
   return { run, attempt, rootNode, providerThread, preparationItem } as const;
 }
 
-export interface QueuedRunCommandHandlerDeps {
+interface QueuedRunCommandHandlerDeps {
   readonly projectionStore: Pick<typeof ProjectionStoreV2.Service, "getThreadRecords">;
   readonly idAllocator: Pick<typeof IdAllocator.IdAllocatorV2.Service, "derive">;
   readonly runtimePolicy: Pick<typeof RuntimePolicyV2.Service, "resolve">;

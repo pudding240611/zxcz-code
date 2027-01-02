@@ -242,7 +242,10 @@ describe("orchestrator/queuedRunCommands", () => {
     () =>
       Effect.gen(function* () {
         const cancelledRun = makeTestRun({ status: "cancelled", queuePosition: null });
-        const handlers = makeHandlers({ runs: [cancelledRun] });
+        const handlers = makeHandlers({
+          runs: [cancelledRun],
+          messages: [makeTestMessage({ id: cancelledRun.userMessageId, runId: cancelledRun.id })],
+        });
 
         const editEvents = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
         const editEffects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
@@ -263,6 +266,7 @@ describe("orchestrator/queuedRunCommands", () => {
         expect(editResult._tag).toBe("Failure");
         if (editResult._tag === "Failure") {
           expect(editResult.failure).toBeInstanceOf(OrchestratorDispatchError);
+          expect(editResult.failure.cause).toBe(`Run ${cancelledRun.id} is not queued.`);
         }
         expect(yield* Ref.get(editEvents)).toEqual([]);
         expect(yield* Ref.get(editEffects)).toEqual([]);

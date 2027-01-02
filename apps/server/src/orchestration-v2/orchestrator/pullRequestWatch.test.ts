@@ -29,7 +29,13 @@ import {
   withoutSection,
   type MonitorPullRequestStamp,
 } from "./pullRequestWatch.ts";
-import { makeTestEmit, makeTestMessage, makeTestRun, makeTestThread } from "./testFixtures.ts";
+import {
+  TEST_NOW,
+  makeTestEmit,
+  makeTestMessage,
+  makeTestRun,
+  makeTestThread,
+} from "./testFixtures.ts";
 
 const makeWatch = (overrides: Partial<ThreadPullRequestWatch> = {}): ThreadPullRequestWatch => ({
   startedAt: "2026-01-01T00:00:00.000Z",
@@ -224,68 +230,84 @@ describe("orchestrator/pullRequestWatch", () => {
     }
   });
 
-  it.effect(
-    "short-circuits duplicate or mismatched thread watch wakes without writing events or effects",
-    () =>
-      Effect.gen(function* () {
-        const watchCreatedAt = "2026-01-01T00:00:00.000Z";
-        const watchedThread = makeTestThread({
-          threadWatches: [
-            {
-              targetThreadId: "target-1" as ThreadId,
-              mode: "continuous",
-              createdAt: watchCreatedAt,
-              lastNotifiedRunId: "run-already" as RunId,
-              lastNotifiedRequestId: "req-already" as RuntimeRequestId,
-            },
-          ],
-        });
+  const watchedThread = makeTestThread({
+    threadWatches: [
+      {
+        targetThreadId: "target-1" as ThreadId,
+        mode: "continuous",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        runId: "run-current" as RunId,
+        lastNotifiedRunId: "run-already" as RunId,
+        lastNotifiedRequestId: "req-already" as RuntimeRequestId,
+      },
+    ],
+  });
 
-        let dispatchedMessages = 0;
-        const handlers = createPullRequestWatchHandlers({
-          projectionStore: {
-            getThread: () => Effect.succeed(watchedThread),
-          },
-          emit: (events) => makeTestEmit(events),
-          dispatchThreadMutation: () => Effect.void,
-          dispatchMessage: () =>
-            Effect.sync(() => {
-              dispatchedMessages += 1;
-            }),
-        });
+  it.effect.each([
+    {
+      reason: "the terminal run was already notified",
+      thread: watchedThread,
+      commandOverrides: { terminalRunId: "run-already" as RunId },
+    },
+    {
+      reason: "the request was already notified",
+      thread: watchedThread,
+      commandOverrides: { requestId: "req-already" as RuntimeRequestId },
+    },
+    {
+      reason: "the watch creation time has changed",
+      thread: watchedThread,
+      commandOverrides: { expectedWatchCreatedAt: "2026-01-02T00:00:00.000Z" },
+    },
+    {
+      reason: "the watched run has changed",
+      thread: watchedThread,
+      commandOverrides: { expectedRunId: "run-previous" as RunId },
+    },
+    {
+      reason: "the watch was removed",
+      thread: { ...watchedThread, threadWatches: [] },
+      commandOverrides: {},
+    },
+    {
+      reason: "the watcher thread was archived",
+      thread: { ...watchedThread, archivedAt: TEST_NOW },
+      commandOverrides: {},
+    },
+  ])("skips a thread watch wake when $reason without writing events or effects", (testCase) =>
+    Effect.gen(function* () {
+      const handlers = createPullRequestWatchHandlers({
+        projectionStore: {
+          getThread: () => Effect.succeed(testCase.thread),
+        },
+        emit: (events) => makeTestEmit(events),
+        dispatchThreadMutation: () => Effect.void,
+        dispatchMessage: () => Effect.die("An ignored watch wake must not dispatch a message"),
+      });
+      const events = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+      const effects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
 
-        const wakeNotification = {
-          source: { kind: "monitor" },
-          outcome: "completed",
-          summary: "Watched thread finished",
-        } satisfies OrchestrationV2Notification;
-
-        const baseCommand = {
-          type: "thread.watch.wake" as const,
+      yield* handlers.dispatchThreadWatchWake(
+        {
+          type: "thread.watch.wake",
           commandId: "cmd-wake-1" as CommandId,
-          threadId: "thread-1" as ThreadId,
+          threadId: watchedThread.id,
           targetThreadId: "target-1" as ThreadId,
           messageId: "msg-wake-1" as MessageId,
           text: "Wake up",
-          notification: wakeNotification,
-        };
-
-        for (const command of [
-          { ...baseCommand, terminalRunId: "run-already" as RunId },
-          { ...baseCommand, requestId: "req-already" as RuntimeRequestId },
-          {
-            ...baseCommand,
-            expectedWatchCreatedAt: "2026-01-02T00:00:00.000Z",
+          notification: {
+            source: { kind: "monitor" },
+            outcome: "completed",
+            summary: "Watched thread finished",
           },
-        ]) {
-          const events = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
-          const effects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
-          yield* handlers.dispatchThreadWatchWake(command, events, effects);
-          expect(yield* Ref.get(events)).toEqual([]);
-          expect(yield* Ref.get(effects)).toEqual([]);
-        }
-        expect(dispatchedMessages).toBe(0);
-      }),
+          ...testCase.commandOverrides,
+        },
+        events,
+        effects,
+      );
+      expect(yield* Ref.get(events)).toEqual([]);
+      expect(yield* Ref.get(effects)).toEqual([]);
+    }),
   );
 
   it.effect("rejects stale PR watch sync stamps without mutating thread or queuing wake", () =>

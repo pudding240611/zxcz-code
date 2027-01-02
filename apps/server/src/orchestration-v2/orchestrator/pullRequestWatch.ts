@@ -221,7 +221,7 @@ export function currentPullRequestWatchWake(
   };
 }
 
-export interface PullRequestWatchHandlerDeps {
+interface PullRequestWatchHandlerDeps {
   readonly projectionStore: Pick<typeof ProjectionStoreV2.Service, "getThread">;
   readonly emit: (
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,

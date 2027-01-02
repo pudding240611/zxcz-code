@@ -37,7 +37,7 @@ export function askedForLinkedMachine(
   return hint !== "" && hint === normalize(linked.hint) && hint === normalize(linked.linkedLabel);
 }
 
-export interface RecordCommandHandlerDeps {
+interface RecordCommandHandlerDeps {
   readonly projectionStore: Pick<
     typeof ProjectionStoreV2.Service,
     "getThreadRecords" | "getRunCardRecords"
