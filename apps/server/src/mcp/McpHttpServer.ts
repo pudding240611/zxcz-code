@@ -55,7 +55,11 @@ import {
   MAX_REPORTED_DEPTH,
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
-import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import {
+  advertisedJsonSchema,
+  canonicalizeJsonSchema,
+  compareStableKey,
+} from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -628,13 +632,16 @@ const withLinkedPeerSchemas = <P extends McpProtocol.ProtocolAdapter>(protocol: 
           list: Effect.fn("McpHttpServer.listTools")(function* (invocation: unknown) {
             const tools = yield* core.tools.list(invocation);
             const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-            if (Option.getOrUndefined(scope)?.client?.linked !== true) return tools;
-            return tools.map((tool) => {
-              const inputSchema = linkedPeerSchemas.get(tool.name);
-              return inputSchema === undefined
-                ? tool
-                : new McpSchema.Tool({ ...tool, inputSchema });
-            });
+            const linked = Option.getOrUndefined(scope)?.client?.linked === true;
+            return tools
+              .map((tool) => {
+                if (!linked) return tool;
+                const inputSchema = linkedPeerSchemas.get(tool.name);
+                return inputSchema === undefined
+                  ? tool
+                  : new McpSchema.Tool({ ...tool, inputSchema });
+              })
+              .toSorted((a, b) => compareStableKey(a.name, b.name));
           }),
           call: (
             call: { readonly name: string; readonly arguments: Record<string, unknown> },
@@ -1454,18 +1461,41 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
             .map(({ tool }) => ({
               name: tool.name,
               ...(tool.description === undefined ? {} : { description: tool.description }),
-              inputSchema: tool.inputSchema,
+              inputSchema: canonicalizeJsonSchema(tool.inputSchema),
+              ...(tool.outputSchema === undefined
+                ? {}
+                : { outputSchema: canonicalizeJsonSchema(tool.outputSchema) }),
               ...(tool.annotations === undefined ? {} : { annotations: tool.annotations }),
             })),
         ).pipe(
           Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
           Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
         );
+        const toolNameOf = (tool: unknown): string =>
+          Predicate.isObject(tool) && !Array.isArray(tool) && typeof tool.name === "string"
+            ? tool.name
+            : "";
+        const canonicalRemoteTools = remoteTools.map((tool) =>
+          Predicate.isObject(tool) && !Array.isArray(tool)
+            ? {
+                ...tool,
+                ...("inputSchema" in tool
+                  ? { inputSchema: canonicalizeJsonSchema(tool.inputSchema) }
+                  : {}),
+                ...("outputSchema" in tool
+                  ? { outputSchema: canonicalizeJsonSchema(tool.outputSchema) }
+                  : {}),
+              }
+            : tool,
+        );
+        const mergedTools = [...canonicalRemoteTools, ...orchestrationTools].toSorted((a, b) =>
+          compareStableKey(toolNameOf(a), toolNameOf(b)),
+        );
         return HttpServerResponse.jsonUnsafe(
           {
             jsonrpc: "2.0",
             id,
-            result: { ...remotePayload, tools: [...remoteTools, ...orchestrationTools] },
+            result: { ...remotePayload, tools: mergedTools },
           },
           { headers: { "cache-control": "no-store" } },
         );
@@ -1812,13 +1842,15 @@ const decodeAsAdvertised = <Tools extends Record<string, Tool.Any>>(
   toolkit: Toolkit.Toolkit<Tools>,
 ): Toolkit.Toolkit<Tools> =>
   Toolkit.make(
-    ...Object.values(toolkit.tools).map((tool) =>
-      tool.setParameters(
-        advertisedArgumentsOnly(tool).pipe(
-          Schema.decodeTo(Schema.toCodecJson(tool.parametersSchema)),
+    ...Object.values(toolkit.tools)
+      .toSorted((a, b) => compareStableKey(a.name, b.name))
+      .map((tool) =>
+        tool.setParameters(
+          advertisedArgumentsOnly(tool).pipe(
+            Schema.decodeTo(Schema.toCodecJson(tool.parametersSchema)),
+          ),
         ),
       ),
-    ),
   ) as unknown as Toolkit.Toolkit<Tools>;
 
 const parameterValidationMessage = (error: unknown) =>
@@ -2587,6 +2619,9 @@ const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(f
               tool: new McpSchema.Tool({
                 ...options.tool,
                 inputSchema: advertisedJsonSchema(tool),
+                ...(options.tool.outputSchema === undefined
+                  ? {}
+                  : { outputSchema: canonicalizeJsonSchema(options.tool.outputSchema) }),
               }),
             },
       );
@@ -2713,7 +2748,7 @@ const layerFeedbackToolkit = toolkitRegistration(FeedbackToolkit, FeedbackHandle
   Layer.provide(
     Layer.unwrap(
       Effect.map(McpServer.McpServer, (server) =>
-        Feedback.layer(() => server.tools.map(({ tool }) => tool.name)),
+        Feedback.layer(() => server.tools.map(({ tool }) => tool.name).toSorted(compareStableKey)),
       ),
     ),
   ),
@@ -2830,14 +2865,17 @@ const layerToolExposure = Layer.effect(
     const server = yield* McpServer.McpServer;
     return McpToolExposure.make(
       () =>
-        server.tools.map(({ tool, annotations }) => ({
-          name: tool.name,
-          description: tool.description ?? "",
-          inputSchema: tool.inputSchema,
-          isEnabled: () => isToolRegistrationEnabled(annotations),
-          requiresPrivateMemory: isMemoryTool(tool.name),
-        })),
+        server.tools
+          .toSorted((a, b) => compareStableKey(a.tool.name, b.tool.name))
+          .map(({ tool, annotations }) => ({
+            name: tool.name,
+            description: tool.description ?? "",
+            inputSchema: tool.inputSchema,
+            isEnabled: () => isToolRegistrationEnabled(annotations),
+            requiresPrivateMemory: isMemoryTool(tool.name),
+          })),
       () => server.notifications["notifications/tools/list_changed"]({}),
+      { sortTiesByName: true },
     );
   }),
 );
@@ -2877,14 +2915,14 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
       name: McpToolExposure.TOOL_CALL,
       description:
         "Invoke any workspace MCP tool by exact name (find schemas with tool_search first).",
-      inputSchema: {
+      inputSchema: canonicalizeJsonSchema({
         type: "object",
         properties: {
           name: { type: "string", description: "Exact workspace MCP tool name." },
           arguments: { type: "object", description: "Arguments object for that tool." },
         },
         required: ["name"],
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         openWorldHint: false,

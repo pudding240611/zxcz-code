@@ -20,7 +20,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
-import { limitCommandOutput } from "@t3tools/provider-core/server/handoffBudget";
+import { prepareReferenceFirstHistory } from "@t3tools/provider-core/server/handoffBudget";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -183,7 +183,13 @@ it.effect.each(["sqlite"] as const)(
         updatedAt: now,
         type: "command_execution" as const,
         input: "echo history",
-        output: "old output\n".repeat(10_000) + "historical result",
+        exitCode: 1,
+        output:
+          "AssertionError: CLI returned an unexpected result\n" +
+          "<thinking>\n" +
+          "private detail\n".repeat(10_000) +
+          "</thinking>\n" +
+          "old output\n".repeat(10_000),
       };
       yield* store.apply({
         id: EventId.make("item-event"),
@@ -289,7 +295,10 @@ it.effect.each(["sqlite"] as const)(
       const [history] = yield* store.getTurnStartHistory(threadId);
       assert.ok(history?.type === "command_execution" && history.output !== undefined);
       assert.isBelow(history.output.length, 3_000);
-      assert.deepEqual(limitCommandOutput(history), limitCommandOutput(item));
+      const replay = prepareReferenceFirstHistory([history]);
+      assert.equal(replay.compactedCount, 1);
+      assert.include(replay.messages[0]!.text, "AssertionError: CLI returned an unexpected result");
+      assert.notInclude(replay.messages[0]!.text, "private detail");
       assert.deepEqual(yield* store.getTurnStartHistory(threadId, [oldRunId]), [history]);
       assert.equal(
         yield* store.sumTurnStartHistory(threadId, (row) =>

@@ -3,6 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 
+import { canonicalizeJsonSchema, compareStableKey } from "./advertisedJsonSchema.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 
 export const TOOL_SEARCH = "tool_search";
@@ -97,7 +98,9 @@ const utf8Bytes = (value: unknown): number => {
 export const make = (
   tools: () => ReadonlyArray<SearchableTool>,
   announceListChanged: () => Effect.Effect<void>,
+  options?: { readonly sortTiesByName?: boolean },
 ) => {
+  const sortTiesByName = options?.sortTiesByName === true;
   const loaded = new Map<string, Set<string>>();
   const load = (providerSessionId: string, names: ReadonlyArray<string>) => {
     const listed = loaded.get(providerSessionId) ?? new Set<string>();
@@ -130,7 +133,10 @@ export const make = (
         )
         .map((tool) => ({ tool, score: score(tool, terms) }))
         .filter((match) => match.score > 0)
-        .sort((a, b) => b.score - a.score);
+        .toSorted(
+          (a, b) =>
+            b.score - a.score || (sortTiesByName ? compareStableKey(a.tool.name, b.tool.name) : 0),
+        );
       const found: SearchableTool[] = [];
       for (const { tool } of matches) {
         if (
@@ -153,7 +159,7 @@ export const make = (
           const withSchema: ListedTool = {
             name: tool.name,
             description: tool.description,
-            inputSchema: tool.inputSchema,
+            inputSchema: canonicalizeJsonSchema(tool.inputSchema),
           };
           if (utf8Bytes({ tools: [...results, withSchema] }) <= MAX_PROXY_SCHEMA_BYTES) {
             results.push(withSchema);

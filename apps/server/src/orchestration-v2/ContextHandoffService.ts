@@ -21,8 +21,7 @@ import {
   handoffTokenCapConfig,
   handoffByteCap,
   handoffCoverage,
-  historicalMessage,
-  limitCommandOutput,
+  prepareReferenceFirstHistory,
   renderHistory,
   sanitizeItemsForCrossAccountHandoff,
   selectHistory,
@@ -409,12 +408,15 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
             ),
           );
         const coverage = handoffCoverage({ ...input, coveredRunOrdinals: { from: 1, to: 1 } });
+        const compacted = prepareReferenceFirstHistory(
+          sanitizeItemsForCrossAccountHandoff(input.items),
+          { fallbackThreadId: input.threadId },
+        );
         const selected = selectHistory({
-          messages: input.items.flatMap((item) => {
-            const message = historicalMessage(limitCommandOutput(item));
-            return message === null ? [] : [message];
-          }),
+          messages: compacted.messages,
           coverage,
+          omittedItems: compacted.supersededItemIds.length,
+          omittedItemIds: compacted.supersededItemIds,
           budget: historyBudget,
         });
         return {
@@ -433,7 +435,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
             messages: selected.messages,
             coverage,
             omittedItems: selected.omittedItems,
-            omittedItemIds: selected.omittedItemIds,
+            omittedItemIds: [...compacted.supersededItemIds, ...selected.omittedItemIds],
           },
           createdByProviderInstanceId: null,
           createdAt: input.createdAt,
@@ -479,12 +481,15 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           coveredRunOrdinals: input.coveredRunOrdinals,
           items: input.deltaItems,
         });
+        const compacted = prepareReferenceFirstHistory(
+          sanitizeItemsForCrossAccountHandoff(input.deltaItems),
+          { fallbackThreadId: input.sourceThreadId },
+        );
         const selected = selectHistory({
-          messages: input.deltaItems.flatMap((item) => {
-            const message = historicalMessage(limitCommandOutput(item));
-            return message === null ? [] : [message];
-          }),
+          messages: compacted.messages,
           coverage,
+          omittedItems: compacted.supersededItemIds.length,
+          omittedItemIds: compacted.supersededItemIds,
           budget: historyBudget,
         });
         return {
@@ -503,7 +508,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
             messages: selected.messages,
             coverage,
             omittedItems: selected.omittedItems,
-            omittedItemIds: selected.omittedItemIds,
+            omittedItemIds: [...compacted.supersededItemIds, ...selected.omittedItemIds],
           },
           createdByProviderInstanceId: null,
           createdAt: input.createdAt,
@@ -552,44 +557,54 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         );
       const runStatuses = new Map(input.runs?.map((run) => [run.id, run.status]));
       const sanitizedItems = sanitizeItemsForCrossAccountHandoff(input.items);
+      const sourceThreadId = input.sourceThreadId ?? input.threadId;
       const baseCoverage = handoffCoverage({
         ...input,
         items: sanitizedItems,
-        threadId: input.sourceThreadId ?? input.threadId,
+        threadId: sourceThreadId,
       });
-      const historicalMessages = sanitizedItems.flatMap((item) => {
-        const message = historicalMessage(limitCommandOutput(item));
-        return message === null
-          ? []
-          : [
-              {
-                ...message,
-                ...(item.runId === null ? {} : { runStatus: runStatuses.get(item.runId) }),
-              },
-            ];
-      });
+      const itemThreads = new Map(
+        sanitizedItems
+          .filter((item) => item.threadId !== sourceThreadId)
+          .map((item) => [item.id, item.threadId]),
+      );
+      const compacted = prepareReferenceFirstHistory(sanitizedItems, { runStatuses });
       const initialSelected = selectHistory({
-        messages: historicalMessages,
+        messages: compacted.messages,
         coverage: baseCoverage,
+        omittedItems: compacted.supersededItemIds.length,
+        omittedItemIds: compacted.supersededItemIds,
+        itemThreads,
         budget: historyBudget,
       });
-      // Embed the 6-section structured checkpoint in coverage when history is truncated so no
-      // omitted context is lost, while preserving exact chronological ordering for intact replays.
+      // Embed the 6-section structured checkpoint in coverage when history is truncated or
+      // compacted so key file/ref/error/task state stays upfront for the next account.
       const checkpoint =
-        initialSelected.omittedItems > 0 && input.items.length > 0
+        (initialSelected.omittedItems > 0 || compacted.compactedCount > 0) &&
+        sanitizedItems.length > 0
           ? buildStructuredHandoffCheckpoint({
-              items: input.items,
+              items: sanitizedItems,
               maxBytes: 1_500,
             })
           : "";
       const coverage = checkpoint ? `${baseCoverage}\n\n${checkpoint}` : baseCoverage;
       const selected = checkpoint
         ? selectHistory({
-            messages: historicalMessages,
+            messages: compacted.messages,
             coverage,
+            omittedItems: compacted.supersededItemIds.length,
+            omittedItemIds: compacted.supersededItemIds,
+            itemThreads,
             budget: historyBudget,
           })
         : initialSelected;
+      const allOmittedItemIds = [...compacted.supersededItemIds, ...selected.omittedItemIds];
+      const omittedItemThreads = Object.fromEntries(
+        allOmittedItemIds.flatMap((id) => {
+          const thread = itemThreads.get(id);
+          return thread === undefined ? [] : [[id, thread] as const];
+        }),
+      );
       return {
         id: handoffId,
         transferId: input.transferId,
@@ -606,7 +621,8 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           messages: selected.messages,
           coverage,
           omittedItems: selected.omittedItems,
-          omittedItemIds: selected.omittedItemIds,
+          omittedItemIds: allOmittedItemIds,
+          ...(Object.keys(omittedItemThreads).length === 0 ? {} : { omittedItemThreads }),
         },
         createdByProviderInstanceId: null,
         createdAt: input.createdAt,

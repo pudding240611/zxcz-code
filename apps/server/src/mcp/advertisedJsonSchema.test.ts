@@ -2,7 +2,7 @@ import { expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
-import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { advertisedJsonSchema, canonicalizeJsonSchema } from "./advertisedJsonSchema.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 
@@ -85,6 +85,20 @@ it("keeps the minimum length of a nonempty array and the distinct prefix of a tu
   });
 });
 
+it("preserves literal data through the advertised schema compaction step", () => {
+  const literal = {
+    anyOf: [{ type: "object" }, { type: "string", contentMediaType: "application/json" }],
+    additionalProperties: true,
+    maximum: Number.MAX_SAFE_INTEGER,
+    required: ["z", "a", "z"],
+  };
+  const tool = Tool.dynamic("literal_data", {
+    parameters: { type: "object", properties: { value: { const: literal } } },
+  });
+
+  expect(advertisedJsonSchema(tool).properties).toEqual({ value: { const: literal } });
+});
+
 it("merges disjoint string tags only when the multi-value branches share their constraints", () => {
   const first = Schema.Struct({ op: Schema.Literals(["a", "b"]), value: Schema.String });
   const tool = Tool.make("filters", {
@@ -125,13 +139,13 @@ it("merges disjoint string tags only when the multi-value branches share their c
                     op: { enum: ["equals", "notEquals", "startsWith"] },
                     value: { type: "string" },
                   },
-                  required: ["path", "op", "value"],
+                  required: ["op", "path", "value"],
                 },
                 {
                   properties: { op: { enum: ["in"] }, value: { type: "array" } },
-                  required: ["path", "op", "value"],
+                  required: ["op", "path", "value"],
                 },
-                { properties: { op: { enum: ["exists"] } }, required: ["path", "op"] },
+                { properties: { op: { enum: ["exists"] } }, required: ["op", "path"] },
               ],
             },
           },
@@ -139,4 +153,91 @@ it("merges disjoint string tags only when the multi-value branches share their c
       },
     },
   });
+});
+
+it("serializes advertised JSON schemas with deterministic canonical key order across builds", () => {
+  const tool = Tool.make("canonical_check", {
+    parameters: Schema.Struct({
+      zebra: Schema.String,
+      alpha: Schema.Struct({
+        second: Schema.Int,
+        first: Schema.String,
+      }),
+      middle: Schema.optional(Schema.Boolean),
+    }),
+  });
+
+  const firstBuild = advertisedJsonSchema(tool);
+  const secondBuild = advertisedJsonSchema(tool);
+  expect(JSON.stringify(firstBuild)).toBe(JSON.stringify(secondBuild));
+  expect(Object.keys(firstBuild)).toEqual(["properties", "required", "type"]);
+  const properties = (firstBuild.properties ?? {}) as Record<
+    string,
+    { properties?: Record<string, unknown> }
+  >;
+  expect(Object.keys(properties)).toEqual(["alpha", "middle", "zebra"]);
+  expect(Object.keys(properties.alpha?.properties ?? {})).toEqual(["first", "second"]);
+
+  const objA = canonicalizeJsonSchema({
+    z: 1,
+    required: ["zeta", "alpha", "zeta"],
+    enum: ["second", "first"],
+    a: { d: true, b: [3, 1, 2] },
+  });
+  const objB = canonicalizeJsonSchema({
+    a: { b: [3, 1, 2], d: true },
+    enum: ["second", "first"],
+    required: ["alpha", "zeta"],
+    z: 1,
+  });
+  expect(JSON.stringify(objA)).toBe(JSON.stringify(objB));
+  expect(JSON.stringify(objA)).toBe(
+    '{"a":{"b":[3,1,2],"d":true},"enum":["second","first"],"required":["alpha","zeta"],"z":1}',
+  );
+
+  // Own "__proto__" property names must survive canonicalization without mutating prototypes.
+  const withProto = JSON.parse(
+    '{"type":"object","properties":{"__proto__":{"type":"string"},"alpha":{"type":"number"}}}',
+  ) as Record<string, unknown>;
+  const canonicalProto = canonicalizeJsonSchema(withProto);
+  expect(JSON.stringify(canonicalProto)).toBe(
+    '{"properties":{"__proto__":{"type":"string"},"alpha":{"type":"number"}},"type":"object"}',
+  );
+  expect(
+    Object.prototype.hasOwnProperty.call(
+      (canonicalProto as { properties: Record<string, unknown> }).properties,
+      "__proto__",
+    ),
+  ).toBe(true);
+
+  // Literal contexts (const, enum, default, examples) and schema-map keys must not mutate array order.
+  const withLiterals = canonicalizeJsonSchema({
+    type: "object",
+    required: ["z", "a", "z"],
+    properties: {
+      required: {
+        type: "object",
+        const: { required: ["z", "a", "z"] },
+        default: { required: ["b", "a"] },
+      },
+      choice: {
+        enum: [{ required: ["z", "a"] }, { required: ["b", "a"] }],
+      },
+    },
+  });
+  expect(withLiterals.required).toEqual(["a", "z"]);
+  expect(
+    (
+      withLiterals.properties as {
+        required: { const: { required: string[] }; default: { required: string[] } };
+      }
+    ).required.const.required,
+  ).toEqual(["z", "a", "z"]);
+  expect(
+    (withLiterals.properties as { required: { default: { required: string[] } } }).required.default
+      .required,
+  ).toEqual(["b", "a"]);
+  expect(
+    (withLiterals.properties as { choice: { enum: Array<{ required: string[] }> } }).choice.enum,
+  ).toEqual([{ required: ["z", "a"] }, { required: ["b", "a"] }]);
 });

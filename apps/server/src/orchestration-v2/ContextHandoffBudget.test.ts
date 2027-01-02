@@ -895,4 +895,189 @@ describe("handoff delivery", () => {
       assert.equal(calls, 0);
     }),
   );
+
+  it.effect(
+    "preserves the latest structured checkpoint under fallback coverage and coalesces duplicate file_change items across handoffs",
+    () =>
+      Effect.gen(function* () {
+        const duplicateOld: OrchestrationV2HistoricalMessage = {
+          ...message(
+            "item:fc-old",
+            "assistant",
+            "File change: apps/server/src/mcp/McpHttpServer.ts",
+          ),
+          kind: "file_change",
+        };
+        const duplicateNew: OrchestrationV2HistoricalMessage = {
+          ...message(
+            "item:fc-new",
+            "assistant",
+            "File change: apps/server/src/mcp/McpHttpServer.ts",
+          ),
+          kind: "file_change",
+        };
+        const checkpointText = [
+          "Structured Handoff Checkpoint:",
+          "## Goal: Keep prompt cache deterministic",
+          "## Modified Files: apps/server/src/mcp/McpHttpServer.ts",
+          "## Next Steps: Verify PR #523",
+        ].join("\n");
+        const first: OrchestrationV2ContextHandoff = {
+          ...handoff,
+          id: ContextHandoffId.make("handoff:batch-1"),
+          history: {
+            messages: [duplicateOld],
+            coverage: `Provider context handoff.\n${"x".repeat(3_000)}`,
+            omittedItems: 0,
+          },
+        };
+        const second: OrchestrationV2ContextHandoff = {
+          ...handoff,
+          id: ContextHandoffId.make("handoff:batch-2"),
+          history: {
+            messages: [duplicateNew, messages[1]!],
+            coverage: `Provider context handoff.\n${"y".repeat(3_000)}\n\n${checkpointText}`,
+            omittedItems: 0,
+          },
+        };
+        let captured: ProviderAdapter.ProviderAdapterV2HistoricalContext | undefined;
+        const persisted = new Map<string, OrchestrationV2ContextHandoff>();
+        const result = yield* deliverContextHandoffs({
+          handoffs: [first, second],
+          providerThread,
+          budget: 8_000,
+          alreadyDeliveredItemIds: new Set(),
+          inject: (history) =>
+            Effect.sync(() => {
+              captured = history;
+              return true;
+            }),
+          persist: (value) =>
+            Effect.sync(() => {
+              persisted.set(value.id, value);
+            }),
+        });
+        assert.equal(result.context, "");
+        assert.isDefined(captured);
+        assert.include(captured.context, "detailed coverage references omitted");
+        assert.include(captured.context, "Structured Handoff Checkpoint:");
+        assert.include(captured.context, "Verify PR #523");
+        assert.notInclude(
+          captured.messages.map((item) => item.itemId),
+          duplicateOld.itemId,
+        );
+        assert.include(
+          captured.messages.map((item) => item.itemId),
+          duplicateNew.itemId,
+        );
+        assert.include(
+          persisted.get(first.id)?.delivery?.omittedItemIds ?? [],
+          duplicateOld.itemId,
+        );
+        assert.isAtMost(historyCost(captured.messages, captured.context), 8_000);
+      }),
+  );
+
+  it.effect("retains the source thread when a fork delta has no selected messages", () =>
+    Effect.gen(function* () {
+      const forkThreadId = ThreadId.make("thread:fully-omitted-fork");
+      const omittedItemId = TurnItemId.make("item:fork-omitted");
+      const coverage = handoffCoverage({
+        threadId: forkThreadId,
+        coveredRunOrdinals: { from: 1, to: 1 },
+        items: [],
+      });
+      const result = yield* deliverContextHandoffs({
+        handoffs: [
+          {
+            ...handoff,
+            strategy: "fork_delta_summary",
+            history: {
+              messages: [],
+              coverage: `${coverage}\n${"x".repeat(4_000)}`,
+              omittedItems: 1,
+              omittedItemIds: [omittedItemId],
+            },
+          },
+        ],
+        providerThread,
+        budget: 4_000,
+        alreadyDeliveredItemIds: new Set(),
+        persist: () => Effect.void,
+      });
+
+      assert.include(result.context, "detailed coverage references omitted");
+      assert.include(result.context, `threadId:"${forkThreadId}"`);
+      assert.include(result.context, omittedItemId);
+    }),
+  );
+
+  it.effect(
+    "preserves cross-thread file_change attribution and multi-source recovery pointers under fallback coverage",
+    () =>
+      Effect.gen(function* () {
+        const forkThreadId = ThreadId.make("thread:fork-source");
+        const ancestorThreadId = ThreadId.make("thread:fork-ancestor");
+        const omittedAncestorItemId = TurnItemId.make("item:fc-ancestor-omitted");
+        const completedMain: OrchestrationV2HistoricalMessage = {
+          ...message("item:fc-main-ok", "assistant", "File change: src/shared.ts"),
+          status: "completed",
+          kind: "file_change",
+        };
+        const failedMain: OrchestrationV2HistoricalMessage = {
+          ...message("item:fc-main-fail", "assistant", "File change: src/shared.ts"),
+          status: "failed",
+          kind: "file_change",
+        };
+        const completedFork: OrchestrationV2HistoricalMessage = {
+          ...message("item:fc-fork-ok", "assistant", "File change: src/shared.ts"),
+          threadId: forkThreadId,
+          status: "completed",
+          kind: "file_change",
+        };
+        const h1: OrchestrationV2ContextHandoff = {
+          ...handoff,
+          id: ContextHandoffId.make("handoff:multi-1"),
+          history: {
+            messages: [completedMain, failedMain],
+            coverage: `Main handoff.\n${"x".repeat(3_000)}`,
+            omittedItems: 0,
+          },
+        };
+        const h2 = decodeHandoff({
+          ...handoff,
+          id: ContextHandoffId.make("handoff:multi-2"),
+          strategy: "fork_delta_summary",
+          history: {
+            messages: [completedFork],
+            coverage: `Fork handoff.\n${"y".repeat(3_000)}`,
+            omittedItems: 1,
+            omittedItemIds: [omittedAncestorItemId],
+            omittedItemThreads: { [omittedAncestorItemId]: ancestorThreadId },
+          },
+        });
+        let captured: ProviderAdapter.ProviderAdapterV2HistoricalContext | undefined;
+        yield* deliverContextHandoffs({
+          handoffs: [h1, h2],
+          providerThread,
+          budget: 8_000,
+          alreadyDeliveredItemIds: new Set(),
+          inject: (history) =>
+            Effect.sync(() => {
+              captured = history;
+              return true;
+            }),
+          persist: () => Effect.void,
+        });
+        assert.isDefined(captured);
+        const ids = captured.messages.map((item) => item.itemId);
+        assert.include(ids, completedMain.itemId);
+        assert.include(ids, failedMain.itemId);
+        assert.include(ids, completedFork.itemId);
+        assert.include(captured.context, forkThreadId);
+        assert.include(captured.context, threadId);
+        assert.include(captured.context, `${omittedAncestorItemId} (thread ${ancestorThreadId})`);
+        assert.include(captured.context, 'threadId:"<source threadId>"');
+      }),
+  );
 });

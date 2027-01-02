@@ -1,5 +1,6 @@
 import type {
   OrchestrationV2ContextHandoff,
+  OrchestrationV2HistoricalMessage,
   OrchestrationV2ProviderThread,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -24,6 +25,56 @@ export const isSlashCommandMessage = (message: {
 /** The provider prompt for a turn that carries inline context ahead of the user's text. */
 export const withInlineContext = (context: string, userText: string): string =>
   context === "" ? userText : `${context}\n\nUser message:\n${userText}`;
+
+const CHECKPOINT_HEADER = "Structured Handoff Checkpoint:";
+
+function latestStructuredCheckpoint(
+  handoffs: ReadonlyArray<OrchestrationV2ContextHandoff>,
+): string | undefined {
+  for (let index = handoffs.length - 1; index >= 0; index -= 1) {
+    const coverage = handoffs[index]?.history?.coverage;
+    if (!coverage) continue;
+    const markerIndex = coverage.indexOf(CHECKPOINT_HEADER);
+    if (markerIndex !== -1) {
+      return coverage.slice(markerIndex).trim();
+    }
+  }
+  return undefined;
+}
+
+function coalesceBatchFileChanges(messages: ReadonlyArray<OrchestrationV2HistoricalMessage>): {
+  readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
+  readonly supersededIds: ReadonlyArray<string>;
+} {
+  // Key by (threadId, text) so cross-thread edits stay attributed to each source thread, and
+  // never let a failed/incomplete later attempt erase an earlier completed edit.
+  const laterCompletedKeys = new Set<string>();
+  const laterAnyKeys = new Set<string>();
+  const supersededIndices = new Set<number>();
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]!;
+    if (message.kind !== "file_change") continue;
+    const key = `${message.threadId}\0${message.text}`;
+    const isCompleted = message.status === "completed";
+    if (isCompleted ? laterCompletedKeys.has(key) : laterAnyKeys.has(key)) {
+      supersededIndices.add(index);
+    }
+    laterAnyKeys.add(key);
+    if (isCompleted) laterCompletedKeys.add(key);
+  }
+  if (supersededIndices.size === 0) return { messages, supersededIds: [] };
+  const kept: Array<OrchestrationV2HistoricalMessage> = [];
+  const supersededIds: Array<string> = [];
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]!;
+    if (supersededIndices.has(index)) {
+      supersededIds.push(message.itemId);
+    } else {
+      kept.push(message);
+    }
+  }
+  return { messages: kept, supersededIds };
+}
 
 const NOTHING_INLINE = {
   context: "",
@@ -60,6 +111,25 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     if (pending.length === 0 || (input.deferInline && input.inject === undefined))
       return NOTHING_INLINE;
     const budget = typeof input.budget === "number" ? input.budget : yield* input.budget;
+    const sourceThreadIds = new Set<string>();
+    const itemThreads = new Map<string, string>();
+    for (const handoff of pending) {
+      const history = handoff.history;
+      const sourceThreadId =
+        /^Provider context handoff\. Thread: (.+?)\. Covered app runs: /u.exec(
+          history?.coverage ?? "",
+        )?.[1] ?? handoff.threadId;
+      sourceThreadIds.add(sourceThreadId);
+      for (const message of history?.messages ?? []) {
+        sourceThreadIds.add(message.threadId);
+        itemThreads.set(message.itemId, message.threadId);
+      }
+      for (const id of history?.omittedItemIds ?? []) {
+        const threadId = history?.omittedItemThreads?.[id] ?? itemThreads.get(id) ?? sourceThreadId;
+        sourceThreadIds.add(threadId);
+        itemThreads.set(id, threadId);
+      }
+    }
     let coverage = pending
       .map(
         (handoff) =>
@@ -69,18 +139,32 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
           }`,
       )
       .join("\n");
-    if (measureHistoryCost([], coverage) > Math.min(4_000, budget / 2)) {
+    const coverageCap = Math.min(4_000, budget / 2);
+    if (measureHistoryCost([], coverage) > coverageCap) {
       const strategies = Array.from(new Set(pending.map((handoff) => handoff.strategy)));
-      coverage = `Context handoff (${strategies.join(", ")}). ${pending.length} handoff records; detailed coverage references omitted. Recover an omitted item only when the request needs it, with thread_read({threadId:"${input.providerThread.appThreadId ?? pending[0]!.threadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Follow fork/handoff source references in activity. Items included below need no read.`;
+      const sources = [...sourceThreadIds];
+      const recoveryHint =
+        sources.length > 1
+          ? `Source threads: ${sources.slice(0, 6).join(", ")}. Recover an omitted item only when the request needs it, using that item's source threadId with thread_read({threadId:"<source threadId>",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null.`
+          : `Recover an omitted item only when the request needs it, with thread_read({threadId:"${sources[0]}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null.`;
+      const fallback = `Context handoff (${strategies.join(", ")}). ${pending.length} handoff records; detailed coverage references omitted. ${recoveryHint} Follow fork/handoff source references in activity. Items included below need no read.`;
+      const checkpoint = latestStructuredCheckpoint(pending);
+      const withCheckpoint = checkpoint ? `${fallback}\n\n${checkpoint}` : fallback;
+      coverage = measureHistoryCost([], withCheckpoint) <= coverageCap ? withCheckpoint : fallback;
     }
     const seen = new Set(input.alreadyDeliveredItemIds);
-    const messages = pending
+    const dedupedMessages = pending
       .flatMap((handoff) => handoff.history?.messages ?? [])
       .filter((message) => {
         if (seen.has(message.itemId)) return false;
         seen.add(message.itemId);
         return true;
       });
+    const coalesced =
+      pending.length > 1
+        ? coalesceBatchFileChanges(dedupedMessages)
+        : { messages: dedupedMessages, supersededIds: [] };
+    const messages = coalesced.messages;
     const oldContext = pending
       .filter((handoff) => handoff.history === undefined)
       .map((handoff) => handoff.summaryText)
@@ -89,11 +173,18 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       oldContext && measureHistoryCost([], `${coverage}\n${oldContext}`) + 512 <= budget
         ? `${coverage}\n${oldContext}`
         : coverage;
+    const priorOmittedIds = [
+      ...pending.flatMap((handoff) => handoff.history?.omittedItemIds ?? []),
+      ...coalesced.supersededIds,
+    ];
     const selected = selectHistory({
       messages,
       coverage: fullCoverage,
-      omittedItems: pending.reduce((sum, handoff) => sum + (handoff.history?.omittedItems ?? 0), 0),
-      omittedItemIds: pending.flatMap((handoff) => handoff.history?.omittedItemIds ?? []),
+      omittedItems:
+        pending.reduce((sum, handoff) => sum + (handoff.history?.omittedItems ?? 0), 0) +
+        coalesced.supersededIds.length,
+      omittedItemIds: priorOmittedIds,
+      ...(sourceThreadIds.size > 1 ? { itemThreads } : {}),
       budget,
     });
     const historyCost = measureHistoryCost(selected.messages, selected.context);
@@ -101,7 +192,7 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       if (input.deferInline) return NOTHING_INLINE;
       return yield* new ContextHandoffBudgetError();
     }
-    const omittedItemIds = new Set(selected.omittedItemIds);
+    const omittedItemIds = new Set([...coalesced.supersededIds, ...selected.omittedItemIds]);
     const persist = (status: "pending" | "injected" | "inline") =>
       Effect.forEach(
         pending,
