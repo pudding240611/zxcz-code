@@ -274,6 +274,22 @@ describe("GhosttyTerminalSurface visibility", () => {
     vi.restoreAllMocks();
   });
 
+  it("preserves the PTY grid while fitting a passive mirror into a smaller viewport", async () => {
+    const harness = createHarness();
+    const onReply = vi.fn();
+    const surface = await harness.create({ onReply });
+    const local = { cols: surface.cols, rows: surface.rows };
+    const shared = { cols: local.cols + 20, rows: local.rows + 10 };
+
+    surface.setSharedGrid(shared, true);
+    expect(surface).toMatchObject(shared);
+    surface.write(`\x1b[${shared.rows};${shared.cols}H\x1b[6n`);
+    expect(onReply).toHaveBeenCalledWith(`\x1b[${shared.rows};${shared.cols}R`);
+
+    surface.setSharedGrid(shared, false);
+    expect(surface).toMatchObject(local);
+  });
+
   it("preserves shell Ctrl+A and ordinary application navigation", async () => {
     vi.stubGlobal("navigator", { platform: "Linux x86_64" });
     const harness = createHarness();

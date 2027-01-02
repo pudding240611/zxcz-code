@@ -267,6 +267,8 @@ export const TerminalAttachInput = Schema.Struct({
   resume: Schema.optional(Schema.Boolean),
   // Snapshots carry only the history a client this bounded keeps; older servers ignore it.
   maxHistoryBytes: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  // Declares that this client understands passive read-only mirror mode and explicit claimControl.
+  supportsExplicitControl: Schema.optional(Schema.Boolean),
 });
 export type TerminalAttachInput = typeof TerminalAttachInput.Type;
 
@@ -322,6 +324,9 @@ export const TerminalResizeInput = Schema.Struct({
 });
 export type TerminalResizeInput = Schema.Codec.Encoded<typeof TerminalResizeInput>;
 
+export const TerminalClaimControlInput = TerminalSessionInput;
+export type TerminalClaimControlInput = Schema.Codec.Encoded<typeof TerminalClaimControlInput>;
+
 export const TerminalClearInput = TerminalSessionInput;
 export type TerminalClearInput = Schema.Codec.Encoded<typeof TerminalClearInput>;
 
@@ -356,6 +361,9 @@ export const TerminalSessionSnapshot = Schema.Struct({
   // The PTY grid every renderer of this terminal should draw; absent from older servers.
   cols: Schema.optional(TerminalColsSchema),
   rows: Schema.optional(TerminalRowsSchema),
+  // Explicit control ownership: current controlling viewer id and this stream's own viewer id.
+  ownerClientId: Schema.optional(Schema.NullOr(Schema.String)),
+  viewerId: Schema.optional(Schema.String),
   // Why the shell failed to start, kept so later attachments can show it.
   error: Schema.optional(Schema.String.check(Schema.isNonEmpty())),
 });
@@ -456,6 +464,8 @@ const TerminalActivityEvent = Schema.Struct({
   // Shared PTY grid changes ride on activity because older clients reject unknown event types.
   cols: Schema.optional(TerminalColsSchema),
   rows: Schema.optional(TerminalRowsSchema),
+  // Control ownership updates also ride on activity for backward compatibility.
+  ownerClientId: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
 export const TerminalEvent = Schema.Union([

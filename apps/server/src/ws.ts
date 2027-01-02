@@ -3945,7 +3945,7 @@ export const layerWsRpc = (
         [WS_METHODS.reviewGetBranchCommits]: (input) => review.getBranchCommits(input),
         [WS_METHODS.reviewGetDiffPreview]: (input) => review.getDiffPreview(input),
         [WS_METHODS.reviewGetDiffFileContents]: (input) => review.getDiffFileContents(input),
-        [WS_METHODS.terminalOpen]: Effect.fn("ws.terminal.open")(function* (input) {
+        [WS_METHODS.terminalOpen]: Effect.fn("ws.terminal.open")(function* (input, metadata) {
           if (yield* isRemoteWorkspaceTarget(input)) {
             return yield* new TerminalCwdStatError({
               cwd: input.cwd ?? input.worktreePath ?? "remote-workspace",
@@ -3954,7 +3954,7 @@ export const layerWsRpc = (
           }
           const launch = yield* prepareTerminalLaunch(input);
           return yield* terminalManager
-            .open(launch.input)
+            .open(launch.input, terminalViewerId(metadata))
             .pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, launch.recover));
         }),
         [WS_METHODS.terminalAttach]: (input, metadata) =>
@@ -3976,6 +3976,8 @@ export const layerWsRpc = (
           terminalManager.write(input, terminalViewerId(metadata)),
         [WS_METHODS.terminalResize]: (input, metadata) =>
           terminalManager.resize(input, terminalViewerId(metadata)),
+        [WS_METHODS.terminalClaimControl]: (input, metadata) =>
+          terminalManager.claimControl(input, terminalViewerId(metadata)),
         [WS_METHODS.terminalClear]: (input) => terminalManager.clear(input),
         [WS_METHODS.terminalClose]: (input) => terminalManager.close(input),
         [WS_METHODS.terminalObserve]: (input) =>

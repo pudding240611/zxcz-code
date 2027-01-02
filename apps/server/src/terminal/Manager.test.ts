@@ -783,6 +783,10 @@ it.layer(
         undefined,
         "narrow",
       );
+      yield* manager.claimControl(
+        { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID },
+        "narrow",
+      );
       const process = ptyAdapter.processes[0]!;
 
       yield* manager.resize(
@@ -823,6 +827,10 @@ it.layer(
         openInput({ cols: 54, rows: 15 }),
         () => Effect.void,
         undefined,
+        "phone",
+      );
+      yield* manager.claimControl(
+        { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID },
         "phone",
       );
       const process = ptyAdapter.processes[0]!;
@@ -867,7 +875,7 @@ it.layer(
 
       yield* write(DEFAULT_TERMINAL_ID, "first", modeReply, true);
       yield* write(DEFAULT_TERMINAL_ID, "second", modeReply, true);
-      yield* write(DEFAULT_TERMINAL_ID, "second", "iHELLO");
+      yield* write(DEFAULT_TERMINAL_ID, "first", "iHELLO");
       yield* write("other", "second", modeReply, true);
       expect(shared!.writes).toEqual([modeReply, "iHELLO"]);
       expect(other!.writes).toEqual([modeReply]);
@@ -880,34 +888,36 @@ it.layer(
     }),
   );
 
-  it.effect("moves query replies off a viewer that falls behind until it catches up", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager();
-      const input = openInput();
-      const stalled = yield* Stream.toPull(manager.attachOutputStream(input, "stalled"));
-      yield* stalled;
-      const process = ptyAdapter.processes[0]!;
-      const write = (viewerId: string, data: string) =>
-        manager.write(
-          { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID, data, reply: true },
-          viewerId,
-        );
+  it.effect(
+    "moves query replies off a controller that falls behind and restores them on resync",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager();
+        const input = { ...openInput(), supportsExplicitControl: true };
+        const stalled = yield* Stream.toPull(manager.attachOutputStream(input, "stalled"));
+        yield* stalled;
+        const process = ptyAdapter.processes[0]!;
+        const write = (viewerId: string, data: string) =>
+          manager.write(
+            { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID, data, reply: true },
+            viewerId,
+          );
 
-      yield* publishPastOutputBudget(manager, process);
-      yield* write("stalled", "\x1b[1;1R");
-      yield* stalled;
-      yield* write("stalled", "\x1b[2;1R");
-      const stopLive = yield* manager.attachStream(input, () => Effect.void, undefined, "live");
-      yield* Effect.addFinalizer(() => Effect.sync(stopLive));
-      yield* write("live", "\x1b[2;2R");
+        yield* publishPastOutputBudget(manager, process);
+        yield* write("stalled", "\x1b[1;1R");
+        yield* stalled;
+        yield* write("stalled", "\x1b[2;1R");
+        const stopLive = yield* manager.attachStream(input, () => Effect.void, undefined, "live");
+        yield* Effect.addFinalizer(() => Effect.sync(stopLive));
+        yield* write("live", "\x1b[2;2R");
 
-      yield* publishPastOutputBudget(manager, process);
-      yield* write("stalled", "\x1b[3;1R");
-      yield* write("live", "\x1b[3;2R");
-      yield* stalled;
-      yield* write("stalled", "\x1b[4;1R");
-      expect(process.writes).toEqual(["\x1b[2;1R", "\x1b[3;2R"]);
-    }),
+        yield* publishPastOutputBudget(manager, process);
+        yield* write("stalled", "\x1b[3;1R");
+        yield* write("live", "\x1b[3;2R");
+        yield* stalled;
+        yield* write("stalled", "\x1b[4;1R");
+        expect(process.writes).toEqual(["\x1b[2;1R", "\x1b[3;2R", "\x1b[4;1R"]);
+      }),
   );
 
   it.effect("keeps query replies with a viewer when one of its output streams ends", () =>
@@ -918,6 +928,10 @@ it.layer(
       yield* Effect.addFinalizer(() => Effect.sync(stopOther));
       const kept = yield* Stream.toPull(manager.attachOutputStream(input, "owner"));
       yield* kept;
+      yield* manager.claimControl(
+        { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID },
+        "owner",
+      );
       const write = (viewerId: string, data: string) =>
         manager.write(
           { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID, data, reply: true },
@@ -3795,6 +3809,10 @@ it.layer(
           manager.attachOutputStream(openInput({ cols: 54, rows: 15 }), "narrow"),
         );
         expect(yield* pull).toMatchObject([{ type: "snapshot" }]);
+        yield* manager.claimControl(
+          { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID },
+          "narrow",
+        );
         expect(process.resizeCalls.at(-1)).toEqual({ cols: 54, rows: 15 });
         // Overflow releases the inner subscription before any recovery pull.
         yield* publishPastOutputBudget(manager, process);
@@ -3847,6 +3865,7 @@ it.layer(
           ...fullSnapshot,
           snapshot: {
             ...fullSnapshot.snapshot,
+            viewerId: "bounded",
             history: retainedTerminalHistory(fullSnapshot.snapshot.history, maxHistoryBytes),
           },
         });

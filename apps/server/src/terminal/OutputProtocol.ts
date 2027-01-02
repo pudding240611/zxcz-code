@@ -45,7 +45,7 @@ const queuedSize = (event: TerminalEvent | TerminalAttachStreamEvent) =>
     : event.type === "error"
       ? byteLengthOf(event.message)
       : event.type === "activity"
-        ? byteLengthOf(event.label)
+        ? byteLengthOf(event.label) + byteLengthOf(event.ownerClientId)
         : event.type === "cleared"
           ? byteLengthOf(event.pendingControlSequence)
           : "snapshot" in event
@@ -54,7 +54,9 @@ const queuedSize = (event: TerminalEvent | TerminalAttachStreamEvent) =>
               byteLengthOf(event.snapshot.history) +
               byteLengthOf(event.snapshot.cwd) +
               byteLengthOf(event.snapshot.worktreePath) +
-              byteLengthOf(event.snapshot.label)
+              byteLengthOf(event.snapshot.label) +
+              byteLengthOf(event.snapshot.ownerClientId) +
+              byteLengthOf(event.snapshot.viewerId)
             : 0);
 
 // Byte-windowed streams carry TerminalAttachStreamEvent, whose encoded form is the

@@ -1,7 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
-import { useAtomMount, useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@effect/atom-react";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { m } from "../i18n/messages";
 import {
@@ -95,6 +95,7 @@ import { readEnvironmentScope } from "../state/session";
 import { terminalEnvironment } from "../state/terminal";
 import { useEnvironmentScope } from "../state/session";
 import { openTerminalLinkInPreview } from "./preview/openTerminalLinkInPreview";
+import { TerminalControlBar } from "./terminal/TerminalControlBar";
 import { terminalInputWriter } from "./terminal/terminalInputWriter";
 import { useAtomCommand } from "../state/use-atom-command";
 import { preventTerminalCloseShortcut } from "../lib/terminalCloseShortcut";
@@ -462,10 +463,18 @@ const isTerminalProcessChanged = Schema.is(TerminalProcessChangedError);
 function writableSessionGeneration(
   session: TerminalSessionState,
   canOperate: boolean,
+  reply = false,
 ): number | null {
-  return canOperate && session.version > 0 && session.status === "running"
+  return canOperate &&
+    session.version > 0 &&
+    session.status === "running" &&
+    (session.hasControl || reply)
     ? session.output.generation
     : null;
+}
+
+function isPassiveReadOnlyMirror(session: TerminalSessionState): boolean {
+  return session.version > 0 && session.status === "running" && !session.hasControl;
 }
 
 export function shouldHandleTerminalExit(
@@ -615,6 +624,11 @@ function TerminalSessionViewport({
   const runTerminalResize = useAtomCommand(terminalEnvironment.resize, {
     reportFailure: false,
   });
+  const runClaimControl = useAtomCommand(terminalEnvironment.claimControl);
+  const canClaimControl = useAtomValue(
+    terminalEnvironment.claimControl.permissionAtom(environmentId),
+  );
+  const [takingControl, setTakingControl] = useState(false);
   const hasHandledExitRef = useRef(false);
   const selectionActionRequestIdRef = useRef(0);
   const readKeybindings = useEffectEvent(() => keybindings);
@@ -647,13 +661,14 @@ function TerminalSessionViewport({
     threadId,
     terminalId,
     cwd,
+    supportsExplicitControl: true,
     ...(worktreePath !== undefined ? { worktreePath } : {}),
     ...(runtimeEnv ? { env: runtimeEnv } : {}),
     ...(providerInstanceId ? { providerInstanceId } : {}),
   });
   // Attaching starts with the viewport, while the WASM surface is still loading;
   // the surface reads the session itself, so output chunks never re-render here.
-  useAtomMount(terminalSessionAtom);
+  const readOnlyMirror = useAtomValue(terminalSessionAtom, isPassiveReadOnlyMirror);
   const readTerminalSession = useEffectEvent(() => appAtomRegistry.get(terminalSessionAtom));
   const subscribeTerminalSession = useEffectEvent(
     (listener: (session: TerminalSessionState) => void) =>
@@ -705,9 +720,15 @@ function TerminalSessionViewport({
       openTerminalLinkInPreview({ url, threadRef, openPreview, fallbackToBrowser, forceBrowser }),
   );
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- sets the terminal input's readOnly from the operate grant and consumes a pending focus request
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- synchronizes the input with terminal permissions and consumes a pending focus request
   useLayoutEffect(() => {
-    if (terminalRef.current) terminalRef.current.input.readOnly = !canOperateTerminal;
+    const terminal = terminalRef.current;
+    if (terminal) {
+      const session = readTerminalSession();
+      const readOnly = !(canOperateTerminal && session.hasControl);
+      terminal.input.readOnly = readOnly;
+      terminal.setSharedGrid(session.grid, readOnly);
+    }
     if (canOperateTerminal && visibleRef.current)
       consumePendingTerminalFocus(threadRef, terminalId);
   }, [canOperateTerminal, terminalId, threadRef]);
@@ -787,14 +808,14 @@ function TerminalSessionViewport({
       setupTerminal = terminal;
       terminalRef.current = terminal;
       terminal.input.setAttribute("data-workspace-focus-default", "");
-      terminal.input.readOnly = !hasTerminalWriteAccess();
+      const latestSession = readTerminalSession();
+      terminal.input.readOnly = !(hasTerminalWriteAccess() && latestSession.hasControl);
       // Reapply font settings hydrated during loading, when terminalRef was null.
       const currentFont = terminalFontRef.current;
       if (currentFont.family !== setupFont.family || currentFont.size !== setupFont.size) {
         void terminal.setFont(terminalFontOptions(currentFont.family, currentFont.size));
       }
-      const latestSession = readTerminalSession();
-      terminal.setSharedGrid(latestSession.grid);
+      terminal.setSharedGrid(latestSession.grid, terminal.input.readOnly);
       const initialOutput = readTerminalOutputUpdate(
         latestSession.output,
         INITIAL_TERMINAL_OUTPUT_CURSOR,
@@ -811,7 +832,11 @@ function TerminalSessionViewport({
       let resizeGeneration = writableSessionGeneration(latestSession, hasTerminalWriteAccess());
       setupCleanups.push(
         subscribeTerminalSession((session) => {
-          const nextResizeGeneration = writableSessionGeneration(session, hasTerminalWriteAccess());
+          const canOperate = hasTerminalWriteAccess();
+          if (session.hasControl !== previousSession.hasControl) {
+            terminal.input.readOnly = !(canOperate && session.hasControl);
+          }
+          const nextResizeGeneration = writableSessionGeneration(session, canOperate);
           if (nextResizeGeneration !== resizeGeneration) {
             resizeGeneration = nextResizeGeneration;
             // The first fit can precede authorization/attach; replay the grid for each writable session, including
@@ -820,7 +845,7 @@ function TerminalSessionViewport({
           }
           const previous = previousSession;
           previousSession = session;
-          terminal.setSharedGrid(session.grid);
+          terminal.setSharedGrid(session.grid, !(canOperate && session.hasControl));
           synchronizeTerminalStatus(terminal, session.status, session.version);
           outputCursorRef.current = synchronizeTerminalSession(
             terminal,
@@ -946,7 +971,7 @@ function TerminalSessionViewport({
             terminalContextMenuItems({
               hasSelection: selectionAction !== null,
               canAddToChat: canAddSelectionToChat(),
-              readOnly: !hasTerminalWriteAccess(),
+              readOnly: !(hasTerminalWriteAccess() && readTerminalSession().hasControl),
             }),
             { x: event.clientX, y: event.clientY },
             contextMenuSourceOf(event),
@@ -1006,7 +1031,8 @@ function TerminalSessionViewport({
         // The server rejects input until the shell runs, and each rejection would print an error.
         // Input belongs to the shell and surface it was typed into; a restart the client has seen drops what is left.
         const session = readTerminalSession();
-        const generation = writableSessionGeneration(session, hasTerminalWriteAccess());
+        const reply = kind === "reply";
+        const generation = writableSessionGeneration(session, hasTerminalWriteAccess(), reply);
         const lifecycleVersion = session.lifecycleVersion;
         if (generation === null) return;
         const writeInput = terminalInputWriter(
@@ -1025,12 +1051,12 @@ function TerminalSessionViewport({
             const currentSession = appAtomRegistry.get(terminalSessionAtom);
             if (
               currentSession.lifecycleVersion !== lifecycleVersion ||
-              writableSessionGeneration(currentSession, canWriteInput()) !== generation
+              writableSessionGeneration(currentSession, canWriteInput(), reply) !== generation
             ) {
               return "not-dispatched";
             }
             const expectedPid =
-              framing && session.supportsConditionalWrites ? session.pid : undefined;
+              (framing || reply) && session.supportsConditionalWrites ? session.pid : undefined;
             if (expectedPid === null) return "not-dispatched";
             const result = await writeInputChunk(chunk, kind, {
               ...(kind ? {} : framing),
@@ -1294,12 +1320,32 @@ function TerminalSessionViewport({
       containerRef.current = null;
     };
   };
+  const handleTakeControl = async () => {
+    setTakingControl(true);
+    const result = await runClaimControl({
+      environmentId,
+      input: { threadId, terminalId },
+    });
+    setTakingControl(false);
+    if (result._tag === "Success") {
+      terminalRef.current?.focus();
+    }
+  };
+
   return (
-    <div
-      ref={attachContainer}
-      tabIndex={-1}
-      className="relative h-full w-full overflow-hidden bg-(--terminal-background)"
-    />
+    <div className="flex h-full w-full flex-col overflow-hidden bg-(--terminal-background)">
+      <div
+        ref={attachContainer}
+        tabIndex={-1}
+        className="relative min-h-0 flex-1 w-full overflow-hidden bg-(--terminal-background)"
+      />
+      <TerminalControlBar
+        readOnlyMirror={canOperateTerminal && readOnlyMirror}
+        takingControl={takingControl}
+        canTakeControl={canClaimControl}
+        onTakeControl={() => void handleTakeControl()}
+      />
+    </div>
   );
 }
 

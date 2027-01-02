@@ -39,6 +39,9 @@ export interface TerminalSessionState {
   readonly output: TerminalOutputState;
   /** Null when the server predates shared terminal geometry. */
   readonly grid: TerminalGrid | null;
+  readonly ownerClientId: string | null;
+  readonly viewerId: string | null;
+  readonly hasControl: boolean;
   readonly status: TerminalSessionSnapshot["status"] | "closed";
   readonly error: string | null;
   readonly hasRunningSubprocess: boolean;
@@ -52,6 +55,9 @@ export interface TerminalBufferState {
   readonly supportsConditionalWrites: boolean;
   readonly output: TerminalOutputState;
   readonly grid: TerminalGrid | null;
+  readonly ownerClientId: string | null;
+  readonly viewerId: string | null;
+  readonly hasControl: boolean;
   readonly status: TerminalSessionSnapshot["status"] | "closed";
   readonly error: string | null;
   readonly updatedAt: string | null;
@@ -83,6 +89,9 @@ export const EMPTY_TERMINAL_BUFFER_STATE = Object.freeze<TerminalBufferState>({
   supportsConditionalWrites: false,
   output: EMPTY_TERMINAL_OUTPUT_STATE,
   grid: null,
+  ownerClientId: null,
+  viewerId: null,
+  hasControl: true,
   status: "closed",
   error: null,
   updatedAt: null,
@@ -96,6 +105,9 @@ export const EMPTY_TERMINAL_SESSION_STATE = Object.freeze<TerminalSessionState>(
   supportsConditionalWrites: false,
   output: EMPTY_TERMINAL_OUTPUT_STATE,
   grid: null,
+  ownerClientId: null,
+  viewerId: null,
+  hasControl: true,
   status: "closed",
   error: null,
   hasRunningSubprocess: false,
@@ -117,16 +129,27 @@ export function nextTerminalAttachSeedState(): TerminalBufferState {
   };
 }
 
+function resolveHasControl(viewerId: string | null, ownerClientId: string | null): boolean {
+  if (viewerId === null || ownerClientId === null) return true;
+  return ownerClientId === viewerId;
+}
+
 function terminalBufferStateFromSnapshot(
   snapshot: TerminalSessionSnapshot,
   maxBufferBytes: number,
   current: TerminalBufferState = EMPTY_TERMINAL_BUFFER_STATE,
 ): TerminalBufferState {
+  const viewerId = snapshot.viewerId ?? current.viewerId;
+  const ownerClientId =
+    snapshot.ownerClientId !== undefined ? snapshot.ownerClientId : current.ownerClientId;
   return {
     pid: snapshot.pid,
     supportsConditionalWrites: snapshot.supportsConditionalWrites === true,
     output: resetOutput(current.output, snapshot, maxBufferBytes),
     grid: nextGrid(current.grid, snapshot),
+    ownerClientId,
+    viewerId,
+    hasControl: resolveHasControl(viewerId, ownerClientId),
     status: snapshot.status,
     error: snapshot.error ?? null,
     updatedAt: snapshot.updatedAt,
@@ -161,6 +184,9 @@ export function combineTerminalSessionState(
     supportsConditionalWrites: buffer.supportsConditionalWrites,
     output: buffer.output,
     grid: buffer.grid,
+    ownerClientId: buffer.ownerClientId,
+    viewerId: buffer.viewerId,
+    hasControl: buffer.hasControl,
     status: buffer.version > 0 ? buffer.status : (summary?.status ?? buffer.status),
     error: buffer.error,
     hasRunningSubprocess: summary?.hasRunningSubprocess ?? false,
@@ -234,7 +260,14 @@ export function applyTerminalAttachStreamEvent(
       };
     case "activity": {
       const grid = nextGrid(current.grid, event);
-      return grid === current.grid ? current : { ...current, grid };
+      const ownerClientId =
+        event.ownerClientId !== undefined ? event.ownerClientId : current.ownerClientId;
+      const hasControl = resolveHasControl(current.viewerId, ownerClientId);
+      return grid === current.grid &&
+        ownerClientId === current.ownerClientId &&
+        hasControl === current.hasControl
+        ? current
+        : { ...current, grid, ownerClientId, hasControl };
     }
   }
 }
