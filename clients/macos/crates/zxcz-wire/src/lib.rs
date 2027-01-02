@@ -1172,6 +1172,54 @@ pub fn thread_model_selection_with_options_command(
     })
 }
 
+pub fn thread_model_selection_exact_options_command(
+    thread_id: &str,
+    provider_instance_id: &str,
+    driver: &str,
+    model: &str,
+    options: &[WireModelOption],
+) -> Value {
+    let mut selection = serde_json::json!({
+        "provider": driver,
+        "instanceId": provider_instance_id,
+        "model": model,
+    });
+    let normalized: Vec<WireModelOption> = options
+        .iter()
+        .filter_map(|opt| {
+            let id = opt.id.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let value = match &opt.value {
+                WireModelOptionValue::Text(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    WireModelOptionValue::Text(trimmed.to_string())
+                }
+                WireModelOptionValue::Bool(b) => WireModelOptionValue::Bool(*b),
+            };
+            Some(WireModelOption {
+                id: id.to_string(),
+                value,
+            })
+        })
+        .collect();
+    if !normalized.is_empty()
+        && let Some(map) = selection.as_object_mut()
+    {
+        map.insert("options".to_string(), serde_json::json!(normalized));
+    }
+    serde_json::json!({
+        "type": "thread.model-selection.set",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "modelSelection": selection,
+    })
+}
+
 pub fn thread_rename_command(thread_id: &str, title: &str) -> Value {
     serde_json::json!({
         "type": "thread.metadata.update",
@@ -1706,6 +1754,42 @@ mod tests {
             Some("high"),
             Some("thought_level"),
             &[],
+        );
+
+        let exact = thread_model_selection_exact_options_command(
+            "t-1",
+            "codex-2",
+            "codex",
+            "gpt-6.2-sol",
+            &[
+                WireModelOption {
+                    id: "reasoningEffort".into(),
+                    value: WireModelOptionValue::Text("high".into()),
+                },
+                WireModelOption {
+                    id: "serviceTier".into(),
+                    value: WireModelOptionValue::Text("priority".into()),
+                },
+                WireModelOption {
+                    id: "ultracode".into(),
+                    value: WireModelOptionValue::Bool(true),
+                },
+                WireModelOption {
+                    id: "blank".into(),
+                    value: WireModelOptionValue::Text("   ".into()),
+                },
+            ],
+        );
+        assert_eq!(exact["type"], "thread.model-selection.set");
+        assert_eq!(exact["modelSelection"]["instanceId"], "codex-2");
+        assert_eq!(exact["modelSelection"]["model"], "gpt-6.2-sol");
+        assert_eq!(
+            exact["modelSelection"]["options"],
+            serde_json::json!([
+                { "id": "reasoningEffort", "value": "high" },
+                { "id": "serviceTier", "value": "priority" },
+                { "id": "ultracode", "value": true }
+            ])
         );
         assert_eq!(
             custom["modelSelection"]["options"],

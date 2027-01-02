@@ -136,6 +136,7 @@ private final class Core: ZxczClientCore, @unchecked Sendable {
         recordsLock.withLock { recordedForceStops }
     }
     var actionDispatchError: Error?
+    var actionReceiptSequence: UInt64?
     var dispatchMessageError: Error?
     var persistAttachmentsResponseOverride: String?
     var failEmptyDraftSave = false
@@ -239,6 +240,12 @@ private final class Core: ZxczClientCore, @unchecked Sendable {
                 recordedModelEdits.append((environmentId, threadId, providerInstanceId, driver, model, reasoningEffort, effortOptionId, preservedOptions))
             }
             return PreparedThreadAction(noPointer: .init())
+        case .setModelOptions(let providerInstanceId, let driver, let model, let options):
+            recordsLock.withLock {
+                recordedThreadEdits.append("\(threadId):\(edit)")
+                recordedModelEdits.append((environmentId, threadId, providerInstanceId, driver, model, nil, nil, options))
+            }
+            return PreparedThreadAction(noPointer: .init())
         case .setRuntimeMode(let mode):
             recordsLock.withLock {
                 recordedThreadEdits.append("\(threadId):\(edit)")
@@ -337,16 +344,17 @@ private final class Core: ZxczClientCore, @unchecked Sendable {
         preparedWrites += 1
         return PreparedThreadAction(noPointer: .init())
     }
-    override func dispatchPreparedThreadAction(action: PreparedThreadAction) throws {
+    override func dispatchPreparedThreadAction(action: PreparedThreadAction) throws -> UInt64? {
         if let seen = action as? Seen {
             recordsLock.withLock { dispatchedVisits.append(seen.thread) }
-            return
+            return nil
         }
         let gate = recordsLock.withLock { actionGate }
         gate?.hold()
         if let err = recordsLock.withLock({ actionDispatchError }) {
             throw err
         }
+        return recordsLock.withLock { actionReceiptSequence }
     }
     override func inspectServer(url: String, cfClientId: String?, cfClientSecret: String?) throws -> FfiServerDescriptor {
         recordsLock.withLock { startedExchanges += 1 }
@@ -2066,6 +2074,74 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     await drainObserver()
     precondition(!store.isActiveThreadModelSwitchPending)
 
+    // Exact option updates (e.g. Codex serviceTier=priority alongside reasoningEffort=high) dispatch via SetModelOptions,
+    // and sibling account switches preserve compatible options when passed.
+    let richOptions: [ThreadModelOptionDescriptor] = [
+        .init(id: "reasoningEffort", value: .text("high")),
+        .init(id: "serviceTier", value: .text("priority")),
+    ]
+    func deliverSelection(_ selection: FfiThreadModelSelection, sequence: UInt64) async {
+        obs.onThreadDelta(delta: .init(
+            visitId: store.selectedVisitId!, threadId: "t1",
+            metadata: .init(
+                title: "T1", status: .live, sequence: sequence, activeRunId: nil, activeRunStatus: nil,
+                providerInstanceId: selection.instanceId, modelLabel: selection.model, modelSelection: selection, runtimeMode: "auto",
+                interactionMode: "default", branch: nil, worktreePath: nil, latestRunOutputChars: 0,
+                telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+            ),
+            removedItemIds: [], upserts: [], textAppends: []
+        ))
+        await drainObserver()
+    }
+    core.actionReceiptSequence = 5
+    await store.setActiveThreadModelOptions(
+        providerInstanceId: "codex-work", driver: "codex", model: "gpt-6.3-astra", options: richOptions
+    )?.value
+    precondition(core.modelEdits.count == 5 && core.modelEdits[4].preservedOptions == richOptions.map(\.ffi))
+    // Until the thread reaches the receipt, edits and switches built on the old options must not dispatch,
+    // even when an unrelated event advances the thread.
+    await deliverSelection(sel3, sequence: 4)
+    precondition(store.isActiveThreadModelSwitchPending && store.isActiveThreadOptionEditPending)
+    precondition(store.setActiveThreadModelOptions(
+        providerInstanceId: "codex-work", driver: "codex", model: "gpt-6.3-astra", options: []
+    ) == nil)
+    precondition(store.selectActiveThreadModel(providerInstanceId: "codex-2", driver: "codex", model: "gpt-6.3-astra") == nil)
+    precondition(core.modelEdits.count == 5)
+    let sel3Rich = FfiThreadModelSelection(
+        instanceId: "codex-work", provider: "codex", model: "gpt-6.3-astra", options: richOptions.map(\.ffi)
+    )
+    await deliverSelection(sel3Rich, sequence: 5)
+    precondition(!store.isActiveThreadModelSwitchPending)
+    core.actionReceiptSequence = 7
+    await store.selectActiveThreadModel(
+        providerInstanceId: "codex-2", driver: "codex", model: "gpt-6.3-astra",
+        reasoningEffort: "high", effortOptionId: "reasoningEffort",
+        preservedOptions: [ThreadModelOptionDescriptor(id: "serviceTier", value: .text("priority")).ffi]
+    )?.value
+    precondition(core.modelEdits.count == 6 && core.modelEdits[5].instanceId == "codex-2" && core.modelEdits[5].effort == "high")
+    precondition(store.isActiveThreadModelSwitchPending)
+    // An unrelated event before the receipt still shows the old account and must keep the lock.
+    await deliverSelection(sel3Rich, sequence: 6)
+    precondition(store.isActiveThreadModelSwitchPending)
+    // Reaching the receipt settles the switch even if the server normalized the selection.
+    let normalized = FfiThreadModelSelection(instanceId: "codex-2", provider: "codex", model: "gpt-6.3-astra-normalized", options: [])
+    await deliverSelection(normalized, sequence: 7)
+    precondition(!store.isActiveThreadModelSwitchPending)
+    core.actionReceiptSequence = nil
+    let sel3b = FfiThreadModelSelection(instanceId: "codex-2", provider: "codex", model: "gpt-6.3-astra", options: richOptions.map(\.ffi))
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!, threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 4, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: sel3b.instanceId, modelLabel: "gpt-6.3-astra", modelSelection: sel3b, runtimeMode: "auto",
+            interactionMode: "default", branch: nil, worktreePath: nil, latestRunOutputChars: 0,
+            telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(!store.isActiveThreadModelSwitchPending)
+
     core.actionDispatchError = NSError(domain: "Fixture", code: 500, userInfo: [NSLocalizedDescriptionKey: "policy rejected auto mode"])
     await store.setActiveThreadRuntimeMode("auto")?.value
     precondition(store.primaryError?.contains("policy rejected auto mode") == true && store.errorBanner == nil)
@@ -2183,8 +2259,12 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
             .init(
                 slug: "gemini-4-neon", name: "Gemini 4 Neon",
                 reasoningOptionId: "thought_level",
-                reasoningOptions: [.init(id: "low", label: "Low"), .init(id: "high", label: "High")],
-                excludedReasoningOptionIds: []
+                reasoningOptions: [
+                    .init(id: "low", label: "Low", description: nil, isDefault: false),
+                    .init(id: "high", label: "High", description: nil, isDefault: false),
+                ],
+                excludedReasoningOptionIds: [],
+                optionDescriptors: []
             ),
         ]
     )
@@ -2307,7 +2387,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         authStatus: "authenticated", authType: nil, authLabel: nil, authEmail: nil,
         usageUnavailableMessage: nil,
         canAuthenticate: true, canLogout: true, canInstall: true, isDefault: false,
-        supportsPlanMode: true, models: [.init(slug: "gpt-5", name: "GPT-5", reasoningOptionId: nil, reasoningOptions: [], excludedReasoningOptionIds: [])]
+        supportsPlanMode: true, models: [.init(slug: "gpt-5", name: "GPT-5", reasoningOptionId: nil, reasoningOptions: [], excludedReasoningOptionIds: [], optionDescriptors: [])]
     )
     obs.onConfigUpdated(providers: [codexPersonal], quotaAccounts: [])
     await drainObserver()
@@ -2386,7 +2466,8 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
             .init(
                 slug: "mode-only", name: "Mode Only",
                 reasoningOptionId: nil, reasoningOptions: [],
-                excludedReasoningOptionIds: ["variant"]
+                excludedReasoningOptionIds: ["variant"],
+                optionDescriptors: []
             ),
         ]
     )

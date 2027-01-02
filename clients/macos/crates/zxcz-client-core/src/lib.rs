@@ -26,8 +26,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use phase2::{
     FfiDiffFile, FfiDiffHunk, FfiDiffLine, FfiDiffLineKind, FfiDiffRepository, FfiHostTelemetry,
     FfiOptimizationProposal, FfiParsedDiff, FfiProviderEntry, FfiProviderModel,
-    FfiProviderModelOptionChoice, FfiQuotaAccount, FfiQuotaWindow, FfiRenderedBlock,
-    FfiStyledSpan,
+    FfiProviderModelOptionChoice, FfiProviderModelOptionDescriptor, FfiQuotaAccount,
+    FfiQuotaWindow, FfiRenderedBlock, FfiStyledSpan,
 };
 use serde_json::Value;
 use zxcz_auth::{AuthClient, AuthError, CloudflareAccessToken};
@@ -1628,8 +1628,8 @@ impl ZxczClientCore {
     pub fn dispatch_prepared_thread_action(
         &self,
         action: Arc<PreparedThreadAction>,
-    ) -> Result<(), CoreError> {
-        self.execute_write(&action.0).map(|_| ())
+    ) -> Result<Option<u64>, CoreError> {
+        self.execute_write(&action.0).map(|receipt| receipt_sequence(&receipt))
     }
 
     pub fn thread_archive(&self, environment_id: String) -> Result<Arc<ThreadArchive>, CoreError> {
@@ -2730,6 +2730,11 @@ impl ZxczClientCore {
     }
 
 
+}
+
+/// Event sequence the command committed at; a live thread at or past it reflects the command.
+fn receipt_sequence(receipt: &Value) -> Option<u64> {
+    receipt.get("sequence").and_then(Value::as_u64)
 }
 
 const MAX_PENDING_THREAD_SNAPSHOTS: usize = 64;
