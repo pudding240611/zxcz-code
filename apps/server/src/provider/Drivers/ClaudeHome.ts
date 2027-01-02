@@ -10,49 +10,50 @@ import {
   withProviderPrivacyDefaults,
   scrubProviderHostEnvironment,
 } from "@t3tools/provider-core/server/instanceEnvironment";
-import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { readClaudeSettingsEnv } from "./ClaudeSkills.ts";
+import { readClaudeSettingsEnv, resolveClaudeHomePath } from "./ClaudeSkills.ts";
 
 const quotePath = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 
+const CLAUDE_NON_INTRUSIVE_LAUNCH_ENV_DEFAULTS: Readonly<Record<string, string>> = {
+  DISABLE_INSTALLATION_CHECKS: "1",
+  CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+};
+
+export function withClaudeLaunchDefaults(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  let result: NodeJS.ProcessEnv | undefined;
+  for (const [key, value] of Object.entries(CLAUDE_NON_INTRUSIVE_LAUNCH_ENV_DEFAULTS)) {
+    if (environment[key] === undefined) {
+      result ??= { ...environment };
+      result[key] = value;
+    }
+  }
+  return result ?? environment;
+}
+
 export const remoteClaudeSettingsJson = () =>
   `${JSON.stringify({ skipWebFetchPreflight: true })}\n`;
-
-export const resolveClaudeHomePath = Effect.fn("resolveClaudeHomePath")(function* (
-  config: Pick<ClaudeSettings, "homePath">,
-  environment?: NodeJS.ProcessEnv,
-): Effect.fn.Return<string, never, Path.Path> {
-  const path = yield* Path.Path;
-  const home = yield* HostProcess.HomeDirectory;
-  const homePath = config.homePath.trim();
-  if (homePath.length > 0) {
-    return path.resolve(expandHomePath(homePath, home));
-  }
-  // Inherited env vars are not shell-expanded, so a literal `~` stays literal.
-  const inherited = environment?.CLAUDE_CONFIG_DIR?.trim() ?? "";
-  if (inherited.length > 0) {
-    return path.resolve(inherited);
-  }
-  return path.resolve(path.join(home, ".claude"));
-});
 
 export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function* (
   config: Pick<ClaudeSettings, "homePath">,
   baseEnv?: NodeJS.ProcessEnv,
 ): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
-  const privacyEnv = withProviderPrivacyDefaults(
-    "claudeAgent",
-    baseEnv ?? scrubProviderHostEnvironment("claudeAgent"),
+  const privacyEnv = withClaudeLaunchDefaults(
+    withProviderPrivacyDefaults(
+      "claudeAgent",
+      baseEnv ?? scrubProviderHostEnvironment("claudeAgent"),
+    ),
   );
   // Prevent @anthropic-ai/claude-agent-sdk from falling back to "sdk-ts" on direct makeClaudeEnvironment callers.
   const resolvedBaseEnv: NodeJS.ProcessEnv = privacyEnv.CLAUDE_CODE_ENTRYPOINT
     ? privacyEnv
     : { ...privacyEnv, CLAUDE_CODE_ENTRYPOINT: "cli" };
-  const homePath = config.homePath.trim();
-  if (homePath.length === 0) return resolvedBaseEnv;
-  const resolvedHomePath = yield* resolveClaudeHomePath(config);
+  if (!config.homePath.trim() && !resolvedBaseEnv.CLAUDE_CONFIG_DIR?.trim()) {
+    return resolvedBaseEnv;
+  }
+  const resolvedHomePath = yield* resolveClaudeHomePath(config, resolvedBaseEnv);
+  if (resolvedHomePath === resolvedBaseEnv.CLAUDE_CONFIG_DIR) return resolvedBaseEnv;
   return {
     ...resolvedBaseEnv,
     // Changing HOME hides macOS Keychain credentials; use CLAUDE_CONFIG_DIR to keep login access.
@@ -77,10 +78,8 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
   // The desktop runs the server as Node through Electron. Commands Claude runs inherit its env, so
   // an Electron app they start (zxcz Code itself, VS Code) would run as Node and exit.
   delete baseEnvironment.ELECTRON_RUN_AS_NODE;
-  const environment = yield* mergeProviderInstanceEnvironment(
-    "claudeAgent",
-    instanceEnvironment,
-    baseEnvironment,
+  const environment = withClaudeLaunchDefaults(
+    yield* mergeProviderInstanceEnvironment("claudeAgent", instanceEnvironment, baseEnvironment),
   );
   if (
     instanceEnvironment?.some(
@@ -90,7 +89,7 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
   ) {
     return environment;
   }
-  const settingsEntrypoint = (yield* readClaudeSettingsEnv(config, undefined, environment))
+  const settingsEntrypoint = (yield* readClaudeSettingsEnv(config, environment))
     .CLAUDE_CODE_ENTRYPOINT;
   return settingsEntrypoint
     ? { ...environment, CLAUDE_CODE_ENTRYPOINT: settingsEntrypoint }

@@ -181,6 +181,7 @@ import {
   claudeProgramWasReplaced,
   resolveClaudeSdkExecutablePath,
 } from "../../provider/Drivers/ClaudeExecutable.ts";
+import type { ClaudeLaunchGate } from "../../provider/Drivers/ClaudeLaunchGate.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
 import {
   planClaudeSkillDispatch,
@@ -193,6 +194,7 @@ import {
   customClaudeApiEndpointHost,
   discoverClaudeSkills,
   readClaudeSettingsEnv,
+  resolveClaudeHomePath,
 } from "../../provider/Drivers/ClaudeSkills.ts";
 import {
   compileClaudeModelSelection,
@@ -215,7 +217,6 @@ import {
   claudeSignedOutMessage,
   makeClaudeEnvironment,
   mergeClaudeProcessEnvironment,
-  resolveClaudeHomePath,
 } from "../../provider/Drivers/ClaudeHome.ts";
 import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
@@ -896,6 +897,7 @@ export type ClaudeAgentSdkQueryOptions = Omit<
 } & ClaudeAgentSdkThreadIdentity;
 
 export interface ClaudeAgentSdkQueryOpenInput {
+  readonly launchGate?: ClaudeLaunchGate;
   readonly resume?: true;
   readonly options: ClaudeAgentSdkQueryOptions;
   readonly threadId: ThreadId;
@@ -2182,17 +2184,18 @@ export const layerQueryRunner: Layer.Layer<
         });
         return child;
       };
+      const spawnQuery = Effect.try({
+        try: () =>
+          withoutClaudeCanUseToolShadowedWarning(() =>
+            query({
+              prompt,
+              options: { ...options, spawnClaudeCodeProcess },
+            }),
+          ),
+        catch: (cause) => queryRunnerError(cause, "query"),
+      });
       const queryRuntime = yield* Effect.uninterruptibleMask((restore) =>
-        Effect.try({
-          try: () =>
-            withoutClaudeCanUseToolShadowedWarning(() =>
-              query({
-                prompt,
-                options: { ...options, spawnClaudeCodeProcess },
-              }),
-            ),
-          catch: (cause) => queryRunnerError(cause, "query"),
-        }).pipe(
+        (input.launchGate?.withGate(spawnQuery, restore) ?? spawnQuery).pipe(
           Effect.tap((queryRuntime) =>
             restore(
               Effect.gen(function* () {
@@ -6860,6 +6863,7 @@ export interface ClaudeAdapterV2Options {
   readonly random: SecureRandom.SecureRandom["Service"];
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
   readonly queryRunner: ClaudeAgentSdkQueryRunnerShape;
+  readonly launchGate?: ClaudeLaunchGate;
   readonly scopedLimitNames?: Ref.Ref<ClaudeScopedLimitNames>;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
   /**
@@ -6920,7 +6924,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   const hostPlatform = yield* HostProcess.Platform;
   const customHome =
     adapterOptions.settings.homePath.trim().length > 0 ||
-    adapterOptions.environment.CLAUDE_CONFIG_DIR !== hostEnvironment.CLAUDE_CONFIG_DIR;
+    homePath !==
+      (yield* resolveClaudeHomePath({ homePath: "" }, hostEnvironment).pipe(
+        Effect.provideService(Path.Path, path),
+      ));
   const announcedBypassDowngrades = new Set<ThreadId>();
   // Native session ids, so a resumed session does not repeat its notice.
   const announcedAutoFallbacks = new Set<string>();
@@ -14232,7 +14239,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 : customClaudeApiEndpointHost(
                     (yield* readClaudeSettingsEnv(
                       adapterOptions.settings,
-                      context.input.runtimePolicy.cwd ?? undefined,
                       adapterOptions.environment,
                     ).pipe(
                       Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -15685,6 +15691,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     : {}),
                   ...(turnInput.resume ? { resume: true } : {}),
                   onStartupPhase: reportStartupPhase,
+                  ...(adapterOptions.launchGate === undefined
+                    ? {}
+                    : { launchGate: adapterOptions.launchGate }),
                 })
                 .pipe(
                   Effect.map((querySession) => ({ program, querySession })),
@@ -17677,7 +17686,12 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
     input: ProviderAdapterDriverCreateInput<ClaudeSettings>,
     hooks: Pick<
       ClaudeAdapterV2Options,
-      "scopedLimitNames" | "onUsageLimits" | "onSessionInit" | "modelCatalog" | "routeModelCatalog"
+      | "scopedLimitNames"
+      | "onUsageLimits"
+      | "onSessionInit"
+      | "modelCatalog"
+      | "routeModelCatalog"
+      | "launchGate"
     > = {},
   ) {
     const { instanceId, environment, enabled, config } = input;

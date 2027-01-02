@@ -44,6 +44,7 @@ it("drops strict MCP mode, and only that, next to an administrator's managed-mcp
   assert.equal(options.env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, "1");
   assert.equal(options.env?.DISABLE_AUTOUPDATER, "1");
   assert.equal(options.env?.DISABLE_BUG_COMMAND, "1");
+  assert.equal(options.env?.DISABLE_INSTALLATION_CHECKS, "1");
 });
 
 // A shell trampoline would not do: dash drops the exported function, and the launcher exits 127.

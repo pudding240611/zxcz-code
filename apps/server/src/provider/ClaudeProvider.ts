@@ -60,7 +60,9 @@ import {
   claudeSignedOutMessage,
   hasClaudeManagedMcpConfig,
   makeClaudeEnvironment,
+  withClaudeLaunchDefaults,
 } from "./Drivers/ClaudeHome.ts";
+import type { ClaudeLaunchGate } from "./Drivers/ClaudeLaunchGate.ts";
 import {
   customClaudeApiEndpointHost,
   discoverClaudeSkills,
@@ -300,7 +302,9 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
     mcpServers: {},
     ...(input.managedMcpConfig ? {} : { strictMcpConfig: true }),
     env: {
-      ...withProviderPrivacyDefaults("claudeAgent", providerProbeEnvironment(input.environment)),
+      ...withClaudeLaunchDefaults(
+        withProviderPrivacyDefaults("claudeAgent", providerProbeEnvironment(input.environment)),
+      ),
       // Disable claude.ai MCP separately; it is discovered outside filesystem config.
       ENABLE_CLAUDEAI_MCP_SERVERS: "false",
       // Skipping this avoids a Windows tasklist | findstr process tree on every refresh.
@@ -504,6 +508,7 @@ const probeClaudeCapabilities = (
   cwd?: string,
   includeStatus: boolean | "usageOnly" = true,
   quotaAllowed = Effect.succeed(true),
+  launchGate?: ClaudeLaunchGate,
 ) => {
   const includeUsage = includeStatus !== false;
   const includeSettings = includeStatus === true;
@@ -522,7 +527,7 @@ const probeClaudeCapabilities = (
     const effectiveEnvironment = includeUsage
       ? {
           ...claudeEnvironment,
-          ...(yield* readClaudeSettingsEnv(claudeSettings, cwd, claudeEnvironment)),
+          ...(yield* readClaudeSettingsEnv(claudeSettings, claudeEnvironment)),
         }
       : claudeEnvironment;
     const nativeEndpoint =
@@ -535,6 +540,9 @@ const probeClaudeCapabilities = (
         : platform === "linux" && (yield* Effect.promise(supportsEnvChdir))
           ? "env"
           : undefined;
+    if (launchGate !== undefined) {
+      yield* launchGate.acquire;
+    }
     return yield* Effect.tryPromise({
       try: async () => {
         const q = claudeQuery({
@@ -665,6 +673,7 @@ export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnaps
   machineSnapshot: ServerProvider,
   cwd: string,
   environment?: NodeJS.ProcessEnv,
+  launchGate?: ClaudeLaunchGate,
 ): Effect.fn.Return<ProviderWorkspaceSnapshot, never, FileSystem.FileSystem | Path.Path> {
   if (!claudeSettings.enabled) return machineSnapshot;
   const skills = yield* discoverClaudeSkills(claudeSettings, cwd, environment);
@@ -672,7 +681,14 @@ export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnaps
   // A deleted worktree can never answer the probe. Pending would make clients rescan it forever.
   const cwdExists = yield* fileSystem.exists(cwd).pipe(Effect.orElseSucceed(() => true));
   const probeResult = cwdExists
-    ? yield* probeClaudeCapabilities(claudeSettings, environment, cwd, false).pipe(Effect.result)
+    ? yield* probeClaudeCapabilities(
+        claudeSettings,
+        environment,
+        cwd,
+        false,
+        undefined,
+        launchGate,
+      ).pipe(Effect.result)
     : undefined;
   const capabilities =
     probeResult && Result.isSuccess(probeResult) ? probeResult.success : undefined;
@@ -855,7 +871,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
 
   // First-party account fields cannot verify custom endpoint credentials.
   const baseUrl =
-    (yield* readClaudeSettingsEnv(claudeSettings, cwd, resolvedEnvironment)).ANTHROPIC_BASE_URL ??
+    (yield* readClaudeSettingsEnv(claudeSettings, resolvedEnvironment)).ANTHROPIC_BASE_URL ??
     resolvedEnvironment.ANTHROPIC_BASE_URL;
   const customApiEndpoint = customClaudeApiEndpointHost(baseUrl) !== undefined;
   const endpoint = customApiEndpoint ? canonicalQuotaEndpoint(baseUrl?.trim() ?? "") : undefined;
