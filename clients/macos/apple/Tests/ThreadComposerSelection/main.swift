@@ -205,6 +205,121 @@ private func checkModelSelectionAndEffort() {
     )
     let acpBlockedTarget = ThreadModelSelectionResolver.resolveTarget(selection: acpBlockedSel, providers: acpProviders)!
     precondition(!acpBlockedTarget.supportsEffortEditing)
+
+    // Option descriptors: default effort label, Codex serviceTier Fast toggle, Claude fastMode/ultracode,
+    // immutable option updating, and compatible option preservation across sibling account switches.
+    let codexModelDesc = ProviderModelDescriptor(
+        slug: "gpt-6.2-sol",
+        name: "GPT-6.2-Sol",
+        reasoningOptionId: "reasoningEffort",
+        reasoningOptions: [
+            .init(id: "low", label: "Low"),
+            .init(id: "medium", label: "Medium", isDefault: true),
+            .init(id: "high", label: "High"),
+            .init(id: "ultra", label: "Ultra"),
+        ],
+        optionDescriptors: [
+            ProviderModelOptionDescriptor(
+                id: "reasoningEffort",
+                label: "Reasoning",
+                kind: .select,
+                options: [
+                    .init(id: "low", label: "Low"),
+                    .init(id: "medium", label: "Medium", isDefault: true),
+                    .init(id: "high", label: "High"),
+                    .init(id: "ultra", label: "Ultra"),
+                ],
+                defaultTextValue: "medium"
+            ),
+            ProviderModelOptionDescriptor(
+                id: "serviceTier",
+                label: "Service Tier",
+                kind: .select,
+                options: [
+                    .init(id: "default", label: "Standard", isDefault: true),
+                    .init(id: "priority", label: "Fast", description: "2x speed, increased usage"),
+                ],
+                defaultTextValue: "default"
+            ),
+            ProviderModelOptionDescriptor(
+                id: "cyberAccessProgram",
+                label: "Cyber Access",
+                kind: .select,
+                options: [.init(id: "standard", label: "Standard", isDefault: true)],
+                defaultTextValue: "standard"
+            ),
+        ]
+    )
+    let claudeModelDesc = ProviderModelDescriptor(
+        slug: "claude-opus-5-5",
+        name: "Claude Opus 5.5",
+        reasoningOptionId: "effort",
+        reasoningOptions: [
+            .init(id: "medium", label: "Medium", isDefault: true),
+            .init(id: "high", label: "High"),
+        ],
+        optionDescriptors: [
+            ProviderModelOptionDescriptor(
+                id: "effort",
+                label: "Reasoning",
+                kind: .select,
+                options: [
+                    .init(id: "medium", label: "Medium", isDefault: true),
+                    .init(id: "high", label: "High"),
+                ],
+                defaultTextValue: "medium"
+            ),
+            ProviderModelOptionDescriptor(id: "fastMode", label: "Fast Mode", kind: .boolean, defaultBoolValue: false),
+            ProviderModelOptionDescriptor(id: "ultracode", label: "Ultracode", kind: .boolean),
+        ]
+    )
+    let richProviders: [ProviderCatalogDescriptor] = [
+        .init(instanceId: "codex", driver: "codex", displayName: "Codex 1", enabled: true, models: [codexModelDesc]),
+        .init(instanceId: "codex-2", driver: "codex", displayName: "Codex 2", enabled: true, models: [codexModelDesc]),
+        .init(instanceId: "claudeAgent", driver: "claudeAgent", displayName: "Claude", enabled: true, models: [claudeModelDesc]),
+    ]
+
+    let codex1Sel = ThreadModelSelectionDescriptor(
+        instanceId: "codex", provider: "codex", model: "gpt-6.2-sol",
+        options: [
+            .init(id: "reasoningEffort", value: .text("high")),
+            .init(id: "serviceTier", value: .text("priority")),
+        ]
+    )
+    let codex1Target = ThreadModelSelectionResolver.resolveTarget(selection: codex1Sel, providers: richProviders)!
+    precondition(ThreadModelSelectionResolver.defaultEffortLabel(for: codex1Target) == "Medium")
+    let codexFast = ThreadModelSelectionResolver.fastControl(for: codex1Target, selection: codex1Sel)!
+    precondition(codexFast.optionId == "serviceTier" && codexFast.label == "Fast" && codexFast.isActive)
+    precondition(codexFast.activeValue == .text("priority") && codexFast.inactiveValue == .text("default"))
+    // Single-choice cyberAccessProgram is hidden from secondary editable options.
+    precondition(ThreadModelSelectionResolver.secondaryOptionDescriptors(for: codex1Target).isEmpty)
+
+    // Switching Codex 1 -> Codex 2 preserves both reasoningEffort and serviceTier; switching to Claude drops Codex-only options.
+    let carriedToCodex2 = ThreadModelSelectionResolver.compatibleOptions(from: codex1Sel.options, for: codexModelDesc)
+    precondition(carriedToCodex2 == codex1Sel.options)
+    let carriedToClaude = ThreadModelSelectionResolver.compatibleOptions(from: codex1Sel.options, for: claudeModelDesc)
+    precondition(carriedToClaude.isEmpty)
+
+    // Claude surfaces both fastMode toggle and Ultracode boolean option.
+    let claudeRichSel = ThreadModelSelectionDescriptor(
+        instanceId: "claudeAgent", provider: "claudeAgent", model: "claude-opus-5-5",
+        options: [.init(id: "ultracode", value: .bool(true))]
+    )
+    let claudeRichTarget = ThreadModelSelectionResolver.resolveTarget(selection: claudeRichSel, providers: richProviders)!
+    let claudeFast = ThreadModelSelectionResolver.fastControl(for: claudeRichTarget, selection: claudeRichSel)!
+    precondition(claudeFast.optionId == "fastMode" && !claudeFast.isActive)
+    let claudeSecondary = ThreadModelSelectionResolver.secondaryOptionDescriptors(for: claudeRichTarget)
+    precondition(claudeSecondary.map(\.id) == ["ultracode"])
+    precondition(ThreadModelSelectionResolver.effectiveBoolValue(for: claudeSecondary[0], in: claudeRichSel))
+
+    // updatingOption replaces in place, appends new options, and removes nil values cleanly.
+    let toggledOff = ThreadModelSelectionResolver.updatingOption(id: "serviceTier", value: .text("default"), in: codex1Sel.options)
+    precondition(toggledOff == [
+        .init(id: "reasoningEffort", value: .text("high")),
+        .init(id: "serviceTier", value: .text("default")),
+    ])
+    let removedEffort = ThreadModelSelectionResolver.updatingOption(id: "reasoningEffort", value: nil, in: toggledOff)
+    precondition(removedEffort == [.init(id: "serviceTier", value: .text("default"))])
 }
 
 private func checkPerVisitPopupsAndTpsReset() {

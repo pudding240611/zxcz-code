@@ -918,9 +918,9 @@ private struct WorkspaceSessionPane: View {
                 fallbackLabel: thread.modelLabel,
                 providers: providerDescriptors
             )
+            let currentInstanceId = store.resolvedProviderInstanceId(forThread: thread)
             let pillTitle: String = {
-                let instanceId = selection?.instanceId ?? thread.providerInstanceId
-                if let instanceId,
+                if let instanceId = currentInstanceId,
                    let provider = store.providers.first(where: { $0.instanceId == instanceId }) {
                     let siblingCount = store.providers.filter { $0.enabled && $0.driver == provider.driver }.count
                     if siblingCount > 1 {
@@ -951,7 +951,7 @@ private struct WorkspaceSessionPane: View {
             .popover(isPresented: $showModelPopover, arrowEdge: .top) {
                 TwoColumnModelPickerPopover(
                     providers: store.providers.filter { $0.enabled && (!$0.models.isEmpty || $0.threadAuthNotice != nil) },
-                    currentProviderInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
+                    currentProviderInstanceId: currentInstanceId,
                     currentModelLabel: thread.modelSelection?.model ?? thread.modelLabel,
                     isTurnRunning: thread.activeRunId != nil,
                     quotaAccounts: store.quotaAccounts,
@@ -973,20 +973,37 @@ private struct WorkspaceSessionPane: View {
                         showModelPopover = false
                         guard owns(visit), canAct else { return }
                         let currentMode = thread.interactionMode == "plan" ? "plan" : "default"
+                        let targetModelDesc = provider.descriptor.models.first(where: { $0.slug == model.slug })
+                        let carriedOptions = targetModelDesc.map {
+                            ThreadModelSelectionResolver.compatibleOptions(
+                                from: thread.modelSelection?.descriptor.options ?? [],
+                                for: $0
+                            )
+                        } ?? []
+                        let reasoningId = model.reasoningOptionId
+                        let carriedEffort = reasoningId.flatMap { rid in
+                            carriedOptions.first(where: { $0.id == rid })?.value.textValue
+                        }
+                        let otherCarriedOptions = reasoningId.map { rid in
+                            carriedOptions.filter { $0.id != rid }
+                        } ?? carriedOptions
                         MacPreferences.shared.setRememberedModel(
                             RememberedModeModel(
                                 providerInstanceId: provider.instanceId,
                                 driver: provider.driver,
                                 model: model.slug,
-                                effortValue: nil,
-                                effortOptionId: model.reasoningOptionId
+                                effortValue: carriedEffort,
+                                effortOptionId: reasoningId
                             ),
                             forMode: currentMode
                         )
                         store.selectActiveThreadModel(
                             providerInstanceId: provider.instanceId,
                             driver: provider.driver,
-                            model: model.slug
+                            model: model.slug,
+                            reasoningEffort: carriedEffort,
+                            effortOptionId: reasoningId,
+                            preservedOptions: otherCarriedOptions.map(\.ffi)
                         )
                     }
                 )
@@ -1087,7 +1104,11 @@ private struct WorkspaceSessionPane: View {
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(theme.textTertiary)
                             .padding(.horizontal, 8)
-                        HStack(spacing: 4) {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 56), spacing: 4)],
+                            alignment: .leading,
+                            spacing: 4
+                        ) {
                             ForEach(effortChoices) { choice in
                                 let isChecked = choice.id.isEmpty
                                     ? !currentEffort.isExplicit
@@ -1096,31 +1117,15 @@ private struct WorkspaceSessionPane: View {
                                 Button {
                                     guard owns(visit), canAct, !store.isActiveThreadModelSwitchPending,
                                           let target = modelTarget else { return }
-                                    let currentMode = thread.interactionMode == "plan" ? "plan" : "default"
-                                    MacPreferences.shared.setRememberedModel(
-                                        RememberedModeModel(
-                                            providerInstanceId: target.providerInstanceId,
-                                            driver: target.driver,
-                                            model: target.model,
-                                            effortValue: choice.wireValue,
-                                            effortOptionId: target.effortOptionId
-                                        ),
-                                        forMode: currentMode
-                                    )
-                                    store.setActiveThreadModelWithEffort(
-                                        providerInstanceId: target.providerInstanceId,
-                                        driver: target.driver,
-                                        model: target.model,
-                                        effortValue: choice.wireValue,
-                                        effortOptionId: target.effortOptionId,
-                                        preservedOptions: target.preservedOptions
-                                    )
+                                    applyReasoningEffortChoice(choice, target: target, thread: thread)
                                     showComposerOptionsPopover = false
                                 } label: {
                                     Text(choice.label)
                                         .font(.system(size: 11, weight: isChecked ? .semibold : .regular))
                                         .foregroundStyle(isChecked ? theme.accentText : theme.textSecondary)
-                                        .padding(.horizontal, 7)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.horizontal, 6)
                                         .padding(.vertical, 3.5)
                                         .background(isChecked ? theme.accentSoft : theme.bgSubtle, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                                 }
@@ -1128,6 +1133,127 @@ private struct WorkspaceSessionPane: View {
                             }
                         }
                         .padding(.horizontal, 8)
+                    }
+                }
+
+                let fastControl = ThreadModelSelectionResolver.fastControl(for: modelTarget, selection: selection)
+                let secondaryOptions = ThreadModelSelectionResolver.secondaryOptionDescriptors(for: modelTarget)
+                if let target = modelTarget, (fastControl != nil || !secondaryOptions.isEmpty) {
+                    Divider().opacity(0.5)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Model Options")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(theme.textTertiary)
+                            .padding(.horizontal, 8)
+                        if let fast = fastControl {
+                            Button {
+                                guard owns(visit), canAct, !store.isActiveThreadModelSwitchPending else { return }
+                                applyModelOptionValue(
+                                    optionId: fast.optionId,
+                                    value: fast.isActive ? fast.inactiveValue : fast.activeValue,
+                                    target: target
+                                )
+                                showComposerOptionsPopover = false
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "bolt.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(fast.isActive ? Color.orange : theme.textSecondary)
+                                        .frame(width: 16)
+                                    Text(fast.label)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(theme.textPrimary)
+                                    Spacer()
+                                    Text(fast.isActive ? "On" : "Off")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(fast.isActive ? Color.orange : theme.textTertiary)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(fast.isActive ? Color.orange.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!canAct || store.isActiveThreadModelSwitchPending)
+                            .help(fast.description ?? "Toggle \(fast.label)")
+                        }
+                        ForEach(secondaryOptions) { descriptor in
+                            switch descriptor.kind {
+                            case .boolean:
+                                let isOn = ThreadModelSelectionResolver.effectiveBoolValue(for: descriptor, in: selection)
+                                Button {
+                                    guard owns(visit), canAct, !store.isActiveThreadModelSwitchPending else { return }
+                                    applyModelOptionValue(
+                                        optionId: descriptor.id,
+                                        value: .bool(!isOn),
+                                        target: target
+                                    )
+                                    showComposerOptionsPopover = false
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(isOn ? theme.accentText : theme.textSecondary)
+                                            .frame(width: 16)
+                                        Text(descriptor.label)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(theme.textPrimary)
+                                        Spacer()
+                                        Text(isOn ? "On" : "Off")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(isOn ? theme.accentText : theme.textTertiary)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(isOn ? theme.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!canAct || store.isActiveThreadModelSwitchPending)
+                                .help(descriptor.description ?? "")
+                            case .select:
+                                let activeVal = ThreadModelSelectionResolver.effectiveTextValue(for: descriptor, in: selection)
+                                let activeLabel = descriptor.options.first(where: { $0.id == activeVal })?.label ?? activeVal ?? "Default"
+                                HStack(spacing: 8) {
+                                    Text(descriptor.label)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(theme.textPrimary)
+                                    Spacer()
+                                    Menu {
+                                        ForEach(descriptor.options) { opt in
+                                            Button {
+                                                guard owns(visit), canAct, !store.isActiveThreadModelSwitchPending else { return }
+                                                applyModelOptionValue(
+                                                    optionId: descriptor.id,
+                                                    value: .text(opt.id),
+                                                    target: target
+                                                )
+                                                showComposerOptionsPopover = false
+                                            } label: {
+                                                if opt.id == activeVal {
+                                                    Label(opt.label, systemImage: "checkmark")
+                                                } else {
+                                                    Text(opt.label)
+                                                }
+                                            }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Text(activeLabel)
+                                                .font(.system(size: 11, weight: .medium))
+                                            Image(systemName: "chevron.down")
+                                                .font(.system(size: 8, weight: .semibold))
+                                        }
+                                        .foregroundStyle(theme.textSecondary)
+                                    }
+                                    .menuStyle(.borderlessButton)
+                                    .fixedSize()
+                                    .disabled(!canAct || store.isActiveThreadModelSwitchPending)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                            }
+                        }
                     }
                 }
 
@@ -2081,20 +2207,191 @@ private struct WorkspaceSessionPane: View {
 
                 modelMenuPill
 
-                // Show Plan / explicit Effort badges ONLY when non-default so normal state stays clean
+                // Interactive model parameters (Effort, Fast/Service Tier, extra model options) & active Plan badge
                 if isPrimary, let thread {
+                    let selection = thread.modelSelection?.descriptor
+                    let providerDescriptors = store.providers.map(\.descriptor)
+                    let target = ThreadModelSelectionResolver.resolveTarget(selection: selection, providers: providerDescriptors)
+                    let effort = ThreadModelSelectionResolver.effort(
+                        from: selection,
+                        preferredOptionId: target?.effortOptionId,
+                        knownChoices: target?.reasoningOptions ?? [],
+                        excludedOptionIds: target?.excludedReasoningOptionIds ?? []
+                    )
+                    let effortChoices = ThreadModelSelectionResolver.effortMenuChoices(for: target)
+                    if let target, target.supportsEffortEditing, effortChoices.count > 1 {
+                        let defaultEffortLabel = ThreadModelSelectionResolver.defaultEffortLabel(for: target)
+                        let pillLabel = effort.isExplicit ? effort.label : (defaultEffortLabel ?? effort.label)
+                        Menu {
+                            let autoTitle = defaultEffortLabel.map { "Auto (\($0))" } ?? ReasoningEffortLevel.auto.label
+                            Button {
+                                guard owns(visit), canAct, !store.isActiveThreadModelSwitchPending else { return }
+                                applyReasoningEffortChoice(
+                                    ThreadEffortChoice(id: "", label: ReasoningEffortLevel.auto.label),
+                                    target: target,
+                                    thread: thread
+                                )
+                            } label: {
+                                if !effort.isExplicit {
+                                    Label(autoTitle, systemImage: "checkmark")
+                                } else {
+                                    Text(autoTitle)
+                                }
+                            }
+                            Divider()
+                            ForEach(effortChoices.filter { !$0.id.isEmpty }) { choice in
+                                let isChecked = effort.rawValue?.caseInsensitiveCompare(choice.id) == .orderedSame
+                                    || effort.level?.rawValue == choice.id
+                                let label = choice.isDefault ? "\(choice.label) (Default)" : choice.label
+                                Button {
+                                    guard owns(visit), canAct, !store.isActiveThreadModelSwitchPending else { return }
+                                    applyReasoningEffortChoice(choice, target: target, thread: thread)
+                                } label: {
+                                    if isChecked {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(verbatim: pillLabel)
+                                    .font(.system(size: 11.5, weight: effort.isExplicit ? .medium : .regular))
+                                    .foregroundStyle(effort.isExplicit ? theme.textPrimary : theme.textSecondary)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8, weight: .semibold))
+                                    .foregroundStyle(theme.textTertiary)
+                            }
+                            .padding(.horizontal, 6)
+                            .frame(height: 22)
+                            .background(
+                                effort.isExplicit ? theme.bgSubtle : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .disabled(!canAct || store.isActiveThreadModelSwitchPending)
+                        .help("Reasoning effort (⌃⇧E)")
+                    }
+
+                    if let target, let fast = ThreadModelSelectionResolver.fastControl(for: target, selection: selection) {
+                        Button {
+                            guard owns(visit), canAct, !store.isActiveThreadModelSwitchPending else { return }
+                            applyModelOptionValue(
+                                optionId: fast.optionId,
+                                value: fast.isActive ? fast.inactiveValue : fast.activeValue,
+                                target: target
+                            )
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "bolt.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text(verbatim: fast.label)
+                                    .font(.system(size: 11, weight: fast.isActive ? .semibold : .regular))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(fast.isActive ? Color.orange : theme.textTertiary)
+                            .padding(.horizontal, 6)
+                            .frame(height: 22)
+                            .background(
+                                fast.isActive ? Color.orange.opacity(0.14) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(fast.isActive ? Color.orange.opacity(0.32) : Color.clear, lineWidth: 0.75)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canAct || store.isActiveThreadModelSwitchPending)
+                        .help(fast.description ?? "Toggle \(fast.label)")
+                    }
+
+                    if let target {
+                        let secondaryOptions = ThreadModelSelectionResolver.secondaryOptionDescriptors(for: target)
+                        ForEach(secondaryOptions) { descriptor in
+                            switch descriptor.kind {
+                            case .boolean:
+                                let isOn = ThreadModelSelectionResolver.effectiveBoolValue(for: descriptor, in: selection)
+                                Button {
+                                    guard owns(visit), canAct, !store.isActiveThreadModelSwitchPending else { return }
+                                    applyModelOptionValue(
+                                        optionId: descriptor.id,
+                                        value: .bool(!isOn),
+                                        target: target
+                                    )
+                                } label: {
+                                    Text(verbatim: descriptor.label)
+                                        .font(.system(size: 11, weight: isOn ? .semibold : .regular))
+                                        .foregroundStyle(isOn ? theme.accentText : theme.textTertiary)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 6)
+                                        .frame(height: 22)
+                                        .background(
+                                            isOn ? theme.accentSoft : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .strokeBorder(isOn ? theme.accentBorder : Color.clear, lineWidth: 0.75)
+                                        )
+                                        .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!canAct || store.isActiveThreadModelSwitchPending)
+                                .help(descriptor.description ?? "Toggle \(descriptor.label)")
+                            case .select:
+                                let activeVal = ThreadModelSelectionResolver.effectiveTextValue(for: descriptor, in: selection)
+                                let activeLabel = descriptor.options.first(where: { $0.id == activeVal })?.label ?? activeVal ?? descriptor.label
+                                Menu {
+                                    ForEach(descriptor.options) { opt in
+                                        Button {
+                                            guard owns(visit), canAct, !store.isActiveThreadModelSwitchPending else { return }
+                                            applyModelOptionValue(
+                                                optionId: descriptor.id,
+                                                value: .text(opt.id),
+                                                target: target
+                                            )
+                                        } label: {
+                                            if opt.id == activeVal {
+                                                Label(opt.label, systemImage: "checkmark")
+                                            } else {
+                                                Text(opt.label)
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text(verbatim: activeLabel)
+                                            .font(.system(size: 11, weight: .regular))
+                                            .foregroundStyle(theme.textSecondary)
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 8, weight: .semibold))
+                                            .foregroundStyle(theme.textTertiary)
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .frame(height: 22)
+                                    .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
+                                .fixedSize()
+                                .disabled(!canAct || store.isActiveThreadModelSwitchPending)
+                                .help(descriptor.description ?? descriptor.label)
+                            }
+                        }
+                    }
+
                     if thread.interactionMode == "plan" {
                         Button {
                             guard owns(visit), canAct else { return }
-                            let selection = thread.modelSelection?.descriptor
-                            let providerDescriptors = store.providers.map(\.descriptor)
-                            let target = ThreadModelSelectionResolver.resolveTarget(selection: selection, providers: providerDescriptors)
-                            let effort = ThreadModelSelectionResolver.effort(
-                                from: selection,
-                                preferredOptionId: target?.effortOptionId,
-                                knownChoices: target?.reasoningOptions ?? [],
-                                excludedOptionIds: target?.excludedReasoningOptionIds ?? []
-                            )
                             switchInteractionModeWithMemory(to: "default", currentThread: thread, currentTarget: target, currentEffort: effort)
                         } label: {
                             HStack(spacing: 3) {
@@ -2110,24 +2407,6 @@ private struct WorkspaceSessionPane: View {
                         }
                         .buttonStyle(.plain)
                         .help("Plan mode active — click to return to normal mode")
-                    }
-
-                    let selection = thread.modelSelection?.descriptor
-                    let providerDescriptors = store.providers.map(\.descriptor)
-                    let target = ThreadModelSelectionResolver.resolveTarget(selection: selection, providers: providerDescriptors)
-                    let effort = ThreadModelSelectionResolver.effort(
-                        from: selection,
-                        preferredOptionId: target?.effortOptionId,
-                        knownChoices: target?.reasoningOptions ?? [],
-                        excludedOptionIds: target?.excludedReasoningOptionIds ?? []
-                    )
-                    if effort.isExplicit {
-                        Text(effort.label)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(theme.textSecondary)
-                            .padding(.horizontal, 5)
-                            .frame(height: 20)
-                            .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                     }
                 }
 
@@ -2979,6 +3258,25 @@ private struct WorkspaceSessionPane: View {
             count: choices.count
         ) else { return }
         let choice = choices[nextIndex]
+        applyReasoningEffortChoice(choice, target: target, thread: thread)
+    }
+
+    private func applyReasoningEffortChoice(
+        _ choice: ThreadEffortChoice,
+        target: ResolvedThreadModelTarget,
+        thread: FfiThreadDetailViewModel
+    ) {
+        let currentMode = thread.interactionMode == "plan" ? "plan" : "default"
+        MacPreferences.shared.setRememberedModel(
+            RememberedModeModel(
+                providerInstanceId: target.providerInstanceId,
+                driver: target.driver,
+                model: target.model,
+                effortValue: choice.wireValue,
+                effortOptionId: target.effortOptionId
+            ),
+            forMode: currentMode
+        )
         store.setActiveThreadModelWithEffort(
             providerInstanceId: target.providerInstanceId,
             driver: target.driver,
@@ -2986,6 +3284,24 @@ private struct WorkspaceSessionPane: View {
             effortValue: choice.wireValue,
             effortOptionId: target.effortOptionId,
             preservedOptions: target.preservedOptions
+        )
+    }
+
+    private func applyModelOptionValue(
+        optionId: String,
+        value: ThreadModelOptionValue?,
+        target: ResolvedThreadModelTarget
+    ) {
+        let updatedOptions = ThreadModelSelectionResolver.updatingOption(
+            id: optionId,
+            value: value,
+            in: target.preservedOptions
+        )
+        store.setActiveThreadModelOptions(
+            providerInstanceId: target.providerInstanceId,
+            driver: target.driver,
+            model: target.model,
+            options: updatedOptions
         )
     }
 }

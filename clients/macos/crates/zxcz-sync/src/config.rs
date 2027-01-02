@@ -8,6 +8,27 @@ use zxcz_wire::ServerConfigStreamEvent;
 pub struct ProviderModelOptionChoice {
     pub id: String,
     pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelOptionDescriptor {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub kind: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub options: Vec<ProviderModelOptionChoice>,
+    #[serde(default)]
+    pub default_text_value: Option<String>,
+    #[serde(default)]
+    pub default_bool_value: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +38,8 @@ pub struct ProviderModelView {
     pub reasoning_option_id: Option<String>,
     pub reasoning_options: Vec<ProviderModelOptionChoice>,
     pub excluded_reasoning_option_ids: Vec<String>,
+    #[serde(default)]
+    pub option_descriptors: Vec<ProviderModelOptionDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,17 +324,19 @@ impl ServerConfigStore {
                                     .and_then(Value::as_str)
                                     .unwrap_or(&slug)
                                     .to_string();
+                                let option_descriptors = extract_option_descriptors(m);
                                 let (
                                     reasoning_option_id,
                                     reasoning_options,
                                     excluded_reasoning_option_ids,
-                                ) = extract_reasoning_descriptor(m);
+                                ) = extract_reasoning_descriptor(&option_descriptors);
                                 Some(ProviderModelView {
                                     slug,
                                     name,
                                     reasoning_option_id,
                                     reasoning_options,
                                     excluded_reasoning_option_ids,
+                                    option_descriptors,
                                 })
                             })
                             .collect()
@@ -559,79 +584,156 @@ fn descriptor_role(d: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn extract_reasoning_descriptor(
-    model: &Value,
-) -> (Option<String>, Vec<ProviderModelOptionChoice>, Vec<String>) {
+fn extract_option_descriptors(model: &Value) -> Vec<ProviderModelOptionDescriptor> {
     let Some(descriptors) = model
         .get("capabilities")
         .and_then(|c| c.get("optionDescriptors"))
         .and_then(Value::as_array)
     else {
-        return (None, Vec::new(), Vec::new());
+        return Vec::new();
     };
+    descriptors
+        .iter()
+        .filter_map(|d| {
+            let id = d.get("id").and_then(Value::as_str)?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let kind = d.get("type").and_then(Value::as_str)?.trim();
+            if !matches!(kind, "select" | "boolean") {
+                return None;
+            }
+            let label = d
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            let description = d
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let role = descriptor_role(d).map(ToString::to_string);
+            if kind == "boolean" {
+                let default_bool_value = d.get("currentValue").and_then(Value::as_bool);
+                return Some(ProviderModelOptionDescriptor {
+                    id: id.to_string(),
+                    label,
+                    description,
+                    kind: "boolean".to_string(),
+                    role,
+                    options: Vec::new(),
+                    default_text_value: None,
+                    default_bool_value,
+                });
+            }
+            let prompt_injected: Vec<&str> = d
+                .get("promptInjectedValues")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let options: Vec<ProviderModelOptionChoice> = d
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|opt| {
+                            let opt_id = opt.get("id").and_then(Value::as_str)?.trim();
+                            if opt_id.is_empty() || prompt_injected.contains(&opt_id) {
+                                return None;
+                            }
+                            let opt_label = opt
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(opt_id);
+                            let opt_description = opt
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                            let is_default =
+                                opt.get("isDefault").and_then(Value::as_bool).unwrap_or(false);
+                            Some(ProviderModelOptionChoice {
+                                id: opt_id.to_string(),
+                                label: opt_label.to_string(),
+                                description: opt_description,
+                                is_default,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let default_text_value = d
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !prompt_injected.contains(s))
+                .map(ToString::to_string)
+                .or_else(|| options.iter().find(|o| o.is_default).map(|o| o.id.clone()));
+            Some(ProviderModelOptionDescriptor {
+                id: id.to_string(),
+                label,
+                description,
+                kind: "select".to_string(),
+                role,
+                options,
+                default_text_value,
+                default_bool_value: None,
+            })
+        })
+        .collect()
+}
+
+fn extract_reasoning_descriptor(
+    descriptors: &[ProviderModelOptionDescriptor],
+) -> (Option<String>, Vec<ProviderModelOptionChoice>, Vec<String>) {
+    if descriptors.is_empty() {
+        return (None, Vec::new(), Vec::new());
+    }
     let excluded_ids: Vec<String> = descriptors
         .iter()
         .filter_map(|d| {
-            let role = descriptor_role(d)?;
+            let role = d.role.as_deref()?;
             if role == "reasoning" {
                 return None;
             }
-            let id = d.get("id").and_then(Value::as_str)?.trim();
-            (!id.is_empty()).then(|| id.to_string())
+            Some(d.id.clone())
         })
         .collect();
-    let select_descriptors: Vec<&Value> = descriptors
-        .iter()
-        .filter(|d| d.get("type").and_then(Value::as_str) == Some("select"))
-        .collect();
+    let select_descriptors: Vec<&ProviderModelOptionDescriptor> =
+        descriptors.iter().filter(|d| d.kind == "select").collect();
     let chosen = select_descriptors
         .iter()
         .copied()
-        .find(|d| descriptor_role(d) == Some("reasoning"))
+        .find(|d| d.role.as_deref() == Some("reasoning"))
         .or_else(|| {
             REASONING_OPTION_IDS.iter().find_map(|candidate_id| {
-                select_descriptors.iter().copied().find(|d| {
-                    descriptor_role(d).is_none()
-                        && d.get("id").and_then(Value::as_str) == Some(*candidate_id)
-                })
+                select_descriptors
+                    .iter()
+                    .copied()
+                    .find(|d| d.role.is_none() && d.id == *candidate_id)
             })
         });
     let Some(descriptor) = chosen else {
         return (None, Vec::new(), excluded_ids);
     };
-    let Some(option_id) = descriptor
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return (None, Vec::new(), excluded_ids);
-    };
-    let choices = descriptor
-        .get("options")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|opt| {
-                    let id = opt.get("id").and_then(Value::as_str)?.trim();
-                    if id.is_empty() {
-                        return None;
-                    }
-                    let label = opt
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(id);
-                    Some(ProviderModelOptionChoice {
-                        id: id.to_string(),
-                        label: label.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    (Some(option_id.to_string()), choices, excluded_ids)
+    (
+        Some(descriptor.id.clone()),
+        descriptor.options.clone(),
+        excluded_ids,
+    )
 }
 
 fn extract_windows(val: &Value) -> Vec<QuotaWindowView> {
@@ -830,8 +932,8 @@ mod tests {
         assert_eq!(
             agy_model.reasoning_options,
             vec![
-                ProviderModelOptionChoice { id: "low".into(), label: "Low".into() },
-                ProviderModelOptionChoice { id: "high".into(), label: "High".into() },
+                ProviderModelOptionChoice { id: "low".into(), label: "Low".into(), description: None, is_default: false },
+                ProviderModelOptionChoice { id: "high".into(), label: "High".into(), description: None, is_default: false },
             ]
         );
         let codex_model = &providers[1].models[0];
@@ -839,12 +941,128 @@ mod tests {
         assert_eq!(
             codex_model.reasoning_options,
             vec![
-                ProviderModelOptionChoice { id: "low".into(), label: "Low".into() },
-                ProviderModelOptionChoice { id: "xhigh".into(), label: "Extra High".into() },
+                ProviderModelOptionChoice { id: "low".into(), label: "Low".into(), description: None, is_default: false },
+                ProviderModelOptionChoice { id: "xhigh".into(), label: "Extra High".into(), description: None, is_default: false },
             ]
         );
         assert!(agy_model.excluded_reasoning_option_ids.is_empty());
         assert!(codex_model.excluded_reasoning_option_ids.is_empty());
+    }
+
+    #[test]
+    fn extracts_all_select_and_boolean_option_descriptors_and_filters_prompt_injected() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "x64"},
+                        "serverVersion": "0.1.34"
+                    },
+                    "providers": [
+                        {
+                            "instanceId": "codex-2",
+                            "driver": "codex",
+                            "displayName": "Codex 2",
+                            "models": [{
+                                "slug": "gpt-6.2-sol",
+                                "name": "GPT-6.2-Sol",
+                                "capabilities": {
+                                    "optionDescriptors": [
+                                        {
+                                            "id": "reasoningEffort",
+                                            "label": "Reasoning",
+                                            "type": "select",
+                                            "currentValue": "medium",
+                                            "options": [
+                                                {"id": "low", "label": "Low"},
+                                                {"id": "medium", "label": "Medium", "isDefault": true},
+                                                {"id": "high", "label": "High"}
+                                            ]
+                                        },
+                                        {
+                                            "id": "serviceTier",
+                                            "label": "Service Tier",
+                                            "type": "select",
+                                            "currentValue": "default",
+                                            "options": [
+                                                {"id": "default", "label": "Standard", "isDefault": true},
+                                                {"id": "priority", "label": "Fast", "description": "2x speed, increased usage"}
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }]
+                        },
+                        {
+                            "instanceId": "claudeAgent",
+                            "driver": "claudeAgent",
+                            "displayName": "Claude",
+                            "models": [{
+                                "slug": "claude-opus-5-5",
+                                "name": "Claude Opus 5.5",
+                                "capabilities": {
+                                    "optionDescriptors": [
+                                        {
+                                            "id": "effort",
+                                            "label": "Reasoning",
+                                            "type": "select",
+                                            "promptInjectedValues": ["ultrathink"],
+                                            "options": [
+                                                {"id": "medium", "label": "Medium", "isDefault": true},
+                                                {"id": "high", "label": "High"},
+                                                {"id": "ultrathink", "label": "Ultrathink"}
+                                            ]
+                                        },
+                                        {
+                                            "id": "fastMode",
+                                            "label": "Fast Mode",
+                                            "type": "boolean",
+                                            "currentValue": false
+                                        },
+                                        {
+                                            "id": "ultracode",
+                                            "label": "Ultracode",
+                                            "type": "boolean"
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(snap_raw).unwrap()));
+        let providers = store.providers();
+        let codex = &providers[0].models[0];
+        assert_eq!(codex.option_descriptors.len(), 2);
+        assert_eq!(codex.option_descriptors[0].id, "reasoningEffort");
+        assert_eq!(codex.option_descriptors[0].default_text_value.as_deref(), Some("medium"));
+        assert!(codex.option_descriptors[0].options[1].is_default);
+        assert_eq!(codex.option_descriptors[1].id, "serviceTier");
+        assert_eq!(
+            codex.option_descriptors[1].options[1].description.as_deref(),
+            Some("2x speed, increased usage")
+        );
+
+        let claude = &providers[1].models[0];
+        assert_eq!(claude.option_descriptors.len(), 3);
+        // Prompt-injected "ultrathink" is excluded from selectable choices.
+        assert_eq!(
+            claude.reasoning_options.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["medium", "high"]
+        );
+        assert_eq!(claude.option_descriptors[0].default_text_value.as_deref(), Some("medium"));
+        assert_eq!(claude.option_descriptors[1].kind, "boolean");
+        assert_eq!(claude.option_descriptors[1].default_bool_value, Some(false));
+        assert_eq!(claude.option_descriptors[2].id, "ultracode");
+        assert_eq!(claude.option_descriptors[2].default_bool_value, None);
     }
 
     #[test]

@@ -68,7 +68,8 @@ struct TwoColumnModelPickerPopover: View {
     }
 
     private func isCurrentSelection(provider: FfiProviderEntry, model: FfiProviderModel) -> Bool {
-        if let currentId = currentProviderInstanceId, !currentId.isEmpty,
+        if let currentId = currentProviderInstanceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !currentId.isEmpty,
            provider.instanceId != currentId {
             return false
         }
@@ -277,7 +278,7 @@ struct TwoColumnModelPickerPopover: View {
                                 }
                                 ForEach(Array(matches.enumerated()), id: \.element.id) { idx, item in
                                     modelRow(item, isHighlighted: idx == safeIdx, showProviderSubtitle: true)
-                                        .id(idx)
+                                        .id(item.id)
                                         .onHover { hovering in
                                             if hovering, armedHover.handleHover(id: item.id) {
                                                 highlightedIndex = idx
@@ -288,7 +289,9 @@ struct TwoColumnModelPickerPopover: View {
                             .padding(8)
                         }
                         .onChange(of: highlightedIndex) { _, next in
-                            proxy.scrollTo(next, anchor: .center)
+                            if matches.indices.contains(next) {
+                                proxy.scrollTo(matches[next].id, anchor: .center)
+                            }
                         }
                     }
                 }
@@ -348,7 +351,15 @@ struct TwoColumnModelPickerPopover: View {
                                 }()
                                 Button {
                                     selectedProviderId = provider.instanceId
-                                    highlightedIndex = 0
+                                    let nextEntries = provider.models.map { m in
+                                        ModelEntry(
+                                            provider: provider,
+                                            model: m,
+                                            isFavorite: prefs.isFavoriteModel(providerInstanceId: provider.instanceId, modelSlug: m.slug)
+                                        )
+                                    }
+                                    let ordered = nextEntries.filter(\.isFavorite) + nextEntries.filter { !$0.isFavorite }
+                                    highlightedIndex = ordered.firstIndex(where: { isCurrentSelection(provider: $0.provider, model: $0.model) }) ?? 0
                                 } label: {
                                     HStack(spacing: 7) {
                                         Circle()
@@ -464,7 +475,7 @@ struct TwoColumnModelPickerPopover: View {
                                         LazyVStack(alignment: .leading, spacing: 2) {
                                             ForEach(Array(entries.enumerated()), id: \.element.id) { idx, item in
                                                 modelRow(item, isHighlighted: idx == safeIdx, showProviderSubtitle: false)
-                                                    .id(idx)
+                                                    .id(item.id)
                                                     .onHover { hovering in
                                                         if hovering, armedHover.handleHover(id: item.id) {
                                                             highlightedIndex = idx
@@ -474,8 +485,11 @@ struct TwoColumnModelPickerPopover: View {
                                         }
                                         .padding(7)
                                     }
+                                    .id(provider.instanceId)
                                     .onChange(of: highlightedIndex) { _, next in
-                                        proxy.scrollTo(next, anchor: .center)
+                                        if entries.indices.contains(next) {
+                                            proxy.scrollTo(entries[next].id, anchor: .center)
+                                        }
                                     }
                                 }
                                 .frame(maxWidth: .infinity)

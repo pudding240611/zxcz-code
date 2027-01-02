@@ -1344,7 +1344,10 @@ final class ClientStore {
     func selectActiveThreadModel(
         providerInstanceId: String,
         driver: String,
-        model: String
+        model: String,
+        reasoningEffort: String? = nil,
+        effortOptionId: String? = nil,
+        preservedOptions: [FfiModelSelectionOption] = []
     ) -> Task<Void, Never>? {
         guard let environment = activeProfile?.environmentId, let thread = actionableSelectedThreadId else { return nil }
         let origin = ComposerDraftState.Origin(environment: environment, thread: thread)
@@ -1374,6 +1377,9 @@ final class ClientStore {
             providerInstanceId: providerInstanceId,
             driver: driver,
             model: model,
+            reasoningEffort: reasoningEffort,
+            effortOptionId: effortOptionId,
+            preservedOptions: preservedOptions,
             completed: { [weak self] in
                 guard let self, var current = self.pendingModelSwitches[origin], current.id == next.id else { return }
                 current.acknowledged = true
@@ -1428,6 +1434,26 @@ final class ClientStore {
             ),
             completed: completed,
             onFailureOrStale: onFailureOrStale
+        )
+    }
+
+    @discardableResult
+    func setActiveThreadModelOptions(
+        providerInstanceId: String,
+        driver: String,
+        model: String,
+        options: [ThreadModelOptionDescriptor]
+    ) -> Task<Void, Never>? {
+        guard !isActiveThreadModelSwitchPending, let thread = actionableSelectedThreadId else { return nil }
+        cancelQuotaWait(for: thread)
+        return edit(
+            thread,
+            .setModelOptions(
+                providerInstanceId: providerInstanceId,
+                driver: driver,
+                model: model,
+                options: options.map(\.ffi)
+            )
         )
     }
 
@@ -3233,7 +3259,13 @@ final class ClientStore {
                   current.threadId == delta.threadId else { return }
             if let meta = delta.metadata {
                 let origin = ComposerDraftState.Origin(environment: environmentId, thread: delta.threadId)
-                reconcilePendingModelSwitch(for: origin, selection: meta.modelSelection?.descriptor)
+                reconcilePendingModelSwitch(
+                    for: origin,
+                    selection: meta.modelSelection?.descriptor,
+                    isAuthoritativeLiveSnapshot: meta.status == .live,
+                    visitId: delta.visitId,
+                    sequence: meta.sequence
+                )
                 Self.applyMetadata(meta, to: &current)
                 latestActiveThread = current
                 liveTelemetry.update(primary: current)
@@ -3255,7 +3287,13 @@ final class ClientStore {
                   current.threadId == delta.threadId else { return }
             if let meta = delta.metadata {
                 let origin = ComposerDraftState.Origin(environment: environmentId, thread: delta.threadId)
-                reconcilePendingModelSwitch(for: origin, selection: meta.modelSelection?.descriptor)
+                reconcilePendingModelSwitch(
+                    for: origin,
+                    selection: meta.modelSelection?.descriptor,
+                    isAuthoritativeLiveSnapshot: meta.status == .live,
+                    visitId: delta.visitId,
+                    sequence: meta.sequence
+                )
                 Self.applyMetadata(meta, to: &current)
                 latestSecondaryThread = current
                 liveTelemetry.update(secondary: current)

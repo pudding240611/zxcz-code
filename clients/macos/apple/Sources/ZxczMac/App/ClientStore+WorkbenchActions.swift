@@ -177,9 +177,36 @@ extension FfiProviderEntry {
                     name: model.name,
                     reasoningOptionId: model.reasoningOptionId,
                     reasoningOptions: model.reasoningOptions.map {
-                        ThreadEffortChoice(id: $0.id, label: $0.label)
+                        ThreadEffortChoice(
+                            id: $0.id,
+                            label: $0.label,
+                            description: $0.description,
+                            isDefault: $0.isDefault
+                        )
                     },
-                    excludedReasoningOptionIds: model.excludedReasoningOptionIds
+                    excludedReasoningOptionIds: model.excludedReasoningOptionIds,
+                    optionDescriptors: model.optionDescriptors.compactMap { od in
+                        guard let kind = ProviderModelOptionDescriptor.Kind(rawValue: od.kind) else {
+                            return nil
+                        }
+                        return ProviderModelOptionDescriptor(
+                            id: od.id,
+                            label: od.label,
+                            description: od.description,
+                            kind: kind,
+                            role: od.role,
+                            options: od.options.map {
+                                ThreadEffortChoice(
+                                    id: $0.id,
+                                    label: $0.label,
+                                    description: $0.description,
+                                    isDefault: $0.isDefault
+                                )
+                            },
+                            defaultTextValue: od.defaultTextValue,
+                            defaultBoolValue: od.defaultBoolValue
+                        )
+                    }
                 )
             }
         )

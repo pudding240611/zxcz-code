@@ -4,8 +4,8 @@ use zxcz_render::{
     TableRow,
 };
 use zxcz_sync::{
-    HostResourceTelemetryView, ProviderCatalogEntry, ProviderModelOptionChoice, ProviderModelView,
-    QuotaAccountView, QuotaWindowView,
+    HostResourceTelemetryView, ProviderCatalogEntry, ProviderModelOptionChoice,
+    ProviderModelOptionDescriptor, ProviderModelView, QuotaAccountView, QuotaWindowView,
 };
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -157,6 +157,8 @@ impl From<RenderedBlock> for FfiRenderedBlock {
 pub struct FfiProviderModelOptionChoice {
     pub id: String,
     pub label: String,
+    pub description: Option<String>,
+    pub is_default: bool,
 }
 
 impl From<ProviderModelOptionChoice> for FfiProviderModelOptionChoice {
@@ -164,6 +166,35 @@ impl From<ProviderModelOptionChoice> for FfiProviderModelOptionChoice {
         Self {
             id: c.id,
             label: c.label,
+            description: c.description,
+            is_default: c.is_default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiProviderModelOptionDescriptor {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub kind: String,
+    pub role: Option<String>,
+    pub options: Vec<FfiProviderModelOptionChoice>,
+    pub default_text_value: Option<String>,
+    pub default_bool_value: Option<bool>,
+}
+
+impl From<ProviderModelOptionDescriptor> for FfiProviderModelOptionDescriptor {
+    fn from(d: ProviderModelOptionDescriptor) -> Self {
+        Self {
+            id: d.id,
+            label: d.label,
+            description: d.description,
+            kind: d.kind,
+            role: d.role,
+            options: d.options.into_iter().map(Into::into).collect(),
+            default_text_value: d.default_text_value,
+            default_bool_value: d.default_bool_value,
         }
     }
 }
@@ -175,6 +206,7 @@ pub struct FfiProviderModel {
     pub reasoning_option_id: Option<String>,
     pub reasoning_options: Vec<FfiProviderModelOptionChoice>,
     pub excluded_reasoning_option_ids: Vec<String>,
+    pub option_descriptors: Vec<FfiProviderModelOptionDescriptor>,
 }
 
 impl From<ProviderModelView> for FfiProviderModel {
@@ -185,6 +217,7 @@ impl From<ProviderModelView> for FfiProviderModel {
             reasoning_option_id: m.reasoning_option_id,
             reasoning_options: m.reasoning_options.into_iter().map(Into::into).collect(),
             excluded_reasoning_option_ids: m.excluded_reasoning_option_ids,
+            option_descriptors: m.option_descriptors.into_iter().map(Into::into).collect(),
         }
     }
 }

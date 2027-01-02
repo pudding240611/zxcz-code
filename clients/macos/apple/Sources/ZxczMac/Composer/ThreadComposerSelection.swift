@@ -75,6 +75,11 @@ enum ThreadModelOptionValue: Equatable, Hashable, Sendable {
         if case .text(let s) = self { return s }
         return nil
     }
+
+    var boolValue: Bool? {
+        if case .bool(let b) = self { return b }
+        return nil
+    }
 }
 
 struct ThreadModelOptionDescriptor: Equatable, Hashable, Sendable {
@@ -87,7 +92,78 @@ struct ThreadModelSelectionDescriptor: Equatable, Hashable, Sendable {
 struct ThreadEffortChoice: Equatable, Hashable, Identifiable, Sendable {
     let id: String
     let label: String
+    let description: String?
+    let isDefault: Bool
     var wireValue: String? { id.isEmpty ? nil : id }
+
+    init(id: String, label: String, description: String? = nil, isDefault: Bool = false) {
+        self.id = id
+        self.label = label
+        self.description = description
+        self.isDefault = isDefault
+    }
+}
+
+struct ProviderModelOptionDescriptor: Equatable, Hashable, Identifiable, Sendable {
+    enum Kind: String, Equatable, Hashable, Sendable {
+        case select
+        case boolean
+    }
+
+    let id: String
+    let label: String
+    let description: String?
+    let kind: Kind
+    let role: String?
+    let options: [ThreadEffortChoice]
+    let defaultTextValue: String?
+    let defaultBoolValue: Bool?
+
+    init(
+        id: String,
+        label: String,
+        description: String? = nil,
+        kind: Kind,
+        role: String? = nil,
+        options: [ThreadEffortChoice] = [],
+        defaultTextValue: String? = nil,
+        defaultBoolValue: Bool? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.description = description
+        self.kind = kind
+        self.role = role
+        self.options = options
+        self.defaultTextValue = defaultTextValue
+        self.defaultBoolValue = defaultBoolValue
+    }
+
+    var isReasoning: Bool {
+        if kind == .select, role == "reasoning" { return true }
+        if role != nil { return false }
+        return kind == .select && (ThreadModelSelectionResolver.reasoningEffortOptionIds.contains(id) || id == "thinking")
+    }
+
+    var isSpeedControl: Bool {
+        (kind == .select && id == "serviceTier") || (kind == .boolean && id == "fastMode")
+    }
+
+    var isEditable: Bool {
+        switch kind {
+        case .boolean: return true
+        case .select: return options.count > 1
+        }
+    }
+}
+
+struct ResolvedFastControl: Equatable, Sendable {
+    let optionId: String
+    let label: String
+    let description: String?
+    let isActive: Bool
+    let activeValue: ThreadModelOptionValue
+    let inactiveValue: ThreadModelOptionValue?
 }
 
 struct ProviderModelDescriptor: Equatable, Hashable, Sendable {
@@ -96,19 +172,22 @@ struct ProviderModelDescriptor: Equatable, Hashable, Sendable {
     let reasoningOptionId: String?
     let reasoningOptions: [ThreadEffortChoice]
     let excludedReasoningOptionIds: [String]
+    let optionDescriptors: [ProviderModelOptionDescriptor]
 
     init(
         slug: String,
         name: String,
         reasoningOptionId: String? = nil,
         reasoningOptions: [ThreadEffortChoice] = [],
-        excludedReasoningOptionIds: [String] = []
+        excludedReasoningOptionIds: [String] = [],
+        optionDescriptors: [ProviderModelOptionDescriptor] = []
     ) {
         self.slug = slug
         self.name = name
         self.reasoningOptionId = reasoningOptionId
         self.reasoningOptions = reasoningOptions
         self.excludedReasoningOptionIds = excludedReasoningOptionIds
+        self.optionDescriptors = optionDescriptors
     }
 }
 struct ProviderCatalogDescriptor: Equatable, Hashable, Sendable {
@@ -137,6 +216,7 @@ struct ResolvedThreadModelTarget: Equatable, Sendable {
     let effortOptionId: String?
     let reasoningOptions: [ThreadEffortChoice]
     let excludedReasoningOptionIds: [String]
+    let optionDescriptors: [ProviderModelOptionDescriptor]
     let preservedOptions: [ThreadModelOptionDescriptor]
     let displayModelName: String
 
@@ -146,6 +226,13 @@ struct ResolvedThreadModelTarget: Equatable, Sendable {
         }
         let defaultId = driver == "claudeAgent" ? "effort" : "reasoningEffort"
         return !excludedReasoningOptionIds.contains(defaultId)
+    }
+
+    var reasoningDescriptor: ProviderModelOptionDescriptor? {
+        if let id = effortOptionId, let match = optionDescriptors.first(where: { $0.id == id && $0.kind == .select }) {
+            return match
+        }
+        return optionDescriptors.first(where: \.isReasoning)
     }
 }
 
@@ -215,6 +302,7 @@ enum ThreadModelSelectionResolver {
             effortOptionId: currentEffort.optionId ?? matchedModel?.reasoningOptionId,
             reasoningOptions: matchedModel?.reasoningOptions ?? [],
             excludedReasoningOptionIds: excludedOptionIds,
+            optionDescriptors: matchedModel?.optionDescriptors ?? [],
             preservedOptions: selection.options,
             displayModelName: displayName
         )
@@ -240,6 +328,172 @@ enum ThreadModelSelectionResolver {
             return [ThreadEffortChoice(id: "", label: ReasoningEffortLevel.auto.label)] + opts
         }
         return availableEfforts(for: target).map { ThreadEffortChoice(id: $0.rawValue, label: $0.label) }
+    }
+
+    static func defaultEffortLabel(for target: ResolvedThreadModelTarget?) -> String? {
+        guard let descriptor = target?.reasoningDescriptor else { return nil }
+        if let defaultId = descriptor.defaultTextValue,
+           let match = descriptor.options.first(where: { $0.id.caseInsensitiveCompare(defaultId) == .orderedSame }) {
+            return match.label
+        }
+        return descriptor.options.first(where: \.isDefault)?.label
+    }
+
+    static func effectiveTextValue(
+        for descriptor: ProviderModelOptionDescriptor,
+        in selection: ThreadModelSelectionDescriptor?
+    ) -> String? {
+        if let explicit = selection?.options.first(where: { $0.id == descriptor.id })?.value.textValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit
+        }
+        return descriptor.defaultTextValue ?? descriptor.options.first(where: \.isDefault)?.id
+    }
+
+    static func effectiveBoolValue(
+        for descriptor: ProviderModelOptionDescriptor,
+        in selection: ThreadModelSelectionDescriptor?
+    ) -> Bool {
+        if let explicit = selection?.options.first(where: { $0.id == descriptor.id })?.value.boolValue {
+            return explicit
+        }
+        return descriptor.defaultBoolValue ?? false
+    }
+
+    static func fastControl(
+        for target: ResolvedThreadModelTarget?,
+        selection: ThreadModelSelectionDescriptor?
+    ) -> ResolvedFastControl? {
+        guard let descriptors = target?.optionDescriptors else { return nil }
+        if let tier = descriptors.first(where: { $0.kind == .select && $0.id == "serviceTier" }) {
+            let fastChoice = tier.options.first(where: {
+                $0.id == "priority" || $0.label.caseInsensitiveCompare("Fast") == .orderedSame
+            })
+            let standardChoice = tier.options.first(where: {
+                $0.id == "default" || $0.isDefault
+            }) ?? tier.options.first(where: { $0.id != fastChoice?.id })
+            if let fastChoice, let standardChoice {
+                let current = effectiveTextValue(for: tier, in: selection)
+                let isActive = current?.caseInsensitiveCompare(fastChoice.id) == .orderedSame
+                return ResolvedFastControl(
+                    optionId: tier.id,
+                    label: fastChoice.label,
+                    description: fastChoice.description ?? tier.description,
+                    isActive: isActive,
+                    activeValue: .text(fastChoice.id),
+                    inactiveValue: .text(standardChoice.id)
+                )
+            }
+        }
+        if let fastBool = descriptors.first(where: { $0.kind == .boolean && $0.id == "fastMode" }) {
+            let isActive = effectiveBoolValue(for: fastBool, in: selection)
+            return ResolvedFastControl(
+                optionId: fastBool.id,
+                label: "Fast",
+                description: fastBool.description,
+                isActive: isActive,
+                activeValue: .bool(true),
+                inactiveValue: .bool(false)
+            )
+        }
+        return nil
+    }
+
+    static func secondaryOptionDescriptors(for target: ResolvedThreadModelTarget?) -> [ProviderModelOptionDescriptor] {
+        guard let descriptors = target?.optionDescriptors else { return [] }
+        let reasoningId = target?.reasoningDescriptor?.id ?? target?.effortOptionId
+        let hasFastToggle = fastControl(for: target, selection: nil) != nil
+        return descriptors.filter { descriptor in
+            guard descriptor.isEditable else { return false }
+            if descriptor.isReasoning || descriptor.id == reasoningId { return false }
+            if hasFastToggle && descriptor.isSpeedControl { return false }
+            return true
+        }
+    }
+
+    static func updatingOption(
+        id: String,
+        value: ThreadModelOptionValue?,
+        in existing: [ThreadModelOptionDescriptor]
+    ) -> [ThreadModelOptionDescriptor] {
+        let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedId.isEmpty else { return existing }
+        let normalizedValue: ThreadModelOptionValue? = {
+            guard let value else { return nil }
+            switch value {
+            case .text(let s):
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : .text(trimmed)
+            case .bool(let b):
+                return .bool(b)
+            }
+        }()
+
+        var out: [ThreadModelOptionDescriptor] = []
+        out.reserveCapacity(existing.count + 1)
+        var replaced = false
+        for opt in existing {
+            let optId = opt.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !optId.isEmpty else { continue }
+            if optId == trimmedId {
+                if let normalizedValue, !replaced {
+                    out.append(ThreadModelOptionDescriptor(id: trimmedId, value: normalizedValue))
+                    replaced = true
+                }
+                continue
+            }
+            out.append(ThreadModelOptionDescriptor(id: optId, value: opt.value))
+        }
+        if let normalizedValue, !replaced {
+            out.append(ThreadModelOptionDescriptor(id: trimmedId, value: normalizedValue))
+        }
+        return out
+    }
+
+    /// Preserves existing model options that remain valid for the destination model
+    /// (for example, keeping `reasoningEffort` and `serviceTier` when switching from Codex 1 to Codex 2).
+    static func compatibleOptions(
+        from existing: [ThreadModelOptionDescriptor],
+        for targetModel: ProviderModelDescriptor
+    ) -> [ThreadModelOptionDescriptor] {
+        guard !existing.isEmpty else { return [] }
+        if !targetModel.optionDescriptors.isEmpty {
+            return existing.compactMap { opt in
+                guard let descriptor = targetModel.optionDescriptors.first(where: { $0.id == opt.id }) else {
+                    return nil
+                }
+                switch (descriptor.kind, opt.value) {
+                case (.boolean, .bool):
+                    return opt
+                case (.select, .text(let val)):
+                    let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return nil }
+                    if descriptor.options.isEmpty { return ThreadModelOptionDescriptor(id: opt.id, value: .text(trimmed)) }
+                    guard let matched = descriptor.options.first(where: { $0.id.caseInsensitiveCompare(trimmed) == .orderedSame }) else {
+                        return nil
+                    }
+                    return ThreadModelOptionDescriptor(id: opt.id, value: .text(matched.id))
+                default:
+                    return nil
+                }
+            }
+        }
+        if let reasoningId = targetModel.reasoningOptionId, !reasoningId.isEmpty {
+            return existing.compactMap { opt in
+                guard opt.id == reasoningId, case .text(let val) = opt.value else { return nil }
+                let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                if targetModel.reasoningOptions.isEmpty {
+                    return ThreadModelOptionDescriptor(id: reasoningId, value: .text(trimmed))
+                }
+                guard let matched = targetModel.reasoningOptions.first(where: { $0.id.caseInsensitiveCompare(trimmed) == .orderedSame }) else {
+                    return nil
+                }
+                return ThreadModelOptionDescriptor(id: reasoningId, value: .text(matched.id))
+            }
+        }
+        return []
     }
 
     static func shouldDispatchModelChange(
