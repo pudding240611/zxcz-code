@@ -1,3 +1,9 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- POSIX quota probes own the native child lifecycle.
+import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Defer signaling until native exit callbacks have run.
+import * as NodeTimers from "node:timers";
+
+import * as NodeStream from "@effect/platform-node/NodeStream";
 import type {
   AntigravitySettings,
   ServerProvider,
@@ -15,6 +21,7 @@ import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as Hex from "effect/encoding/Hex";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -22,6 +29,7 @@ import * as FiberHandle from "effect/FiberHandle";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -31,6 +39,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import { assertUnambiguousJson } from "../strictJson.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./acp/AntigravityProfilePaths.ts";
 import { retireAntigravityRuntimeTempDirs } from "./acp/AntigravitySessionFiles.ts";
 import type { AntigravityAuth } from "./AntigravityAuth.ts";
@@ -170,22 +179,11 @@ function defaultGroupNameForPool(pool: AntigravityQuotaPool): string {
 }
 
 function parseAntigravityVersion(output: string): string | null {
-  const match = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(output);
+  const match =
+    /(?:^|[^\w.+-])v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?![\w.+-])/.exec(
+      output,
+    );
   return match?.[1] ?? null;
-}
-
-/**
- * Compares two SemVer strings with prerelease precedence: `1.5.28-rc.1 < 1.5.28`.
- */
-function compareAntigravityVersions(left: string, right: string): number {
-  const [leftCore = left, leftPre] = left.split("-", 2);
-  const [rightCore = right, rightPre] = right.split("-", 2);
-  const coreDiff = compareSemverVersions(leftCore, rightCore);
-  if (coreDiff !== 0) return coreDiff;
-  if (leftPre === undefined && rightPre === undefined) return 0;
-  if (leftPre === undefined) return 1;
-  if (rightPre === undefined) return -1;
-  return leftPre.localeCompare(rightPre);
 }
 
 type AuthPrecheckOutcome = "authenticated" | "signInRequired" | "authExpired" | "transientError";
@@ -193,8 +191,16 @@ type AuthPrecheckOutcome = "authenticated" | "signInRequired" | "authExpired" | 
 const SIGN_IN_REQUIRED_PATTERN =
   /(?:not logged in|not authenticated|please sign in|sign in required|logged out|no active (?:session|login|credentials)|unauthenticated)/i;
 const SIGN_IN_REQUIRED_JSON_PATTERN = /"(?:loggedIn|logged_in|authenticated)"\s*:\s*false/i;
-const AUTHENTICATED_SIGNAL_PATTERN =
-  /(?:logged in|signed in|\bauthenticated\b|"(?:loggedIn|logged_in|authenticated)"\s*:\s*true|\bstatus\b\s*[:=]\s*["']?(?:ok|active|authenticated)["']?)/i;
+const AUTHENTICATED_TEXT_PATTERN = /^(?:logged in|signed in|authenticated)(?: as [^\r\n]+)?[.!]?$/i;
+const decodeAuthStatus = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      authenticated: Schema.optional(Schema.Boolean),
+      loggedIn: Schema.optional(Schema.Boolean),
+      logged_in: Schema.optional(Schema.Boolean),
+    }),
+  ),
+);
 
 function classifyAuthPrecheckResult(result: {
   readonly exitCode: number;
@@ -220,17 +226,26 @@ function classifyAuthPrecheckResult(result: {
   const stdoutText = result.stdout.text;
   const stderrText = result.stderr.text;
   if (result.exitCode === 0) {
-    if (
-      SIGN_IN_REQUIRED_PATTERN.test(stdoutText) ||
-      SIGN_IN_REQUIRED_JSON_PATTERN.test(stdoutText)
-    ) {
-      return "signInRequired";
+    const text = stdoutText.trim();
+    if (text.startsWith("{")) {
+      try {
+        assertUnambiguousJson(text);
+      } catch {
+        return "transientError";
+      }
+      const status = Option.getOrUndefined(decodeAuthStatus(text));
+      if (
+        status?.authenticated === false ||
+        status?.loggedIn === false ||
+        status?.logged_in === false
+      ) {
+        return "signInRequired";
+      }
+      return status?.authenticated === true ? "authenticated" : "transientError";
     }
-    // Exit 0 with an explicit authenticated stdout signal is valid even if stderr logs benign token-refresh chatter.
-    if (AUTHENTICATED_SIGNAL_PATTERN.test(stdoutText)) {
-      return "authenticated";
-    }
-    return "transientError";
+    if (SIGN_IN_REQUIRED_PATTERN.test(text)) return "signInRequired";
+    // Benign token refresh logs on stderr do not override a positive stdout status.
+    return AUTHENTICATED_TEXT_PATTERN.test(text) ? "authenticated" : "transientError";
   }
   const combined = `${stdoutText}\n${stderrText}`;
   if (isProviderAuthExpiredMessage(combined)) {
@@ -263,22 +278,31 @@ const defaultPosixProcessGroupKiller: PosixProcessGroupKiller = (pid, signal) =>
 };
 
 function isSafeChildPid(pid: number): boolean {
+  // A negated PID of 1 broadcasts the signal beyond the child process group.
   return Number.isInteger(pid) && pid > 1 && pid !== process.pid && pid !== process.ppid;
 }
 
-function terminatePosixProcessGroup(
-  pid: number,
-  signal: NodeJS.Signals,
-  killProcessGroup: PosixProcessGroupKiller = defaultPosixProcessGroupKiller,
-): void {
-  // Never signal pid <= 1 (kill(-1, ...) broadcasts to every user process), our own pid, or our parent.
-  if (!isSafeChildPid(pid)) return;
+class SilentAgyProcessError extends Schema.TaggedError<SilentAgyProcessError>()(
+  "SilentAgyProcessError",
+  { cause: Schema.Defect() },
+) {}
+
+const silentAgyProcessError = (cause: unknown) => new SilentAgyProcessError({ cause });
+
+function signalProcessGroup(killProcessGroup: PosixProcessGroupKiller, pid: number): boolean {
   try {
-    killProcessGroup(pid, signal);
+    killProcessGroup(pid, "SIGTERM");
+    return true;
   } catch {
-    // Process group already exited or inaccessible; child.kill() handles single-process fallback.
+    return false;
   }
 }
+
+type SpawnSilentProcess = (
+  executablePath: string,
+  args: ReadonlyArray<string>,
+  options: NodeChildProcess.SpawnOptionsWithoutStdio,
+) => NodeChildProcess.ChildProcessWithoutNullStreams;
 
 function usageOutputToLimits(
   decoded: typeof UsageOutput.Type,
@@ -289,6 +313,7 @@ function usageOutputToLimits(
     readonly rawId: string;
     readonly pool: AntigravityQuotaPool;
     readonly groupName: string;
+    readonly fraction: number;
     readonly bucket: NonNullable<(typeof decoded.command.data.groups)[number]["buckets"]>[number];
   }> = [];
   const rawIdPools = new Map<string, Set<AntigravityQuotaPool>>();
@@ -298,7 +323,7 @@ function usageOutputToLimits(
     for (const bucket of group.buckets ?? []) {
       const rawId = bucket.id.trim();
       const fraction = bucket.remaining_fraction;
-      if (!rawId || fraction === undefined) continue;
+      if (fraction === undefined) continue;
       // Reject out-of-range or non-finite fractions as a transient probe failure so LKG is preserved.
       if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) {
         return {
@@ -306,9 +331,10 @@ function usageOutputToLimits(
           ...(credentialFingerprint === undefined ? {} : { credentialFingerprint }),
         };
       }
+      if (!rawId) continue;
       const pool = resolveAntigravityQuotaPool(rawGroupName, rawId);
       const groupName = rawGroupName || defaultGroupNameForPool(pool);
-      rawEntries.push({ rawId, pool, groupName, bucket });
+      rawEntries.push({ rawId, pool, groupName, fraction, bucket });
       let pools = rawIdPools.get(rawId);
       if (pools === undefined) {
         pools = new Set();
@@ -318,10 +344,16 @@ function usageOutputToLimits(
     }
   }
 
+  // Reserve cross-pool IDs before assigning any literal vendor IDs.
+  const scopedWindowIds = new Set<string>();
+  for (const [rawId, pools] of rawIdPools) {
+    if (pools.size > 1) {
+      for (const pool of pools) scopedWindowIds.add(`${pool}:${rawId}`);
+    }
+  }
   const windowsByPoolKey = new Map<string, ServerProviderUsageWindow>();
   const usedWindowIds = new Set<string>();
-  for (const { rawId, pool, groupName, bucket } of rawEntries) {
-    const fraction = bucket.remaining_fraction!;
+  for (const { rawId, pool, groupName, fraction, bucket } of rawEntries) {
     const window = WINDOWS.get(bucket.window ?? "");
     const reset = Option.getOrUndefined(DateTime.make(bucket.reset_time ?? ""));
     // The CLI reports the Unix epoch for a bucket whose window has never started.
@@ -331,12 +363,19 @@ function usageOutputToLimits(
         : undefined;
     const bucketLabel = window?.label ?? (bucket.name?.trim().slice(0, 80) || "Quota");
     const poolKey = `${pool}\0${rawId}`;
-    const hasCrossPoolCollision = (rawIdPools.get(rawId)?.size ?? 0) > 1;
-    const candidateId = hasCrossPoolCollision ? `${pool}:${rawId}` : rawId;
-    const id =
-      !windowsByPoolKey.has(poolKey) && usedWindowIds.has(candidateId)
-        ? `${pool}:${rawId}`
-        : candidateId;
+    let id = windowsByPoolKey.get(poolKey)?.id;
+    if (id === undefined) {
+      if ((rawIdPools.get(rawId)?.size ?? 0) > 1) {
+        id = `${pool}:${rawId}`;
+      } else {
+        id = rawId;
+        if (scopedWindowIds.has(id)) {
+          do {
+            id = `${pool}:${id}`;
+          } while (scopedWindowIds.has(id) || rawIdPools.has(id) || usedWindowIds.has(id));
+        }
+      }
+    }
     usedWindowIds.add(id);
     windowsByPoolKey.set(poolKey, {
       id,
@@ -447,6 +486,7 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
     readonly authCheckTimeout?: Duration.Input;
     readonly probeTimeout?: Duration.Input;
     readonly killProcessGroup?: PosixProcessGroupKiller;
+    readonly spawnProcess?: SpawnSilentProcess;
   }) {
     const minimumCliVersion = input.minimumCliVersion ?? MINIMUM_CLI_VERSION;
     const versionProbeTimeout = input.versionProbeTimeout ?? VERSION_PROBE_TIMEOUT;
@@ -455,8 +495,13 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
     const killProcessGroup = input.killProcessGroup ?? defaultPosixProcessGroupKiller;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const spawnProcess = input.spawnProcess ?? NodeChildProcess.spawn;
     const platform = yield* HostProcess.Platform;
+    // Keep the platform spawner's Windows launch serialization and tree cleanup.
+    const windowsSpawner =
+      platform === "win32" && input.spawnProcess === undefined
+        ? yield* ChildProcessSpawner.ChildProcessSpawner
+        : undefined;
     const lock = yield* Semaphore.make(1);
     const pending = yield* FiberHandle.make<void>();
     const watcher = yield* FiberHandle.make<void>();
@@ -498,6 +543,108 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
     let lastCredential: string | undefined;
     let lastBackgroundCredential: string | undefined;
 
+    const startOwnedProcess = Effect.fn("AntigravityUsageLimits.startOwnedProcess")(function* (
+      executablePath: string,
+      args: ReadonlyArray<string>,
+      cwd: string,
+      env: NodeJS.ProcessEnv,
+    ) {
+      const exited = yield* Deferred.make<number, SilentAgyProcessError>();
+      const detached = platform !== "win32";
+      const { child } = yield* Effect.acquireRelease(
+        Effect.try({
+          try: () => {
+            const child = spawnProcess(executablePath, args, {
+              cwd,
+              env,
+              shell: false,
+              // Close the write end for EOF on a pipe. Go treats /dev/null as a character device.
+              stdio: "pipe",
+              detached,
+            });
+            let livePid = child.pid;
+            const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+              // Invalidate the PGID on exit, since inherited output pipes can outlive the leader.
+              livePid = undefined;
+              Deferred.doneUnsafe(
+                exited,
+                code === null ? Effect.fail(silentAgyProcessError(signal)) : Effect.succeed(code),
+              );
+            };
+            child.once("exit", onExit);
+            child.once("close", onExit);
+            child.on("error", (error) => {
+              if (child.pid === undefined)
+                Deferred.doneUnsafe(exited, Effect.fail(silentAgyProcessError(error)));
+            });
+            child.stdin.on("error", () => {});
+            child.stdin.end();
+            return {
+              child,
+              getLivePid: () => {
+                if (
+                  livePid === undefined ||
+                  !isSafeChildPid(livePid) ||
+                  child.exitCode !== null ||
+                  child.signalCode !== null
+                ) {
+                  return undefined;
+                }
+                return livePid;
+              },
+            };
+          },
+          catch: silentAgyProcessError,
+        }),
+        ({ child, getLivePid }) =>
+          Effect.gen(function* () {
+            if (getLivePid() === undefined) return;
+            // libuv can reap several children before delivering their JS exit callbacks.
+            // Leave the current callback batch before checking the PGID and sending a signal.
+            yield* Effect.promise(
+              () => new Promise<void>((resolve) => NodeTimers.setImmediate(resolve)),
+            );
+            const signaled = yield* Effect.sync(() => {
+              const pid = getLivePid();
+              if (pid === undefined) return false;
+              if (
+                (!detached || !signalProcessGroup(killProcessGroup, pid)) &&
+                getLivePid() !== undefined
+              ) {
+                child.kill("SIGTERM");
+              }
+              return true;
+            });
+            if (!signaled) return;
+            const waitForExit = Deferred.await(exited).pipe(Effect.ignore);
+            yield* waitForExit.pipe(Effect.timeoutOption("1 second"));
+            if (getLivePid() !== undefined) {
+              // Escalate only the leader after the one group signal.
+              child.kill("SIGKILL");
+              yield* waitForExit.pipe(Effect.timeoutOption("1 second"));
+            }
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                child.stdout.destroy();
+                child.stderr.destroy();
+              }),
+            ),
+          ),
+      );
+      return {
+        stdout: NodeStream.fromReadable<Uint8Array, SilentAgyProcessError>({
+          onError: silentAgyProcessError,
+          evaluate: () => child.stdout,
+        }),
+        stderr: NodeStream.fromReadable<Uint8Array, SilentAgyProcessError>({
+          onError: silentAgyProcessError,
+          evaluate: () => child.stderr,
+        }),
+        exitCode: Deferred.await(exited),
+      };
+    });
+
     const runSilentAgyCommand = Effect.fn("AntigravityUsageLimits.runSilentAgyCommand")(
       function* (commandInput: {
         readonly executablePath: string;
@@ -509,58 +656,40 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
         readonly maxStdoutBytes?: number;
         readonly maxStderrBytes?: number;
       }) {
-        const child = yield* spawner.spawn(
-          ChildProcess.make(commandInput.executablePath, [...commandInput.args], {
-            cwd: commandInput.cwd,
-            env: silentAgyEnvironment(
-              input.environment,
-              commandInput.cwd,
-              commandInput.tempDirectory,
-              commandInput.caBundlePath,
-              commandInput.extraEnv,
-            ),
-            extendEnv: false,
-            shell: false,
-            // Closed-pipe stdin: never pass "ignore" (/dev/null), which Go's runtime treats as a char device.
-            stdin: "pipe",
-            detached: platform !== "win32",
-            forceKillAfter: "1 second",
-          }),
+        const { executablePath, args, cwd } = commandInput;
+        const env = silentAgyEnvironment(
+          input.environment,
+          cwd,
+          commandInput.tempDirectory,
+          commandInput.caBundlePath,
+          commandInput.extraEnv,
         );
-        let exited = false;
-        const childPid = Number(child.pid);
-        yield* Effect.addFinalizer(() =>
-          Effect.gen(function* () {
-            if (exited || !isSafeChildPid(childPid)) return;
-            const running = yield* child.isRunning.pipe(Effect.orElseSucceed(() => false));
-            if (!running) return;
-            if (platform !== "win32") {
-              terminatePosixProcessGroup(childPid, "SIGTERM", killProcessGroup);
-            }
-            // Single authoritative teardown path: child.kill waits and escalates to SIGKILL without
-            // issuing a second raw PGID SIGKILL after the OS may have reaped and recycled the PGID.
-            yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
-          }),
-        );
-        // Immediately close stdin write end so the child sees a closed pipe (EOF) on fd 0.
-        yield* Stream.empty.pipe(Stream.run(child.stdin), Effect.ignore);
+        const child =
+          windowsSpawner === undefined
+            ? yield* startOwnedProcess(executablePath, args, cwd, env)
+            : yield* windowsSpawner.spawn(
+                ChildProcess.make(executablePath, [...args], {
+                  cwd,
+                  env,
+                  extendEnv: false,
+                  shell: false,
+                  stdin: "pipe",
+                  detached: false,
+                  forceKillAfter: "1 second",
+                }),
+              );
+        if ("stdin" in child) yield* Stream.empty.pipe(Stream.run(child.stdin), Effect.ignore);
         const [stdout, stderr, exitCode] = yield* Effect.all(
           [
-            collectUint8StreamText({
+            collectUint8StreamText<PlatformError.PlatformError | SilentAgyProcessError>({
               stream: child.stdout,
               maxBytes: commandInput.maxStdoutBytes ?? 256 * 1024,
             }),
-            collectUint8StreamText({
+            collectUint8StreamText<PlatformError.PlatformError | SilentAgyProcessError>({
               stream: child.stderr,
               maxBytes: commandInput.maxStderrBytes ?? 16 * 1024,
             }),
-            child.exitCode.pipe(
-              Effect.tap(() =>
-                Effect.sync(() => {
-                  exited = true;
-                }),
-              ),
-            ),
+            child.exitCode,
           ],
           { concurrency: "unbounded" },
         );
@@ -626,7 +755,7 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
         if (executable === undefined) return yield* unavailable("antigravity_cli_missing");
         if (
           executable.version !== null &&
-          compareAntigravityVersions(executable.version, minimumCliVersion) < 0
+          compareSemverVersions(executable.version, minimumCliVersion) < 0
         ) {
           return yield* unavailable("antigravity_cli_unsupported");
         }
@@ -690,7 +819,9 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
               Option.isNone(versionProbe) ||
               versionProbe.value.exitCode !== 0 ||
               versionProbe.value.stdout.truncated ||
-              versionProbe.value.stdout.invalidUtf8
+              versionProbe.value.stdout.invalidUtf8 ||
+              versionProbe.value.stderr.truncated ||
+              versionProbe.value.stderr.invalidUtf8
             ) {
               // Fail closed on version probe failure: preserve LKG and never cache null.
               return yield* unavailable("antigravity_usage_failed");
@@ -705,11 +836,11 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
             cacheVersion(versionCacheKey, resolvedVersion, nowMs);
           }
         }
-        if (compareAntigravityVersions(resolvedVersion, minimumCliVersion) < 0) {
+        if (compareSemverVersions(resolvedVersion, minimumCliVersion) < 0) {
           return yield* unavailable("antigravity_cli_unsupported");
         }
         const useLoginStatusPrecheck =
-          compareAntigravityVersions(resolvedVersion, LOGIN_STATUS_MIN_VERSION) >= 0;
+          compareSemverVersions(resolvedVersion, LOGIN_STATUS_MIN_VERSION) >= 0;
         const authPrecheck = yield* runSilentAgyCommand({
           executablePath: executable.executablePath,
           args: useLoginStatusPrecheck ? ["login", "--status"] : ["login"],
