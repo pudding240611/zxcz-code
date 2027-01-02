@@ -1471,7 +1471,14 @@ it.effect("access changes made while the snapshot loads reach the client after i
   ),
 );
 
-it.effect("on-demand clients get provider config without workspace snapshots", () =>
+it.effect.each([
+  { access: "read-only", scopes: [AuthOrchestrationReadScope], seesAction: false },
+  {
+    access: "provider-managing",
+    scopes: [AuthOrchestrationReadScope, AuthProvidersManageScope],
+    seesAction: true,
+  },
+])("$access on-demand clients get provider config without workspace snapshots", (testCase) =>
   Effect.gen(function* () {
     const instanceId = ProviderInstanceId.make("claudeAgent");
     const snapshotFor = (cwd: string, checkedAt: string) => ({
@@ -1605,7 +1612,7 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
             sessionId: AuthSessionId.make("config-test"),
             subject: "config-test",
             method: "browser-session-cookie",
-            scopes: [AuthOrchestrationReadScope],
+            scopes: testCase.scopes,
           },
           {},
           yield* ServerBrowser.ServerBrowser,
@@ -1624,11 +1631,14 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
     });
     const snapshot = (yield* Queue.take(responses)) as ServerConfigStreamEvent;
     if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
-    const publicUnavailable = {
+    const visibleUnavailable = {
       reason: "probeFailed",
       diagnosticCode: "antigravity_account_verification_required",
+      ...(testCase.seesAction
+        ? { actionUrl: "https://accounts.google.com/verify?state=fixture" }
+        : {}),
     } as const;
-    assert.deepEqual(snapshot.config.providers[0]?.usageLimits?.unavailable, publicUnavailable);
+    assert.deepEqual(snapshot.config.providers[0]?.usageLimits?.unavailable, visibleUnavailable);
     assert.isUndefined(snapshot.config.providers[0]?.workspaceSnapshots);
     // The cwd snapshot the client fetches carries the catalog, so only command names are sent.
     assert.deepEqual(snapshot.config.providers[0]?.slashCommands, [{ name: "machine-command" }]);
@@ -1656,7 +1666,7 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
     const update = (yield* Queue.take(responses)) as ServerConfigStreamEvent;
     if (update.type !== "providerStatuses") return yield* Effect.die("Expected provider update");
     assert.equal(update.payload.providers[0]?.status, "warning");
-    assert.deepEqual(update.payload.providers[0]?.usageLimits?.unavailable, publicUnavailable);
+    assert.deepEqual(update.payload.providers[0]?.usageLimits?.unavailable, visibleUnavailable);
     assert.isUndefined(update.payload.providers[0]?.workspaceSnapshots);
     assert.deepEqual(update.payload.providers[0]?.slashCommands, [
       { name: "machine-command" },
@@ -1683,7 +1693,7 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
     const refreshed = (yield* Queue.take(responses)) as {
       readonly providers: ReadonlyArray<ServerProvider>;
     };
-    assert.deepEqual(refreshed.providers[0]?.usageLimits?.unavailable, publicUnavailable);
+    assert.deepEqual(refreshed.providers[0]?.usageLimits?.unavailable, visibleUnavailable);
     assert.deepEqual(
       refreshed.providers.map((entry) => [entry.workspaceSnapshots, entry.slashCommands]),
       [[[snapshotFor("/b", "2026-10-25T00:00:00.000Z")], []]],

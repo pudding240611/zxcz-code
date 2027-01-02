@@ -321,8 +321,66 @@ it.layer(NodeServices.layer)("Antigravity official usage limits", (it) => {
     }),
   );
 
+  it.effect("keeps healthy windows when an eligibility check fails for another reason", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture();
+      const usage = yield* fixture.create;
+      yield* usage.refresh(false);
+      const healthy = (yield* usage.get)?.usageLimits;
+
+      yield* fixture.setUsageStderr("Error: Eligibility check failed: service unavailable");
+      yield* usage.refreshOnDemand({ force: true });
+      expect((yield* usage.get)?.usageLimits?.windows).toEqual(healthy?.windows);
+    }),
+  );
+
+  it.effect("reports an expired credential ahead of a verification prompt", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({
+        authStderr: `oauth2: "invalid_grant"\n${verificationStderr(VERIFICATION_URL)}`,
+      });
+      const usage = yield* fixture.create;
+      yield* usage.refresh(false);
+      const unavailable = (yield* usage.get)?.usageLimits?.unavailable;
+      expect(unavailable?.message).toContain("Re-authenticate");
+      expect(unavailable?.actionUrl).toBeUndefined();
+    }),
+  );
+
+  const browserPrompt = "Please verify your account in your browser to continue:";
+  it.effect.each([
+    { name: "only the browser prompt", stderr: `${browserPrompt}\n${VERIFICATION_URL}\n` },
+    {
+      name: "the link on stdout",
+      stderr: "Verify your account to continue.\n",
+      stdout: `${browserPrompt}\n${VERIFICATION_URL}\n`,
+    },
+    {
+      name: "a colored link",
+      stderr: `\u001b[33m${browserPrompt}\u001b[0m\n\u001b[4;36m${VERIFICATION_URL}\u001b[0m\n`,
+    },
+    {
+      name: "a sentence right after the link",
+      stderr: `${browserPrompt}\n${VERIFICATION_URL}\nThen run the command again.\n`,
+    },
+  ])("finds the verification link with $name", ({ stderr, stdout }) =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({
+        stderr,
+        ...(stdout === undefined ? {} : { stdout }),
+      });
+      const usage = yield* fixture.create;
+      yield* usage.refresh(false);
+      expect((yield* usage.get)?.usageLimits?.unavailable).toMatchObject({
+        diagnosticCode: "antigravity_account_verification_required",
+        actionUrl: VERIFICATION_URL,
+      });
+    }),
+  );
+
   it.effect.each([
     "javascript:alert(1)",
+    "https://accounts.google.com/v3/signin/continue?plt=first\nhalf&continue=second",
     "http://accounts.google.com/verify",
     "https://accounts.google.com.evil.example/verify",
     "https://accounts.google.com:8443/verify",

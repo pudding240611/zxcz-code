@@ -87,7 +87,7 @@ export const ServerProviderUsageLimits = Schema.Struct({
       reason: Schema.Literals(["unsupported", "probeFailed"]),
       message: Schema.optional(TrimmedNonEmptyString),
       diagnosticCode: ForwardCompatibleOptional(UsageLimitDiagnosticCode),
-      actionUrl: Schema.optionalKey(SignInUrl),
+      actionUrl: ForwardCompatibleOptional(SignInUrl),
     }),
   ),
 });

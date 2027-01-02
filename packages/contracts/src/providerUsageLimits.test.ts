@@ -6,7 +6,7 @@ import {
   ServerProviderUsageLimits,
 } from "./providerUsageLimits.ts";
 
-it("decodes usage verification links and rejects non-web protocols", () => {
+it("decodes usage verification links and drops only an unsafe link", () => {
   const decode = Schema.decodeUnknownSync(ServerProviderUsageLimits);
   const snapshot = {
     checkedAt: "2026-06-15T12:00:00.000Z",
@@ -22,12 +22,12 @@ it("decodes usage verification links and rejects non-web protocols", () => {
     ...snapshot,
     unavailable: { ...snapshot.unavailable, actionUrl },
   });
-  expect(() =>
+  expect(
     decode({
       ...snapshot,
       unavailable: { ...snapshot.unavailable, actionUrl: "javascript:alert(1)" },
     }),
-  ).toThrow();
+  ).toEqual(snapshot);
 });
 
 describe("QuotaRoutingObservabilitySnapshot", () => {

@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Defer signaling until native exit callbacks have run.
 import * as NodeTimers from "node:timers";
+import * as NodeUtil from "node:util";
 
 import * as NodeStream from "@effect/platform-node/NodeStream";
 import type {
@@ -64,7 +65,10 @@ const USAGE_PROBE_TIMEOUT = "35 seconds";
 const ON_DEMAND_COOLDOWN_MS = 30_000;
 const OAUTH_TOKEN_FILE = ANTIGRAVITY_OAUTH_TOKEN_FILE;
 const ACCOUNT_VERIFICATION_REQUIRED = "antigravity_account_verification_required";
-const ACCOUNT_VERIFICATION_PATTERN = /eligibility check failed|verify your account to continue/i;
+const ACCOUNT_VERIFICATION_PATTERN = /verify your account(?: in your browser)? to continue/i;
+// The second group catches an unbroken next line: a hard-wrapped link whose first part must not be published.
+const ACCOUNT_VERIFICATION_LINK_PATTERN =
+  /verify your account(?: in your browser)? to continue:\s*([^\r\n]+)(?:\r?\n(\S+)[ \t]*(?:\r?\n|$))?/i;
 const ACCOUNT_VERIFICATION_ORIGINS = new Set([
   "https://accounts.google.com",
   "https://myaccount.google.com",
@@ -104,31 +108,44 @@ function unavailableLimits(
   };
 }
 
+interface ProbeOutput {
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly invalidUtf8: boolean;
+}
+
+function accountVerificationLink(output: ProbeOutput): string | undefined {
+  if (output.truncated || output.invalidUtf8) return undefined;
+  const match = ACCOUNT_VERIFICATION_LINK_PATTERN.exec(output.text);
+  const candidate = match?.[1]?.trim();
+  if (
+    !candidate ||
+    match?.[2] !== undefined ||
+    candidate.length > 16_384 ||
+    !/^https:\/\//i.test(candidate) ||
+    /[\s\\]/u.test(candidate)
+  ) {
+    return undefined;
+  }
+  const url = URL.parse(candidate);
+  return url && ACCOUNT_VERIFICATION_ORIGINS.has(url.origin) && !url.username && !url.password
+    ? candidate
+    : undefined;
+}
+
 function accountVerificationLimits(
   checkedAt: string,
-  ...outputs: ReadonlyArray<{ text: string; truncated: boolean; invalidUtf8: boolean }>
+  ...rawOutputs: ReadonlyArray<ProbeOutput>
 ): ServerProviderUsageLimits | undefined {
-  const output = outputs.find(({ text }) => ACCOUNT_VERIFICATION_PATTERN.test(text));
-  if (!output) return undefined;
-
-  const candidate = /verify your account(?: in your browser)? to continue:\s*([^\r\n]+)/i
-    .exec(output.text)?.[1]
-    ?.trim();
-  const url =
-    !output.truncated &&
-    !output.invalidUtf8 &&
-    candidate &&
-    candidate.length <= 16_384 &&
-    /^https:\/\//i.test(candidate) &&
-    !/[\s\\]/u.test(candidate)
-      ? URL.parse(candidate)
-      : null;
+  const outputs = rawOutputs.map((output) => ({
+    ...output,
+    text: NodeUtil.stripVTControlCharacters(output.text),
+  }));
+  if (!outputs.some(({ text }) => ACCOUNT_VERIFICATION_PATTERN.test(text))) return undefined;
   return unavailableLimits(
     checkedAt,
     ACCOUNT_VERIFICATION_REQUIRED,
-    url && ACCOUNT_VERIFICATION_ORIGINS.has(url.origin) && !url.username && !url.password
-      ? candidate
-      : undefined,
+    outputs.map(accountVerificationLink).find((link) => link !== undefined),
   );
 }
 
@@ -895,7 +912,7 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
         const checkedAtAfterPrecheck = DateTime.formatIso(yield* DateTime.now);
         const precheckOutcome = classifyAuthPrecheckResult(authPrecheck);
         const verification =
-          precheckOutcome === "authenticated"
+          precheckOutcome === "authenticated" || precheckOutcome === "authExpired"
             ? undefined
             : accountVerificationLimits(
                 checkedAtAfterPrecheck,
@@ -944,11 +961,11 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
             return usageOutputToLimits(decoded.value, checkedAt, credentialFingerprint);
           }
         }
-        const usageVerification = accountVerificationLimits(checkedAt, stderr, stdout);
-        if (usageVerification) return usageVerification;
         if (isProviderAuthExpiredMessage(stderr.text)) {
           return authExpiredLimits(checkedAt);
         }
+        const usageVerification = accountVerificationLimits(checkedAt, stderr, stdout);
+        if (usageVerification) return usageVerification;
         if (/please sign in|not authenticated/i.test(stderr.text)) {
           return yield* unavailable("antigravity_sign_in_required");
         }
