@@ -223,10 +223,24 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     if (Option.isNone(sql) || Option.isNone(terminalManager)) return true;
     if (yield* terminalManager.value.hasOpenSessions ?? Effect.succeed(true)) return true;
     const db = sql.value;
+    // A crash can leave a turn running after its run failed or its thread was deleted; those never end.
     const rows = yield* db`
       SELECT 1 WHERE
         EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE status IN ('preparing', 'queued', 'starting', 'running', 'waiting'))
-        OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns WHERE status IN ('running', 'waiting', 'starting'))
+        OR EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_provider_turns turn
+          WHERE turn.status IN ('running', 'waiting', 'starting')
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_threads thread
+              WHERE thread.thread_id = turn.thread_id AND thread.deleted_at IS NOT NULL
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_run_attempts attempt
+              JOIN orchestration_v2_projection_runs run ON run.run_id = attempt.run_id
+              WHERE attempt.attempt_id = turn.run_attempt_id
+                AND run.status IN ('interrupted', 'failed', 'cancelled', 'rolled_back')
+            )
+        )
         OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE status = 'pending')
         OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads WHERE json_array_length(payload_json, '$.pendingBackgroundTasks') > 0)
         OR EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox WHERE status IN ('pending', 'running'))
