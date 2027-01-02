@@ -626,8 +626,9 @@ final class TranscriptScrollView: NSScrollView {
     }
 
     override func setFrameSize(_ newSize: NSSize) {
-        let heightChanged = frame.height > 1 && newSize.height > 1 && abs(newSize.height - frame.height) > 0.5
-        if heightChanged, let pass = onViewportResizePass {
+        let sizeChanged = frame.width > 1 && frame.height > 1 && newSize.width > 1 && newSize.height > 1
+            && (abs(newSize.width - frame.width) > 0.5 || abs(newSize.height - frame.height) > 0.5)
+        if sizeChanged, let pass = onViewportResizePass {
             pass {
                 super.setFrameSize(newSize)
                 self.tile()
