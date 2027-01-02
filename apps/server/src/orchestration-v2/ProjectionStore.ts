@@ -5526,6 +5526,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND (
                   json_extract(t.payload_json, '$.snoozedUntil') IS NULL
                   OR julianday(json_extract(t.payload_json, '$.snoozedUntil')) <= julianday(${DateTime.formatIso(options.now)})
+                  -- The limit's own snooze must not hide a route that opens before the reset.
+                  OR (
+                    ${booleanInt(options.includeScheduled === true)}
+                    AND json_extract(t.payload_json, '$.limitRecovery.source') = 'inherited'
+                    AND json_extract(t.payload_json, '$.limitRecovery.snooze') = 1
+                    AND julianday(json_extract(t.payload_json, '$.snoozedUntil')) = julianday(json_extract(t.payload_json, '$.limitRecovery.resetAt'))
+                  )
                 )
               )
               OR (

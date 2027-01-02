@@ -4433,6 +4433,7 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
       models: ServerProvider["models"],
       usedPercent: number,
       checkedAtOffsetHours = 0,
+      resetsInHours = 5,
     ) =>
       makeProvider({
         id,
@@ -4440,7 +4441,15 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
         email: `${id}@example.com`,
         models,
         checkedAtOffsetHours,
-        windows: [{ id: "gemini-5h", kind: "session", label: "5h", usedPercent, resetsAt: iso(5) }],
+        windows: [
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "5h",
+            usedPercent,
+            resetsAt: iso(resetsInHours),
+          },
+        ],
       });
     const withRouter = <A, E>(
       providers: Ref.Ref<ReadonlyArray<ServerProvider>>,
@@ -4477,11 +4486,15 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
     it.effect("spends Flash-only accounts on Flash work before accounts with stronger models", () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW);
-        const pick = (model: string, flashOnlyUsedPercent: number) =>
+        const pick = (
+          model: string,
+          flashOnlyUsedPercent: number,
+          [strongResetHours, flashResetHours] = [5, 5],
+        ) =>
           Effect.gen(function* () {
             const providers = yield* Ref.make<ReadonlyArray<ServerProvider>>([
-              account("agy_strong", [flash, strong], 5),
-              account("agy_flash", [flash], flashOnlyUsedPercent),
+              account("agy_strong", [flash, strong], 5, 0, strongResetHours),
+              account("agy_flash", [flash], flashOnlyUsedPercent, 0, flashResetHours),
             ]);
             const picked = yield* withRouter(providers, (router) =>
               router.selectForModel({ model, projectId, nowMs: NOW }),
@@ -4491,6 +4504,8 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
         assert.equal(yield* pick(flash.slug, 50), "agy_flash");
         assert.equal(yield* pick(flash.slug, 100), "agy_strong");
         assert.equal(yield* pick(strong.slug, 50), "agy_strong");
+        // Both reset soon, and the stronger account resets first.
+        assert.equal(yield* pick(flash.slug, 50, [0.5, 1]), "agy_flash");
       }),
     );
 

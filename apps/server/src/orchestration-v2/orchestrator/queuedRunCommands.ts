@@ -110,11 +110,13 @@ export function queueTailModelSelection(
  * The provider's latest run stopped on its usage limit and nothing ran after it.
  * With `now` (automatic starts), a run on another provider since does not lift
  * a reported reset still in the future; an unknown reset is lifted, as transient 429s are.
+ * `sharesBucket` leaves out limits that do not apply to the model about to run.
  */
 export function usageLimitHoldsQueue(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "turnItems" | "providerSessions">,
   providerInstanceId: ModelSelection["instanceId"],
   now?: DateTime.Utc,
+  sharesBucket: (limitedModel: string) => boolean = () => true,
 ): boolean {
   let latestSession: OrchestrationV2ThreadProjection["providerSessions"][number] | undefined;
   for (const session of projection.providerSessions) {
@@ -127,7 +129,10 @@ export function usageLimitHoldsQueue(
     }
   }
   const limited = usageLimitBlockedRun(
-    projection.runs.filter((run) => run.providerInstanceId === providerInstanceId),
+    projection.runs.filter(
+      (run) =>
+        run.providerInstanceId === providerInstanceId && sharesBucket(run.modelSelection.model),
+    ),
     projection.turnItems,
     latestSession?.lastError ?? null,
   );

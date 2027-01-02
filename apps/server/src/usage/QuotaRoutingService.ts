@@ -609,6 +609,14 @@ function modelCooldownScope(driver: ProviderDriverKind, canonicalModel: string):
   return "default";
 }
 
+/** Whether one usage limit on an account stops both models. */
+export function sharesQuotaBucket(driver: ProviderDriverKind, model: string, other: string) {
+  return (
+    modelCooldownScope(driver, canonicalModelId(driver, model)) ===
+    modelCooldownScope(driver, canonicalModelId(driver, other))
+  );
+}
+
 export function resetCreditOptionCoversWindow(
   option: ServerProviderResetCreditOption,
   window: Pick<ServerProviderUsageWindow, "id">,
@@ -1974,6 +1982,7 @@ export function rankQuotaCandidates(input: {
       }
       if (a.tier === 2) {
         return (
+          Number(b.sparesStrongerModels) - Number(a.sparesStrongerModels) ||
           b.effectiveUrgency - a.effectiveUrgency ||
           a.earliestResetsAtMs - b.earliestResetsAtMs ||
           b.effectiveScore - a.effectiveScore ||

@@ -9576,6 +9576,20 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         WHERE thread_id = ${threadId}`;
       assert.isTrue(yield* isScheduledCandidate(true));
       assert.isFalse(yield* isScheduledCandidate(false));
+      const snoozeUntil = (until: string | null, byLimit: boolean) =>
+        sql`UPDATE orchestration_v2_projection_threads
+          SET payload_json = json_set(payload_json, '$.snoozedUntil', ${until},
+            '$.limitRecovery.snooze', json(${byLimit ? "true" : "false"}))
+          WHERE thread_id = ${threadId}`;
+      yield* snoozeUntil(recovery.resetAt, true);
+      assert.isTrue(yield* isScheduledCandidate(true));
+      assert.isFalse(yield* isScheduledCandidate(false));
+      yield* snoozeUntil(recovery.resetAt, false);
+      assert.isFalse(yield* isScheduledCandidate(true));
+      yield* snoozeUntil(null, false);
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_remove(payload_json, '$.limitRecovery.snooze')
+        WHERE thread_id = ${threadId}`;
       yield* sql`UPDATE orchestration_v2_projection_threads
         SET payload_json = json_remove(payload_json, '$.limitRecovery.source')
         WHERE thread_id = ${threadId}`;

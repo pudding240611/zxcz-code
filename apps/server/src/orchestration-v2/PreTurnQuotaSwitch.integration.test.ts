@@ -111,8 +111,10 @@ function makeHarness(input: {
   readonly providersRef: Ref.Ref<ReadonlyArray<ServerProvider>>;
   readonly adapters: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]>;
   readonly settings: Partial<ServerSettingsContract>;
+  /** Shared by two harnesses to act out a server restart. */
+  readonly layerDb?: typeof SqlitePersistence.layerMemory;
 }) {
-  const layerDb = SqlitePersistence.layerMemory;
+  const layerDb = input.layerDb ?? SqlitePersistence.layerMemory;
   const layerSettings = ServerSettings.layerTest(input.settings);
   const layerAdapters = ProviderAdapterRegistry.layerFromAdapters(input.adapters);
   const layerProviders = Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -1032,4 +1034,276 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  describe("one limited agy account", () => {
+    const driver = ProviderDriverKind.make("antigravity");
+    const agy = ProviderInstanceId.make("antigravity");
+    const opus = { instanceId: agy, model: "claude-opus-5-5" };
+    const neon = { instanceId: agy, model: "gemini-4-neon" };
+    const threadId = ThreadId.make("thread:one-account");
+    const agyAt = (opusUsed: number, neonUsed: number): ReadonlyArray<ServerProvider> => {
+      const base = makeProvider({
+        id: "antigravity",
+        driver,
+        model: opus.model,
+        email: "agy@example.com",
+        usedPercent: opusUsed,
+      });
+      const [window] = base.usageLimits!.windows;
+      return [
+        {
+          ...base,
+          models: [opus.model, neon.model].map((slug) => ({
+            slug,
+            name: slug,
+            isCustom: false,
+            capabilities: null,
+          })),
+          usageLimits: {
+            checkedAt: NOW_ISO,
+            windows: [window!, { ...window!, id: "gemini-5h", usedPercent: neonUsed }],
+          },
+        },
+      ];
+    };
+    const setup = Effect.fn(function* (autoResumeLimitedThreads = true) {
+      yield* TestClock.setTime(NOW_MS);
+      const providersRef = yield* Ref.make(agyAt(10, 10));
+      const db = yield* Layer.build(SqlitePersistence.layerMemory);
+      const layer = makeHarness({
+        providersRef,
+        adapters: [makeAdapter(agy, driver)],
+        settings: {
+          autoResumeLimitedThreads,
+          providerInstances: { [agy]: { driver, enabled: true } },
+        },
+        layerDb: Layer.succeedContext(db),
+      });
+      return { providersRef, layer };
+    });
+    const readRuns = Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
+      return runs.toSorted((a, b) => a.ordinal - b.ordinal);
+    });
+    const send = (
+      id: string,
+      type: "start_immediately" | "queue_after_active",
+      modelSelection?: typeof opus,
+    ) =>
+      Effect.flatMap(Orchestrator.OrchestratorV2, (orchestrator) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(id),
+          messageId: MessageId.make(id),
+          threadId,
+          ...(modelSelection === undefined ? {} : { modelSelection }),
+          text: id,
+          attachments: [],
+          dispatchMode: { type },
+          createdBy: "user",
+          creationSource: "web",
+        }),
+      );
+    const start = Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:one-account"),
+        threadId,
+        projectId: ProjectId.make("project:one-account"),
+        title: "One account",
+        modelSelection: opus,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* send("first", "start_immediately");
+    });
+    const endFirst = (status: "completed" | "failed") =>
+      Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const first = (yield* readRuns)[0]!;
+        const endedAt = DateTime.makeUnsafe(NOW_MS + 1_000);
+        const event = {
+          threadId,
+          runId: first.id,
+          providerInstanceId: agy,
+          occurredAt: endedAt,
+        };
+        yield* eventSink.write({
+          events: [
+            ...(status === "completed"
+              ? []
+              : [
+                  {
+                    ...event,
+                    id: EventId.make("evt:limit:one-account"),
+                    type: "turn-item.updated" as const,
+                    nodeId: first.rootNodeId!,
+                    payload: {
+                      id: TurnItemId.make("item:limit:one-account"),
+                      type: "error" as const,
+                      threadId,
+                      runId: first.id,
+                      nodeId: first.rootNodeId,
+                      providerThreadId: null,
+                      providerTurnId: null,
+                      nativeItemRef: null,
+                      parentItemId: null,
+                      ordinal: 50,
+                      status: "failed" as const,
+                      title: "Limit reached",
+                      failure: {
+                        class: "usage_limit" as const,
+                        message: "Limit reached",
+                        code: "usage_limit",
+                        retryable: null,
+                        resetAt: RESET_ISO,
+                      },
+                      startedAt: endedAt,
+                      completedAt: endedAt,
+                      updatedAt: endedAt,
+                    },
+                  },
+                ]),
+            {
+              ...event,
+              id: EventId.make("evt:end:one-account"),
+              type: "run.updated",
+              payload: { ...first, status, startedAt: endedAt, completedAt: endedAt },
+            },
+          ],
+        });
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        // Waits for the thread lock, so the run-end reaction has run or this call did its work.
+        yield* orchestrator.resumeQueuedRuns;
+        return first;
+      });
+    const awaitSecondStart = Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const second = yield* orchestrator.streamDomainEvents.pipe(
+        Stream.filter((event) => event.type === "run.updated" && event.payload.ordinal === 2),
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("15 minutes");
+      yield* Fiber.join(second);
+      const run = (yield* readRuns)[1]!;
+      assert.notEqual(run.status, "queued");
+      assert.notEqual(run.queueHeld, true);
+    });
+
+    it.effect("starts a queued message behind a limited turn once quota returns", () =>
+      Effect.gen(function* () {
+        const { providersRef, layer } = yield* setup();
+        yield* Effect.gen(function* () {
+          yield* start;
+          yield* send("second", "queue_after_active");
+          yield* Ref.set(providersRef, agyAt(100, 100));
+          yield* endFirst("failed");
+          assert.equal((yield* readRuns)[1]!.status, "queued");
+          yield* Ref.set(providersRef, agyAt(10, 10));
+          yield* awaitSecondStart;
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
+    it.effect("leaves that queue to the user while resuming after limits is off", () =>
+      Effect.gen(function* () {
+        const { providersRef, layer } = yield* setup(false);
+        yield* Effect.gen(function* () {
+          yield* start;
+          yield* send("second", "queue_after_active");
+          yield* Ref.set(providersRef, agyAt(100, 100));
+          yield* endFirst("failed");
+          yield* Ref.set(providersRef, agyAt(10, 10));
+          yield* TestClock.adjust("1 hour");
+          assert.equal((yield* readRuns)[1]!.status, "queued");
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
+    it.effect("keeps waiting for quota across a server restart", () =>
+      Effect.gen(function* () {
+        const { providersRef, layer } = yield* setup();
+        yield* Effect.gen(function* () {
+          yield* start;
+          yield* send("second", "queue_after_active");
+          yield* Ref.set(providersRef, agyAt(100, 100));
+          yield* endFirst("completed");
+          assert.equal((yield* readRuns)[1]!.status, "queued");
+        }).pipe(Effect.provide(layer));
+
+        yield* Ref.set(providersRef, agyAt(10, 10));
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          yield* orchestrator.recoverDelegatedTasks;
+          assert.equal((yield* readRuns)[1]!.status, "queued");
+          yield* awaitSecondStart;
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
+    it.effect("starts a queued message whose model has its own quota on that account", () =>
+      Effect.gen(function* () {
+        const { providersRef, layer } = yield* setup(false);
+        yield* Effect.gen(function* () {
+          yield* start;
+          yield* send("second", "queue_after_active", neon);
+          yield* Ref.set(providersRef, agyAt(100, 10));
+          yield* endFirst("failed");
+          const second = (yield* readRuns)[1]!;
+          assert.notEqual(second.status, "queued");
+          assert.equal(second.modelSelection.model, neon.model);
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
+    it.effect("moves an early wake back to the reset when its route is taken first", () =>
+      Effect.gen(function* () {
+        const { providersRef, layer } = yield* setup();
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          yield* start;
+          yield* Ref.set(providersRef, agyAt(100, 100));
+          const first = yield* endFirst("failed");
+          yield* orchestrator.autoArmLimitRecovery({
+            commandId: CommandId.make("arm:early"),
+            threadId,
+            limitRecovery: {
+              runId: first.id,
+              resetAt: RESET_ISO,
+              wakeAt: DateTime.formatIso(DateTime.makeUnsafe(NOW_MS + 60_000)),
+              source: "inherited",
+              autoResume: true,
+              snooze: false,
+            },
+          });
+          yield* TestClock.adjust("2 minutes");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("resume:early"),
+            messageId: MessageId.make("resume:early"),
+            threadId,
+            usageLimitContinuationOfRunId: first.id,
+            usageLimitRecoveryRequestId: CommandId.make("arm:early"),
+            text: "Continue",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "agent",
+            creationSource: "server",
+          });
+          assert.lengthOf(yield* readRuns, 1);
+          const { limitRecovery } = yield* projections.getThread(threadId);
+          assert.isTrue(limitRecovery?.autoResume);
+          assert.isAtLeast(Date.parse(limitRecovery?.wakeAt ?? ""), Date.parse(RESET_ISO));
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+  });
 });

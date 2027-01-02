@@ -88,6 +88,8 @@ const usageLimitFailure: OrchestrationV2ProviderFailure = {
   retryable: null,
 };
 
+const startedRun = { sequence: 1, storedEvents: [{ event: { type: "run.created" } }] } as never;
+
 describe("QuotaFailoverWorker helpers", () => {
   it("tracks failover hops and tried instances without incrementing delayed auto-resume attemptCount", () => {
     const r0 = makeRun({ id: rootRunId, providerInstanceId: aPro, ordinal: 1 });
@@ -204,8 +206,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             Layer.mergeAll(
               Layer.mock(Orchestrator.OrchestratorV2)({
                 streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
-                dispatch: (command) =>
-                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+                dispatch: (command) => Queue.offer(dispatched, command).pipe(Effect.as(startedRun)),
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getThreadRecords: () =>
@@ -323,7 +324,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
           Layer.mergeAll(
             Layer.mock(Orchestrator.OrchestratorV2)({
               streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
-              dispatch: () => Ref.update(dispatched, (n) => n + 1).pipe(Effect.as({} as never)),
+              dispatch: () => Ref.update(dispatched, (n) => n + 1).pipe(Effect.as(startedRun)),
             }),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getThreadRecords: () =>
@@ -505,8 +506,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             Layer.mergeAll(
               Layer.mock(Orchestrator.OrchestratorV2)({
                 streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
-                dispatch: (command) =>
-                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+                dispatch: (command) => Queue.offer(dispatched, command).pipe(Effect.as(startedRun)),
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getThreadRecords: () =>
@@ -630,8 +630,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             Layer.mergeAll(
               Layer.mock(Orchestrator.OrchestratorV2)({
                 streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
-                dispatch: (command) =>
-                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+                dispatch: (command) => Queue.offer(dispatched, command).pipe(Effect.as(startedRun)),
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getThreadRecords: () =>
@@ -684,6 +683,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
     readonly busyTurns?: number;
     readonly failedModelListed?: boolean;
     readonly rejectDispatch?: boolean;
+    readonly supersedeDispatch?: boolean;
   }) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(DateTime.toEpochMillis(now));
@@ -778,7 +778,11 @@ describe("QuotaFailoverWorker reactive flow", () => {
                             cause: "rejected",
                           }),
                         )
-                      : Effect.succeed({} as never),
+                      : Effect.succeed(
+                          input.supersedeDispatch === true
+                            ? { sequence: 1, storedEvents: [] }
+                            : startedRun,
+                        ),
                   ),
                 ),
             }),
@@ -821,7 +825,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
         }
         yield* Queue.offer(events, { type: "run.updated", threadId, payload: failedRun });
         yield* TestClock.adjust("10 seconds");
-        if (input.rejectDispatch === true) {
+        if (input.rejectDispatch === true || input.supersedeDispatch === true) {
           const freeSlot = yield* quotaRouting.selectForModel({
             model: top!,
             projectId,
@@ -890,14 +894,17 @@ describe("QuotaFailoverWorker reactive flow", () => {
     }),
   );
 
-  it.effect("frees the reserved slot when a switch is rejected", () =>
+  it.effect.each([
+    ["is rejected", { rejectDispatch: true }],
+    ["loses to a Stop or a newer message", { supersedeDispatch: true }],
+  ] as const)("frees the reserved slot when a switch %s", ([, outcome]) =>
     Effect.gen(function* () {
       assert.deepEqual(
         yield* runCodexFailover({
           failedModel: "gpt-6.1-terra",
           fallbacks: ["gpt-6.2-sol"],
           usedPercent: { "gpt-6.2-sol": 20 },
-          rejectDispatch: true,
+          ...outcome,
         }),
         ["gpt-6.2-sol"],
       );
@@ -974,7 +981,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
               dispatch: (command) =>
                 Effect.gen(function* () {
                   if (command.type !== "message.dispatch" || !command.modelSelection) {
-                    return {} as never;
+                    return startedRun;
                   }
                   const id = command.modelSelection.instanceId;
                   yield* Ref.update(attempts, (list) => [...list, id]);
@@ -984,7 +991,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
                     );
                   }
                   yield* Deferred.succeed(succeeded, undefined);
-                  return {} as never;
+                  return startedRun;
                 }),
             }),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
@@ -1035,7 +1042,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             Layer.mergeAll(
               Layer.mock(Orchestrator.OrchestratorV2)({
                 streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
-                dispatch: () => Ref.update(dispatched, (n) => n + 1).pipe(Effect.as({} as never)),
+                dispatch: () => Ref.update(dispatched, (n) => n + 1).pipe(Effect.as(startedRun)),
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getThreadRecords: () =>
@@ -1228,7 +1235,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
                       ]);
                       yield* Deferred.succeed(firstSwitchDone, undefined);
                     }
-                    return {} as never;
+                    return startedRun;
                   }),
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
@@ -1331,8 +1338,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             Layer.mergeAll(
               Layer.mock(Orchestrator.OrchestratorV2)({
                 streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
-                dispatch: (command) =>
-                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+                dispatch: (command) => Queue.offer(dispatched, command).pipe(Effect.as(startedRun)),
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getThreadRecords: (reqThreadId) =>
@@ -1520,8 +1526,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             Layer.mergeAll(
               Layer.mock(Orchestrator.OrchestratorV2)({
                 streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
-                dispatch: (command) =>
-                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+                dispatch: (command) => Queue.offer(dispatched, command).pipe(Effect.as(startedRun)),
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getThreadRecords: () =>
@@ -1619,8 +1624,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             Layer.mergeAll(
               Layer.mock(Orchestrator.OrchestratorV2)({
                 streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
-                dispatch: (command) =>
-                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+                dispatch: (command) => Queue.offer(dispatched, command).pipe(Effect.as(startedRun)),
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getThreadRecords: () =>
@@ -1778,8 +1782,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             Layer.mergeAll(
               Layer.mock(Orchestrator.OrchestratorV2)({
                 streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
-                dispatch: (command) =>
-                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+                dispatch: (command) => Queue.offer(dispatched, command).pipe(Effect.as(startedRun)),
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getThreadRecords: () =>
@@ -1845,7 +1848,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             Layer.mergeAll(
               Layer.mock(Orchestrator.OrchestratorV2)({
                 streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
-                dispatch: () => Effect.succeed({} as never),
+                dispatch: () => Effect.succeed(startedRun),
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getThreadRecords: () =>
@@ -1937,8 +1940,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             Layer.mergeAll(
               Layer.mock(Orchestrator.OrchestratorV2)({
                 streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
-                dispatch: (command) =>
-                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+                dispatch: (command) => Queue.offer(dispatched, command).pipe(Effect.as(startedRun)),
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getThreadRecords: () =>
@@ -2115,7 +2117,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
                 Layer.mock(Orchestrator.OrchestratorV2)({
                   streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
                   dispatch: (command) =>
-                    Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+                    Queue.offer(dispatched, command).pipe(Effect.as(startedRun)),
                 }),
                 Layer.mock(ProjectionStore.ProjectionStoreV2)({
                   getThreadRecords: () =>

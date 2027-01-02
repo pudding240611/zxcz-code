@@ -121,7 +121,10 @@ export function limitRecoveryCommand(
   ) {
     return {
       type: "thread.metadata.update",
-      commandId: CommandId.make(`limit-rearm:${identity}:${alternativeWakeMs}`),
+      // The same wake time can come back after another route opened and closed.
+      commandId: CommandId.make(
+        `limit-rearm:${identity}:${alternativeWakeMs}:${recovery.requestId ?? "legacy"}`,
+      ),
       threadId: thread.id,
       limitRecovery: {
         runId: thread.latestRunId,
@@ -294,7 +297,11 @@ const makeSweep = Effect.gen(function* () {
     // A sweep that acted, or failed to, re-checks on the next tick.
     if (acted) return;
     const wakeAt = yield* projections.getLimitRecoveryWakeAt(now);
-    yield* due.record(readVersion, wakeAt ?? Infinity, nowMs);
+    yield* due.record(
+      readVersion,
+      wakeAt === null ? Infinity : Math.min(wakeAt, scheduledCheckedAtMs + SCHEDULED_RECHECK_MS),
+      nowMs,
+    );
   });
 });
 

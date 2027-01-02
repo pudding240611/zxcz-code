@@ -877,10 +877,14 @@ export const layer = Layer.effectDiscard(
             })
             .pipe(Effect.result);
           if (result._tag === "Success") {
+            // A Stop or a newer message wins: the command is accepted but starts nothing.
+            if (!result.success.storedEvents.some(({ event }) => event.type === "run.created")) {
+              return "superseded";
+            }
             if (!useQuotaFailoverLink) {
               nonQuotaFailoverCountByThread.set(threadId, nonQuotaHops + 1);
             }
-            return true;
+            return "started";
           }
           yield* Effect.logWarning(eventName, {
             threadId,
@@ -889,7 +893,7 @@ export const layer = Layer.effectDiscard(
             targetModel: target.model,
             cause: result.failure,
           });
-          return false;
+          return "rejected";
         });
 
         const routeNowMs = DateTime.toEpochMillis(yield* DateTime.now);
@@ -944,10 +948,12 @@ export const layer = Layer.effectDiscard(
               const target = nextRoute.value.modelSelection;
               route.rejected.add(target.instanceId);
               const routeKey = `${target.instanceId}\0${target.model}`;
+              let outcome: "started" | "superseded" | "rejected" = "rejected";
               if (!attemptedRouteKeys.has(routeKey)) {
                 attemptedRouteKeys.add(routeKey);
                 dispatchAttempts += 1;
-                if (yield* dispatchCandidate(target, route.failureEvent)) return;
+                outcome = yield* dispatchCandidate(target, route.failureEvent);
+                if (outcome === "started") return;
               }
               const { reservationId } = nextRoute.value;
               if (reservationId !== undefined) {
@@ -956,6 +962,7 @@ export const layer = Layer.effectDiscard(
                   undefined,
                 );
               }
+              if (outcome === "superseded") return;
             }
           }
         }

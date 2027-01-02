@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { RunId, ThreadId, type OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import { CommandId, RunId, ThreadId, type OrchestrationV2DomainEvent } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -172,6 +172,23 @@ describe("limitRecoveryCommand arming", () => {
     assert.equal(wakeOf(scheduled(nowMs), undefined), "message.dispatch");
     assert.isAtLeast(wakeOf(scheduled(nowMs), null) as number, ownReset);
     assert.isAtLeast(wakeOf(scheduled(nowMs), nowMs + HOUR_MS) as number, nowMs + HOUR_MS);
+
+    // A second early route that closes again goes back to the same reset with a new command.
+    const pushBackId = (requestId: string) => {
+      const thread = scheduled(nowMs);
+      return limitRecoveryCommand(
+        {
+          ...thread,
+          limitRecovery: { ...thread.limitRecovery, requestId: CommandId.make(requestId) },
+        },
+        true,
+        nowMs,
+        false,
+        undefined,
+        null,
+      )?.commandId;
+    };
+    assert.notEqual(pushBackId("first-pull"), pushBackId("second-pull"));
   });
 
   it("does not arm distant resets or offline wakes outside the grace period", () => {
