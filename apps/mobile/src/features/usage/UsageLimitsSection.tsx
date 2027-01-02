@@ -244,6 +244,9 @@ export function AccountLimits(props: {
           {quotaCheckedLabel(limits.checkedAt, (value) => formatMessageTimestamp(value, now), m)}
         </Text>
       ) : null}
+      {limits.unavailable?.actionUrl ? (
+        <UsageVerificationLink url={limits.unavailable.actionUrl} />
+      ) : null}
       {externalUsage ? (
         <Pressable
           accessibilityRole="link"
@@ -257,6 +260,20 @@ export function AccountLimits(props: {
       ) : null}
       {props.footer}
     </View>
+  );
+}
+
+export function UsageVerificationLink({ url }: { readonly url: string }) {
+  return (
+    <Pressable
+      accessibilityRole="link"
+      className="min-h-11 justify-center"
+      onPress={() => void tryOpenExternalUrl(url, "provider-auth")}
+    >
+      <Text className="text-sm font-zxcz-medium text-primary">
+        <T>Verify account</T>
+      </Text>
+    </Pressable>
   );
 }
 

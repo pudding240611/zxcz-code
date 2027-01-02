@@ -45,6 +45,7 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { LocalUsageEstimate } from "../usage/LocalUsageEstimate";
 import { ProviderReportedCheck } from "../usage/ProviderReportedCheck";
+import { UsageVerificationActions } from "../usage/UsageVerificationActions";
 import { formatContextWindowCompactionMessage } from "./compaction.logic";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import {
@@ -572,7 +573,14 @@ function InstanceQuotaSection({
   const m = useMessages();
   const notice = limitsNotice(limits, m);
   if (notice) {
-    return <p className="text-xs text-muted-foreground">{notice}</p>;
+    return (
+      <div>
+        <p className="text-xs text-muted-foreground">{notice}</p>
+        {limits.unavailable?.actionUrl ? (
+          <UsageVerificationActions url={limits.unavailable.actionUrl} showCopy={false} />
+        ) : null}
+      </div>
+    );
   }
   return (
     <div className={cn("grid gap-1.5", compact ? "grid-cols-2" : "grid-cols-2")}>

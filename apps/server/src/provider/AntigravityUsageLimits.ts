@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Defer signaling until native exit callbacks have run.
 import * as NodeTimers from "node:timers";
+import * as NodeUtil from "node:util";
 
 import * as NodeStream from "@effect/platform-node/NodeStream";
 import type {
@@ -63,6 +64,15 @@ const AUTH_CHECK_TIMEOUT = "15 seconds";
 const USAGE_PROBE_TIMEOUT = "35 seconds";
 const ON_DEMAND_COOLDOWN_MS = 30_000;
 const OAUTH_TOKEN_FILE = ANTIGRAVITY_OAUTH_TOKEN_FILE;
+const ACCOUNT_VERIFICATION_REQUIRED = "antigravity_account_verification_required";
+const ACCOUNT_VERIFICATION_PATTERN = /verify your account(?: in your browser)? to continue/i;
+// The second group catches an unbroken next line: a hard-wrapped link whose first part must not be published.
+const ACCOUNT_VERIFICATION_LINK_PATTERN =
+  /verify your account(?: in your browser)? to continue:\s*([^\r\n]+)(?:\r?\n(\S+)[ \t]*(?:\r?\n|$))?/i;
+const ACCOUNT_VERIFICATION_ORIGINS = new Set([
+  "https://accounts.google.com",
+  "https://myaccount.google.com",
+]);
 
 const DIAGNOSTIC_MESSAGES = {
   antigravity_cli_missing: "Install the Antigravity CLI in provider settings to see limits.",
@@ -70,6 +80,8 @@ const DIAGNOSTIC_MESSAGES = {
   antigravity_sign_in_required: "Sign in with Google to see Antigravity limits.",
   antigravity_oauth_required: "Antigravity limits require Google sign-in.",
   antigravity_usage_failed: "Could not read Antigravity limits. Refresh limits to try again.",
+  [ACCOUNT_VERIFICATION_REQUIRED]:
+    "Google requires account verification for Antigravity. Verify your account in your browser, then refresh limits.",
 };
 
 const AUTH_EXPIRED_MESSAGE =
@@ -78,16 +90,63 @@ const AUTH_EXPIRED_MESSAGE =
 function unavailableLimits(
   checkedAt: string,
   diagnosticCode: keyof typeof DIAGNOSTIC_MESSAGES,
+  actionUrl?: string,
 ): ServerProviderUsageLimits {
   return {
     checkedAt,
     windows: [],
     unavailable: {
-      reason: diagnosticCode === "antigravity_usage_failed" ? "probeFailed" : "unsupported",
+      reason:
+        diagnosticCode === "antigravity_usage_failed" ||
+        diagnosticCode === ACCOUNT_VERIFICATION_REQUIRED
+          ? "probeFailed"
+          : "unsupported",
       diagnosticCode,
       message: DIAGNOSTIC_MESSAGES[diagnosticCode],
+      ...(actionUrl ? { actionUrl } : {}),
     },
   };
+}
+
+interface ProbeOutput {
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly invalidUtf8: boolean;
+}
+
+function accountVerificationLink(output: ProbeOutput): string | undefined {
+  if (output.truncated || output.invalidUtf8) return undefined;
+  const match = ACCOUNT_VERIFICATION_LINK_PATTERN.exec(output.text);
+  const candidate = match?.[1]?.trim();
+  if (
+    !candidate ||
+    match?.[2] !== undefined ||
+    candidate.length > 16_384 ||
+    !/^https:\/\//i.test(candidate) ||
+    /[\s\\]/u.test(candidate)
+  ) {
+    return undefined;
+  }
+  const url = URL.parse(candidate);
+  return url && ACCOUNT_VERIFICATION_ORIGINS.has(url.origin) && !url.username && !url.password
+    ? candidate
+    : undefined;
+}
+
+function accountVerificationLimits(
+  checkedAt: string,
+  ...rawOutputs: ReadonlyArray<ProbeOutput>
+): ServerProviderUsageLimits | undefined {
+  const outputs = rawOutputs.map((output) => ({
+    ...output,
+    text: NodeUtil.stripVTControlCharacters(output.text),
+  }));
+  if (!outputs.some(({ text }) => ACCOUNT_VERIFICATION_PATTERN.test(text))) return undefined;
+  return unavailableLimits(
+    checkedAt,
+    ACCOUNT_VERIFICATION_REQUIRED,
+    outputs.map(accountVerificationLink).find((link) => link !== undefined),
+  );
 }
 
 function authExpiredLimits(checkedAt: string): ServerProviderUsageLimits {
@@ -852,6 +911,22 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
         }).pipe(Effect.timeout(authCheckTimeout));
         const checkedAtAfterPrecheck = DateTime.formatIso(yield* DateTime.now);
         const precheckOutcome = classifyAuthPrecheckResult(authPrecheck);
+        const verification =
+          precheckOutcome === "authenticated" || precheckOutcome === "authExpired"
+            ? undefined
+            : accountVerificationLimits(
+                checkedAtAfterPrecheck,
+                authPrecheck.stderr,
+                authPrecheck.stdout,
+              );
+        if (verification) {
+          const latest = yield* managedCredential;
+          if (latest === undefined || credentialIdentity(latest) !== identity) {
+            yield* SubscriptionRef.set(snapshot, undefined);
+            return undefined;
+          }
+          return verification;
+        }
         if (precheckOutcome === "authExpired") {
           return authExpiredLimits(checkedAtAfterPrecheck);
         }
@@ -889,6 +964,8 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
         if (isProviderAuthExpiredMessage(stderr.text)) {
           return authExpiredLimits(checkedAt);
         }
+        const usageVerification = accountVerificationLimits(checkedAt, stderr, stdout);
+        if (usageVerification) return usageVerification;
         if (/please sign in|not authenticated/i.test(stderr.text)) {
           return yield* unavailable("antigravity_sign_in_required");
         }
@@ -960,14 +1037,20 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
                 const isAuthExpired =
                   probed.unavailable?.reason === "probeFailed" &&
                   isProviderAuthExpiredMessage(probed.unavailable.message);
-                return Option.some({
-                  // Do not let cached windows mask a revoked/expired credential failure.
-                  usageLimits: isAuthExpired
+                const published = previous?.usageLimits;
+                const verificationRequired =
+                  probed.unavailable?.diagnosticCode === ACCOUNT_VERIFICATION_REQUIRED;
+                const keepVerification =
+                  probed.unavailable?.diagnosticCode === "antigravity_usage_failed" &&
+                  published?.unavailable?.diagnosticCode === ACCOUNT_VERIFICATION_REQUIRED;
+                const usageLimits =
+                  isAuthExpired || verificationRequired
                     ? probed
-                    : resolveUsageLimitsAfterProbe({
-                        published: previous?.usageLimits,
-                        probed,
-                      }),
+                    : keepVerification
+                      ? published
+                      : resolveUsageLimitsAfterProbe({ published, probed });
+                return Option.some({
+                  usageLimits,
                   quotaDiagnostics: {
                     ...(lastSuccessAt === undefined ? {} : { lastSuccessAt }),
                     ...(failureStatus === undefined ? {} : { failureStatus }),

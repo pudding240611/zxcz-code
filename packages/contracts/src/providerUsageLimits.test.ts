@@ -1,7 +1,34 @@
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { QuotaRoutingObservabilitySnapshot } from "./providerUsageLimits.ts";
+import {
+  QuotaRoutingObservabilitySnapshot,
+  ServerProviderUsageLimits,
+} from "./providerUsageLimits.ts";
+
+it("decodes usage verification links and drops only an unsafe link", () => {
+  const decode = Schema.decodeUnknownSync(ServerProviderUsageLimits);
+  const snapshot = {
+    checkedAt: "2026-06-15T12:00:00.000Z",
+    windows: [],
+    unavailable: {
+      reason: "probeFailed",
+      diagnosticCode: "antigravity_account_verification_required",
+    },
+  };
+  const actionUrl = "https://accounts.google.com/verify?state=fixture";
+  expect(decode(snapshot)).toEqual(snapshot);
+  expect(decode({ ...snapshot, unavailable: { ...snapshot.unavailable, actionUrl } })).toEqual({
+    ...snapshot,
+    unavailable: { ...snapshot.unavailable, actionUrl },
+  });
+  expect(
+    decode({
+      ...snapshot,
+      unavailable: { ...snapshot.unavailable, actionUrl: "javascript:alert(1)" },
+    }),
+  ).toEqual(snapshot);
+});
 
 describe("QuotaRoutingObservabilitySnapshot", () => {
   const decode = Schema.decodeUnknownSync(QuotaRoutingObservabilitySnapshot);

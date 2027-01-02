@@ -329,6 +329,12 @@ export function limitsNotice(
       return resolve(msg("Sign in with Google to see Antigravity limits."));
     case "antigravity_oauth_required":
       return resolve(msg("Antigravity limits require Google sign-in."));
+    case "antigravity_account_verification_required":
+      return resolve(
+        msg(
+          "Google requires account verification for Antigravity. Verify your account in your browser, then refresh limits.",
+        ),
+      );
     case "antigravity_usage_failed":
       return resolve(msg("Could not read Antigravity limits. Refresh limits to try again."));
   }
@@ -346,18 +352,31 @@ export function collectLimitNotices(
   presentations: LimitPresentations,
   resolve: MFunctionType = mFallback,
 ): readonly string[] {
+  return [...new Set(collectLimitNoticeRows(presentations, resolve).map(({ message }) => message))];
+}
+
+export function collectLimitNoticeRows(
+  presentations: LimitPresentations,
+  resolve: MFunctionType = mFallback,
+) {
   const label = (environmentLabel: string, subject: string) =>
     presentations.size > 1 ? `${environmentLabel} · ${subject}` : subject;
-  const notices = new Set<string>();
+  const notices = new Map<string, { key: string; message: string; actionUrl?: string }>();
+  const addNotice = (message: string, action?: { key: string; url: string }) => {
+    const key = action ? action.key : JSON.stringify([message]);
+    notices.set(key, { key, message, ...(action ? { actionUrl: action.url } : {}) });
+  };
   // A failed hub read needs no notice when another report already shows the account's row.
   const failedAccounts = unshownFailedHubAccounts(presentations);
-  for (const presentation of presentations.values()) {
+  for (const [environmentId, presentation] of presentations) {
     const environmentLabel = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
       const limits = provider.usageLimits;
+      const actionUrl = limits?.unavailable?.actionUrl;
       // A bare unsupported means the account has no limits; an external usage link shows its message.
       if (
         limits?.unavailable?.reason === "unsupported" &&
+        !actionUrl &&
         ((!limits.unavailable.message && !limits.unavailable.diagnosticCode) ||
           limits.externalUsage)
       ) {
@@ -365,15 +384,28 @@ export function collectLimitNotices(
       }
       const notice = limits ? limitsNotice(limits, resolve) : null;
       const name = provider.displayName?.trim() || String(provider.driver);
-      if (notice) notices.add(`${label(environmentLabel, name)}: ${notice}`);
+      const verificationRequired =
+        limits?.unavailable?.diagnosticCode === "antigravity_account_verification_required";
+      const subject =
+        (verificationRequired || actionUrl) && name !== provider.instanceId
+          ? `${name} [${provider.instanceId}]`
+          : name;
+      if (notice) {
+        addNotice(
+          `${label(environmentLabel, subject)}: ${notice}`,
+          actionUrl
+            ? { key: JSON.stringify([environmentId, provider.instanceId]), url: actionUrl }
+            : undefined,
+        );
+      }
     }
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
       if (source.error) {
-        notices.add(`${label(environmentLabel, source.label)}: ${source.error}`);
+        addNotice(`${label(environmentLabel, source.label)}: ${source.error}`);
       } else if (source.paused || source.pending) {
         continue;
       } else if (source.unreadProviders?.length) {
-        notices.add(
+        addNotice(
           resolve(
             msg("{source}: Quotas are unread for {providers} accounts.", {
               source: label(environmentLabel, source.label),
@@ -385,7 +417,7 @@ export function collectLimitNotices(
         (source.kind === "http" ? (source.quotaAccounts?.length ?? 0) : source.accounts.length) ===
         0
       ) {
-        notices.add(
+        addNotice(
           resolve(
             msg("{source}: No accounts reported.", {
               source: label(environmentLabel, source.label),
@@ -397,11 +429,17 @@ export function collectLimitNotices(
         const name = failedAccounts.get(account);
         if (name === undefined) continue;
         const notice = limitsNotice(account.usageLimits, resolve);
-        notices.add(`${label(environmentLabel, source.label)} · ${name}: ${notice}`);
+        const actionUrl = account.usageLimits.unavailable?.actionUrl;
+        addNotice(
+          `${label(environmentLabel, source.label)} · ${name}: ${notice}`,
+          actionUrl
+            ? { key: JSON.stringify([environmentId, source.id, account.id]), url: actionUrl }
+            : undefined,
+        );
       }
     }
   }
-  return [...notices];
+  return [...notices.values()];
 }
 
 /** @public */

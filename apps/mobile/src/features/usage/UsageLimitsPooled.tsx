@@ -21,7 +21,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import {
   collectExternalUsageLinks,
-  collectLimitNotices,
+  collectLimitNoticeRows,
   collectLocalUsageEstimates,
   cursorUsageWindowDetails,
   formatDuration,
@@ -51,7 +51,13 @@ import { ProviderIcon } from "../../components/ProviderIcon";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { environmentPresentations } from "../../state/presentation";
 import { LocalUsageEstimate } from "./LocalUsageEstimate";
-import { AccountLimits, refillLabel, ResetCredits, resetLabels } from "./UsageLimitsSection";
+import {
+  AccountLimits,
+  refillLabel,
+  ResetCredits,
+  resetLabels,
+  UsageVerificationLink,
+} from "./UsageLimitsSection";
 import { formatMessageTimestamp } from "../threads/messageTimestamp";
 
 const PACE_LABEL = {
@@ -436,7 +442,7 @@ export function UsageLimitsSection({
   const quotaSources = collectHttpQuotaSources(filtered);
   const m = useMessages();
   const locale = useLocale();
-  const notices = collectLimitNotices(filtered, m);
+  const notices = collectLimitNoticeRows(filtered, m);
   const externalLinks = collectExternalUsageLinks(filtered, m);
   const estimates = collectLocalUsageEstimates(filtered);
   const gt = useGT();
@@ -659,25 +665,31 @@ export function UsageLimitsSection({
         </View>
       ))}
       {notices.length > 0 || failedLabels.length > 0 ? (
-        <View
-          accessible
-          accessibilityRole="alert"
-          accessibilityLiveRegion="polite"
-          className="flex-row items-start gap-2 rounded-xl border border-warning-border bg-warning px-3.5 py-3"
-        >
+        <View className="flex-row items-start gap-2 rounded-xl border border-warning-border bg-warning px-3.5 py-3">
           <SymbolView
             name="exclamationmark.triangle"
             size={16}
             tintColorClassName="accent-warning-foreground"
           />
           <View className="min-w-0 flex-1 gap-0.5">
-            {notices.map((notice) => (
-              <Text key={notice} className="text-sm font-zxcz-medium text-warning-foreground">
-                {notice}
-              </Text>
+            {notices.map(({ key, message, actionUrl }) => (
+              <View key={key}>
+                <Text
+                  accessibilityRole="alert"
+                  accessibilityLiveRegion="polite"
+                  className="text-sm font-zxcz-medium text-warning-foreground"
+                >
+                  {message}
+                </Text>
+                {actionUrl ? <UsageVerificationLink url={actionUrl} /> : null}
+              </View>
             ))}
             {failedLabels.length > 0 ? (
-              <Text className="text-sm font-zxcz-medium text-warning-foreground">
+              <Text
+                accessibilityRole="alert"
+                accessibilityLiveRegion="polite"
+                className="text-sm font-zxcz-medium text-warning-foreground"
+              >
                 <T>
                   <Var>{failedLabels.join(", ")}</Var> could not refresh limits. Showing the last
                   known values.

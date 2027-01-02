@@ -46,6 +46,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { LocalUsageEstimate } from "./LocalUsageEstimate";
 import { ProviderReportedCheck } from "./ProviderReportedCheck";
+import { UsageVerificationActions } from "./UsageVerificationActions";
 import {
   LimitWindows,
   PaceIcon,
@@ -56,7 +57,7 @@ import {
 } from "./UsageLimits";
 import {
   collectExternalUsageLinks,
-  collectLimitNotices,
+  collectLimitNoticeRows,
   collectLocalUsageEstimates,
   cursorUsageWindowDetails,
   formatDuration,
@@ -786,7 +787,7 @@ export function UsageLimitsPooled({
   const filtered = filterLimitPresentations(presentations, active);
   const pools = collectLimitPools(collectLimitAccounts(filtered), now);
   const quotaSources = collectHttpQuotaSources(filtered);
-  const notices = collectLimitNotices(filtered, m);
+  const notices = collectLimitNoticeRows(filtered, m);
   const externalLinks = collectExternalUsageLinks(filtered, m);
   const estimates = collectLocalUsageEstimates(filtered);
   return (
@@ -939,14 +940,19 @@ export function UsageLimitsPooled({
   );
 }
 
-function LimitNotices({ notices }: { readonly notices: readonly string[] }) {
+function LimitNotices({
+  notices,
+}: {
+  readonly notices: ReturnType<typeof collectLimitNoticeRows>;
+}) {
   if (notices.length === 0) return null;
   return (
     <Alert variant="warning" controlAlignment="first-line">
       <AlertTriangleIcon />
-      {notices.map((notice) => (
-        <AlertTitle key={notice} className="break-words">
-          {notice}
+      {notices.map(({ key, message, actionUrl }) => (
+        <AlertTitle key={key} className="break-words">
+          {message}
+          {actionUrl ? <UsageVerificationActions url={actionUrl} /> : null}
         </AlertTitle>
       ))}
     </Alert>
