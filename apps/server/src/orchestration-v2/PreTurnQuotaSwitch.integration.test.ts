@@ -9,6 +9,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  TurnItemId,
   type ServerProvider,
   type ServerSettings as ServerSettingsContract,
 } from "@t3tools/contracts";
@@ -18,8 +19,10 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -667,6 +670,365 @@ describe("Orchestrator pre-turn quota auto-switch", () => {
           assert.include(handoffItem!.title ?? "", "proactive_near_limit_handoff");
           assert.notInclude(handoffItem!.title ?? "", "secret-primary@example.com");
           assert.notInclude(handoffItem!.title ?? "", "secret-backup@example.com");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("starts the next turn on another configured model when every account is limited", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const codexDriver = ProviderDriverKind.make("codex");
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const codex1 = ProviderInstanceId.make("codex");
+      const codex2 = ProviderInstanceId.make("codex_2");
+      const claude = ProviderInstanceId.make("claudeAgent");
+      const codexProvider = (id: string) =>
+        makeProvider({
+          id,
+          driver: codexDriver,
+          model: "gpt-6.1-terra",
+          email: `${id}@example.com`,
+          usedPercent: 100,
+        });
+      for (const enabled of [true, false]) {
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          codexProvider("codex"),
+          codexProvider("codex_2"),
+          makeProvider({
+            id: "claudeAgent",
+            driver: claudeDriver,
+            model: "claude-opus-5-5",
+            email: "claude@example.com",
+            usedPercent: 20,
+          }),
+        ]);
+        const layer = makeHarness({
+          providersRef,
+          adapters: [
+            makeAdapter(codex1, codexDriver),
+            makeAdapter(codex2, codexDriver),
+            makeAdapter(claude, claudeDriver),
+          ],
+          settings: {
+            providerInstances: {
+              [codex1]: { driver: codexDriver, enabled: true },
+              [codex2]: { driver: codexDriver, enabled: true },
+              [claude]: { driver: claudeDriver, enabled: true },
+            },
+            modelOrchestration: {
+              enabled,
+              autoAdaptEffort: true,
+              primaryOrchestrator: { instanceId: claude, model: "claude-opus-5-5" },
+              primaryOrchestratorFallbacks: [{ instanceId: codex1, model: "gpt-6.1-terra" }],
+              roleBindings: {},
+            },
+          },
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const threadId = ThreadId.make(`thread:stranded:${enabled}`);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:stranded"),
+            threadId,
+            projectId: ProjectId.make("project:stranded"),
+            title: "Stranded thread",
+            modelSelection: { instanceId: codex1, model: "gpt-6.1-terra" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("msg:stranded"),
+            messageId: MessageId.make("msg:stranded"),
+            threadId,
+            text: "Keep going",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
+          assert.deepEqual(
+            runs.map((run) => run.modelSelection.model),
+            [enabled ? "claude-opus-5-5" : "gpt-6.1-terra"],
+          );
+        }).pipe(Effect.provide(layer));
+      }
+    }),
+  );
+
+  it.effect("starts a message queued while every account is limited once quota returns", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const driver = ProviderDriverKind.make("codex");
+      const codex = ProviderInstanceId.make("codex");
+      const threadId = ThreadId.make("thread:queue-retry");
+      const providerAt = (usedPercent: number) => [
+        makeProvider({
+          id: "codex",
+          driver,
+          model: "gpt-6.2-sol",
+          email: "a@example.com",
+          usedPercent,
+        }),
+      ];
+      const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(providerAt(10));
+      const layer = makeHarness({
+        providersRef,
+        adapters: [makeAdapter(codex, driver)],
+        settings: { providerInstances: { [codex]: { driver, enabled: true } } },
+      });
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const readRuns = projections
+          .getThreadRecords(threadId, ["runs"])
+          .pipe(Effect.map(({ runs }) => runs.toSorted((a, b) => a.ordinal - b.ordinal)));
+        const send = (id: string, type: "start_immediately" | "queue_after_active") =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            messageId: MessageId.make(id),
+            threadId,
+            text: id,
+            attachments: [],
+            dispatchMode: { type },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create:queue-retry"),
+          threadId,
+          projectId: ProjectId.make("project:queue-retry"),
+          title: "Queue retry",
+          modelSelection: { instanceId: codex, model: "gpt-6.2-sol" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* send("first", "start_immediately");
+        yield* send("second", "queue_after_active");
+        yield* Ref.set(providersRef, providerAt(100));
+        const first = (yield* readRuns)[0]!;
+        const completedAt = DateTime.makeUnsafe(NOW_MS + 1_000);
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("evt:complete:first"),
+              type: "run.updated",
+              threadId,
+              runId: first.id,
+              providerInstanceId: codex,
+              occurredAt: completedAt,
+              payload: { ...first, status: "completed", startedAt: completedAt, completedAt },
+            },
+          ],
+        });
+        yield* orchestrator.resumeQueuedRuns;
+        assert.equal((yield* readRuns)[1]!.status, "queued");
+
+        yield* Ref.set(providersRef, providerAt(10));
+        const started = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter((event) => event.type === "run.updated" && event.payload.ordinal === 2),
+          Stream.runHead,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* TestClock.adjust("15 minutes");
+        yield* Fiber.join(started);
+        assert.notEqual((yield* readRuns)[1]!.status, "queued");
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect.each(["continued", "queued"] as const)(
+    "moves %s review work down the review list within one limited account",
+    (kind) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const driver = ProviderDriverKind.make("antigravity");
+        const agy = ProviderInstanceId.make("antigravity");
+        const threadId = ThreadId.make("thread:review-bucket");
+        const opus = { instanceId: agy, model: "claude-opus-5-5" };
+        const neon = { instanceId: agy, model: "gemini-4-neon" };
+        const agyAt = (opusUsedPercent: number): ReadonlyArray<ServerProvider> => {
+          const base = makeProvider({
+            id: "antigravity",
+            driver,
+            model: opus.model,
+            email: "agy@example.com",
+            usedPercent: opusUsedPercent,
+          });
+          return [
+            {
+              ...base,
+              models: [opus.model, neon.model, "gemini-helium"].map((slug) => ({
+                slug,
+                name: slug,
+                isCustom: false,
+                capabilities: null,
+              })),
+              usageLimits: {
+                checkedAt: NOW_ISO,
+                windows: [
+                  ...base.usageLimits!.windows,
+                  {
+                    id: "gemini-5h",
+                    kind: "session",
+                    label: "Gemini",
+                    usedPercent: 10,
+                    resetsAt: RESET_ISO,
+                  },
+                ],
+              },
+            },
+          ];
+        };
+        const providersRef = yield* Ref.make(agyAt(10));
+        const layer = makeHarness({
+          providersRef,
+          adapters: [makeAdapter(agy, driver)],
+          settings: {
+            providerInstances: { [agy]: { driver, enabled: true } },
+            modelOrchestration: {
+              enabled: true,
+              autoAdaptEffort: true,
+              primaryOrchestrator: { instanceId: agy, model: "gemini-helium" },
+              primaryOrchestratorFallbacks: [opus],
+              roleBindings: { review: { primary: opus, fallbacks: [neon] } },
+            },
+          },
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const readRuns = projections
+            .getThreadRecords(threadId, ["runs"])
+            .pipe(Effect.map(({ runs }) => runs.toSorted((a, b) => a.ordinal - b.ordinal)));
+          const message = (id: string) => ({
+            type: "message.dispatch" as const,
+            commandId: CommandId.make(id),
+            messageId: MessageId.make(id),
+            threadId,
+            text: id,
+            attachments: [],
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:review-bucket"),
+            threadId,
+            projectId: ProjectId.make("project:review-bucket"),
+            title: "Review",
+            modelSelection: opus,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            ...message("review"),
+            taskRole: "review",
+            dispatchMode: { type: "start_immediately" },
+          });
+          if (kind === "queued") {
+            yield* orchestrator.dispatch({
+              ...message("next"),
+              taskRole: "review",
+              dispatchMode: { type: "queue_after_active" },
+            });
+          }
+          const first = (yield* readRuns)[0]!;
+          yield* Ref.set(providersRef, agyAt(100));
+          const endedAt = DateTime.makeUnsafe(NOW_MS + 1_000);
+          const secondRun = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter((event) => event.type === "run.updated" && event.payload.ordinal === 2),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          const event = {
+            threadId,
+            runId: first.id,
+            providerInstanceId: agy,
+            occurredAt: endedAt,
+          };
+          yield* eventSink.write({
+            events: [
+              ...(kind === "queued"
+                ? [
+                    {
+                      ...event,
+                      id: EventId.make("evt:limit:review"),
+                      type: "turn-item.updated" as const,
+                      nodeId: first.rootNodeId!,
+                      payload: {
+                        id: TurnItemId.make("item:limit:review"),
+                        type: "error" as const,
+                        threadId,
+                        runId: first.id,
+                        nodeId: first.rootNodeId,
+                        providerThreadId: null,
+                        providerTurnId: null,
+                        nativeItemRef: null,
+                        parentItemId: null,
+                        ordinal: 50,
+                        status: "failed" as const,
+                        title: "Limit reached",
+                        failure: {
+                          class: "usage_limit" as const,
+                          message: "Limit reached",
+                          code: "usage_limit",
+                          retryable: null,
+                          resetAt: RESET_ISO,
+                        },
+                        startedAt: endedAt,
+                        completedAt: endedAt,
+                        updatedAt: endedAt,
+                      },
+                    },
+                  ]
+                : []),
+              {
+                ...event,
+                id: EventId.make("evt:end:review"),
+                type: "run.updated",
+                payload: {
+                  ...first,
+                  status: kind === "queued" ? "failed" : "interrupted",
+                  startedAt: endedAt,
+                  completedAt: endedAt,
+                },
+              },
+            ],
+          });
+          if (kind === "queued") {
+            yield* Fiber.join(secondRun);
+          } else {
+            // The continuation names no role, so it must inherit the review's own list.
+            yield* orchestrator.dispatch({
+              ...message("continue"),
+              manualContinuationOfRunId: first.id,
+              dispatchMode: { type: "start_immediately" },
+            });
+          }
+          const second = (yield* readRuns)[1]!;
+          assert.equal(second.taskRole, "review");
+          assert.notEqual(second.queueHeld, true);
+          assert.equal(second.modelSelection.model, neon.model);
         }).pipe(Effect.provide(layer));
       }),
   );

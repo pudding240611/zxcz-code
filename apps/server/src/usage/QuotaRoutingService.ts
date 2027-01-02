@@ -68,6 +68,8 @@ const SESSION_NEAR_LIMIT_PERCENT = 90;
 const SESSION_SOFT_THRESHOLD_PERCENT = 90;
 const SESSION_PLENTIFUL_MAX_USED_PERCENT = 80;
 const DEFAULT_MAX_CONCURRENT_TURNS_PER_NATIVE_ACCOUNT = 2;
+/** Cap for work with no idle route left: one turn over the usual limit, instead of a wait for a reset. */
+export const STRANDED_TURN_CONCURRENCY = DEFAULT_MAX_CONCURRENT_TURNS_PER_NATIVE_ACCOUNT + 1;
 const CIRCUIT_FAILURE_THRESHOLD = 3;
 const CIRCUIT_FAILURE_WINDOW_MS = 2 * MINUTE_MS;
 export const CIRCUIT_OPEN_DURATION_MS = 60_000;
@@ -75,7 +77,8 @@ const CIRCUIT_HALF_OPEN_PROBE_LEASE_MS = 20_000;
 const PENDING_TURN_RESERVATION_TTL_MS = 20_000;
 const CIRCUIT_HEALTH_SCOPE = "__circuit__";
 const LAZY_REFRESH_COOLDOWN_MS = 30_000;
-const LAZY_REFRESH_TIMEOUT_MS = 2_500;
+/** `agy usage` takes up to 5 s. A shorter wait picks an account from the stale reading. */
+const LAZY_REFRESH_TIMEOUT_MS = 6_000;
 const MAX_LAZY_REFRESH_CANDIDATES = 3;
 const LONG_WINDOW_AHEAD_MARGIN_PERCENT = 15;
 const TIER2_ACTIVE_URGENCY_THRESHOLD = 1.05;
@@ -217,6 +220,7 @@ interface SelectForModelInput {
   readonly excludeSameAccountAsInstanceId?: ProviderInstanceId | undefined;
   readonly reserveProbe?: boolean | undefined;
   readonly reserveConcurrency?: boolean | undefined;
+  readonly maxConcurrentTurnsPerAccount?: number | undefined;
   readonly maxAgeMs?: number | undefined;
   readonly providers?: ReadonlyArray<ServerProvider> | undefined;
   readonly sources?: ReadonlyArray<UsageLimitSourceSnapshot> | undefined;
@@ -337,6 +341,25 @@ export function resolveOrchestrationModelChain(
     deduped.push(entry);
   }
   return deduped;
+}
+
+/**
+ * Configured models to use while every account for `model` is limited, in preference order.
+ * Entries ranked above `model` count too, so work already on a fallback can move back up.
+ */
+export function resolveFallbackModelChain(
+  orchestration: Pick<
+    ServerSettings["modelOrchestration"],
+    "enabled" | "primaryOrchestrator" | "primaryOrchestratorFallbacks" | "roleBindings"
+  >,
+  role: ModelOrchestrationTaskRole | "primary",
+  model: string,
+): ReadonlyArray<ModelSelection> {
+  if (!orchestration.enabled) return [];
+  const chain = resolveOrchestrationModelChain(orchestration, role);
+  // A model outside the list was picked on purpose, for example to review with another family.
+  if (!chain.some((entry) => entry.model === model)) return [];
+  return chain.filter((entry) => entry.model !== model);
 }
 
 export function resolveDefaultLaunchModelChain(input: {
@@ -1695,6 +1718,14 @@ function activeCooldownFor(
   return latest;
 }
 
+/** False when a cheap model would use quota that the account's stronger models may share. */
+function sparesStrongerModels(provider: ServerProvider, modelSlug: string): boolean {
+  const costTierOf = (model: ServerProvider["models"][number]) => model.capabilities?.costTier;
+  const requested = provider.models.find((model) => model.slug === modelSlug);
+  if (requested === undefined || costTierOf(requested) !== "low") return true;
+  return provider.models.every((model) => (costTierOf(model) ?? "low") === "low");
+}
+
 export function rankQuotaCandidates(input: {
   readonly model: string;
   readonly providers: ReadonlyArray<ServerProvider>;
@@ -1745,6 +1776,7 @@ export function rankQuotaCandidates(input: {
       readonly configIndex: number;
       readonly sameDriver: boolean;
       readonly isPreferred: boolean;
+      readonly sparesStrongerModels: boolean;
       readonly effectiveScore: number;
       readonly effectiveUrgency: number;
       readonly scopeLastSeq: number;
@@ -1912,6 +1944,7 @@ export function rankQuotaCandidates(input: {
       isPreferred:
         input.preferredInstanceId !== undefined &&
         provider.instanceId === input.preferredInstanceId,
+      sparesStrongerModels: sparesStrongerModels(provider, resolvedModel.slug),
       effectiveScore,
       effectiveUrgency,
       scopeLastSeq,
@@ -1954,6 +1987,7 @@ export function rankQuotaCandidates(input: {
       }
       return (
         a.pressure - b.pressure ||
+        Number(b.sparesStrongerModels) - Number(a.sparesStrongerModels) ||
         b.effectiveScore - a.effectiveScore ||
         a.scopeLastSeq - b.scopeLastSeq ||
         a.globalLastSeq - b.globalLastSeq ||
@@ -1967,6 +2001,7 @@ export function rankQuotaCandidates(input: {
         configIndex: _i,
         sameDriver: _s,
         isPreferred: _p,
+        sparesStrongerModels: _sm,
         effectiveScore: _e,
         effectiveUrgency: _eu,
         scopeLastSeq: _sl,
@@ -2071,6 +2106,34 @@ export type PreTurnSwitchDecision =
       readonly targetRemainingPercent: number;
     };
 
+/** `accountKeys` plus every key that is, or may be, the same account as `instanceId`. */
+function withSameAccountKeys(
+  ctx: {
+    readonly providers: ReadonlyArray<ServerProvider>;
+    readonly sources: ReadonlyArray<UsageLimitSourceSnapshot>;
+  },
+  instanceId: ProviderInstanceId,
+  accountKeys?: ReadonlySet<string>,
+): ReadonlySet<string> | undefined {
+  const provider = ctx.providers.find((candidate) => candidate.instanceId === instanceId);
+  if (provider === undefined) return accountKeys;
+  const identity = resolveProviderAccountIdentity(provider, ctx.sources);
+  if (identity.kind !== "single") return accountKeys;
+  const merged = new Set(accountKeys);
+  merged.add(identity.key);
+  for (const candidate of ctx.providers) {
+    const candidateIdentity = resolveProviderAccountIdentity(candidate, ctx.sources);
+    if (
+      candidateIdentity.kind === "single" &&
+      (areProviderAccountIdentitiesSame(identity, candidateIdentity) ||
+        candidateIdentity.confidence === "unconfirmed")
+    ) {
+      merged.add(candidateIdentity.key);
+    }
+  }
+  return merged;
+}
+
 export interface AssessPreTurnSwitchInput {
   readonly instanceId: ProviderInstanceId;
   readonly model: string;
@@ -2090,6 +2153,18 @@ export interface AssessPreTurnSwitchInput {
   readonly orchestrationCapableInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
 }
 
+interface NextRouteInput {
+  /** The limited account for `model`, when its own reset is tracked elsewhere. */
+  readonly excludeInstanceId?: ProviderInstanceId | undefined;
+  readonly model: string;
+  readonly fallbackModels: ReadonlyArray<string>;
+  readonly projectId: ProjectId | null;
+  readonly runtimeMode?: RuntimeMode | undefined;
+  readonly remoteWorkspace?: boolean | undefined;
+  readonly disallowedDrivers?: ReadonlyArray<ProviderDriverKind> | undefined;
+  readonly allowBalanceRelay: boolean;
+}
+
 export class QuotaRoutingService extends Context.Service<
   QuotaRoutingService,
   {
@@ -2103,6 +2178,8 @@ export class QuotaRoutingService extends Context.Service<
     readonly assessPreTurnSwitch: (
       input: AssessPreTurnSwitchInput,
     ) => Effect.Effect<PreTurnSwitchDecision>;
+    /** When an account for `model`, or for one of `fallbackModels`, next has quota. */
+    readonly nextRouteAtMs: (input: NextRouteInput) => Effect.Effect<number | null>;
     readonly hasSameModelMultiAccountPool: (input: {
       readonly model: string;
       readonly projectId: ProjectId | null;
@@ -2789,30 +2866,10 @@ const make = Effect.gen(function* () {
       }
     }
     const evidence = yield* observeProviders(ctx.providers, ctx.sources, ctx.observedAtMs);
-    let effectiveExcludeAccountKeys = input.excludeAccountKeys;
-    if (input.excludeSameAccountAsInstanceId !== undefined) {
-      const excludedProvider = ctx.providers.find(
-        (candidate) => candidate.instanceId === input.excludeSameAccountAsInstanceId,
-      );
-      if (excludedProvider !== undefined) {
-        const excludedIdentity = resolveProviderAccountIdentity(excludedProvider, ctx.sources);
-        if (excludedIdentity.kind === "single") {
-          const merged = new Set(effectiveExcludeAccountKeys);
-          merged.add(excludedIdentity.key);
-          for (const candidate of ctx.providers) {
-            const candidateIdentity = resolveProviderAccountIdentity(candidate, ctx.sources);
-            if (
-              candidateIdentity.kind === "single" &&
-              (areProviderAccountIdentitiesSame(excludedIdentity, candidateIdentity) ||
-                candidateIdentity.confidence === "unconfirmed")
-            ) {
-              merged.add(candidateIdentity.key);
-            }
-          }
-          effectiveExcludeAccountKeys = merged;
-        }
-      }
-    }
+    const effectiveExcludeAccountKeys =
+      input.excludeSameAccountAsInstanceId === undefined
+        ? input.excludeAccountKeys
+        : withSameAccountKeys(ctx, input.excludeSameAccountAsInstanceId, input.excludeAccountKeys);
     const result = yield* selectionLock.withPermits(1)(
       Effect.gen(function* () {
         const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
@@ -3483,6 +3540,57 @@ const make = Effect.gen(function* () {
       currentRemainingPercent,
       targetRemainingPercent: targetCandidate?.headroomPct ?? 100,
     };
+  });
+
+  const nextRouteAtMs: QuotaRoutingService["Service"]["nextRouteAtMs"] = Effect.fn(
+    "QuotaRoutingService.nextRouteAtMs",
+  )(function* (input) {
+    const ctx = yield* loadContext({});
+    const evidence = yield* observeProviders(ctx.providers, ctx.sources, ctx.observedAtMs);
+    const cooldowns = yield* Ref.get(cooldownsRef);
+    const circuits = yield* Ref.get(circuitsRef);
+    const activeTurns = yield* snapshotActiveTurnCounts(ctx.providers, ctx.sources, ctx.nowMs);
+    const excluded =
+      input.excludeInstanceId === undefined
+        ? {}
+        : {
+            excludeInstanceIds: new Set([input.excludeInstanceId]),
+            excludeAccountKeys: withSameAccountKeys(ctx, input.excludeInstanceId),
+          };
+    const changes = [
+      ...ctx.providers.flatMap((provider) =>
+        (provider.usageLimits?.windows ?? []).map(({ resetsAt }) => Date.parse(resetsAt ?? "")),
+      ),
+      ...[...cooldowns.values(), ...circuits.values()].map((entry) => entry.cooldownUntilMs),
+    ].filter((atMs) => atMs > ctx.nowMs);
+    // Availability only changes at these instants, so rank at each one in turn.
+    for (const atMs of [ctx.nowMs, ...new Set(changes.toSorted((a, b) => a - b))]) {
+      for (const model of [input.model, ...input.fallbackModels]) {
+        const ranked = rankQuotaCandidates({
+          ...ctx,
+          model,
+          allProviders: ctx.providers,
+          observedWorkspaces: evidence.byInstance,
+          cooldowns,
+          circuits,
+          nowMs: atMs,
+          // A reading taken now still says when its own windows reset.
+          maxAgeMs: Number.MAX_SAFE_INTEGER,
+          // Turns running now say nothing about a later reset.
+          ...(atMs === ctx.nowMs
+            ? { ...activeTurns, maxConcurrentTurnsPerAccount: STRANDED_TURN_CONCURRENCY }
+            : { maxConcurrentTurnsPerAccount: 0 }),
+          projectId: input.projectId,
+          runtimeMode: input.runtimeMode,
+          remoteWorkspace: input.remoteWorkspace,
+          disallowedDrivers: input.disallowedDrivers,
+          allowBalanceRelay: input.allowBalanceRelay,
+          ...(model === input.model ? excluded : {}),
+        });
+        if (ranked.length > 0) return atMs;
+      }
+    }
+    return null;
   });
 
   const hasSameModelMultiAccountPool: QuotaRoutingService["Service"]["hasSameModelMultiAccountPool"] =
@@ -4968,6 +5076,7 @@ const make = Effect.gen(function* () {
     selectForChain,
     isInstanceHealthyForModel,
     assessPreTurnSwitch,
+    nextRouteAtMs,
     hasSameModelMultiAccountPool,
     recordFailure,
     recordTransientFailure,

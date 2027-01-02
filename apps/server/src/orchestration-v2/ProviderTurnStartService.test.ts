@@ -4443,6 +4443,57 @@ effectIt.effect.each(["newer input", "workflow owner"] as const)(
     }),
 );
 
+effectIt.effect("a quota wake starts on the account it moved the thread to", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({ text: "Continue" });
+    const current = harness.projection();
+    const next = current.runs[0]!;
+    const sourceId = RunId.make("quota-source");
+    const requestId = CommandId.make("quota-schedule");
+    const wakeAt = DateTime.formatIso(yield* DateTime.now);
+    const limitedInstance = ProviderInstanceId.make("limited-account");
+    harness.quotaRecoveryHasNewerInput.mockReturnValue(Effect.succeed(false));
+    harness.setProjection({
+      ...current,
+      thread: {
+        ...current.thread,
+        providerInstanceId: next.providerInstanceId,
+        modelSelection: next.modelSelection,
+        archivedAt: null,
+        deletedAt: null,
+        settledOverride: null,
+        snoozedUntil: null,
+        limitRecovery: {
+          runId: sourceId,
+          resetAt: wakeAt,
+          autoResume: true,
+          requestId,
+          source: "explicit",
+        },
+      },
+      runs: [
+        {
+          ...next,
+          id: sourceId,
+          ordinal: 1,
+          status: "failed",
+          providerInstanceId: limitedInstance,
+          modelSelection: { instanceId: limitedInstance, model: "limited-model" },
+        },
+        {
+          ...next,
+          ordinal: 2,
+          usageLimitContinuationOfRunId: sourceId,
+          quotaRecoveryRequestId: requestId,
+        },
+      ],
+    });
+    // The harness refuses every native session, so reaching it proves the run was admitted.
+    yield* Effect.flip(harness.start);
+    expect(harness.open).toHaveBeenCalled();
+  }),
+);
+
 effectIt.effect.each([
   { mode: "normal", text: "Find the jar", expected: true },
   { mode: "slash", text: "/custom", expected: false },

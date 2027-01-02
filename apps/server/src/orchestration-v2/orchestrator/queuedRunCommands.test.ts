@@ -1,6 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import type {
   CommandId,
@@ -90,7 +89,6 @@ const makeHandlers = (options: {
       prepareRootRunScope: () =>
         Effect.die("checkpointService.prepareRootRunScope must not run in early-return test"),
     },
-    quotaRoutingOption: Option.none(),
     loadProjectionForCommand: (_command, fields) =>
       Effect.succeed(pickProjectionRecords(projection, fields)),
     emit: (events) => makeTestEmit(events),
@@ -106,7 +104,6 @@ const makeHandlers = (options: {
       Effect.sync(() => {
         options.onDisposeCohort?.();
       }),
-    resolvePreTurnQuotaSwitch: () => Effect.succeed({ status: "stay" as const }),
   });
 };
 

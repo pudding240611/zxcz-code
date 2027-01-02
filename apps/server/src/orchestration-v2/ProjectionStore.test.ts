@@ -9566,6 +9566,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       yield* sql`DELETE FROM cross_project_memory_private_threads WHERE thread_id = ${threadId}`;
       assert.strictEqual(yield* store.getLimitRecoveryWakeAt(now), DateTime.toEpochMillis(reset));
       assert.isNull(yield* store.getLimitRecoveryWakeAt(reset));
+      const isScheduledCandidate = (includeScheduled: boolean) =>
+        store
+          .getLimitRecoveryCandidates({ ...autoArm, includeScheduled })
+          .pipe(Effect.map((rows) => rows.some((row) => row.id === threadId)));
+      assert.isFalse(yield* isScheduledCandidate(true));
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.limitRecovery.source', 'inherited')
+        WHERE thread_id = ${threadId}`;
+      assert.isTrue(yield* isScheduledCandidate(true));
+      assert.isFalse(yield* isScheduledCandidate(false));
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_remove(payload_json, '$.limitRecovery.source')
+        WHERE thread_id = ${threadId}`;
       const due = (yield* store.getLimitRecoveryCandidates({
         ...recoveryOptions,
         now: reset,

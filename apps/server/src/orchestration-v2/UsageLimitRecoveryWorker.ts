@@ -1,14 +1,21 @@
-import { CommandId, MessageId, type OrchestrationV2Command } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  type OrchestrationV2Command,
+  type ServerSettings as ServerSettingsContract,
+} from "@t3tools/contracts";
 import { buildQuotaContinuationPrompt } from "@t3tools/provider-core/server/handoffBudget";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -21,7 +28,13 @@ import {
   QUOTA_OFFLINE_GRACE_MS,
   QUOTA_MAX_ATTEMPTS,
 } from "./usageLimitRecovery.ts";
+import { makeWorkspaceRoutingContext } from "./workspaceRoutingContext.ts";
 import { routineSpan } from "@t3tools/shared/observability";
+
+/** Failover switches at once when it can. Wait for it before treating a free route as missed. */
+const HOT_FAILOVER_GRACE_MS = 30_000;
+/** How often to look for quota that returned before a schedule expected it. */
+const SCHEDULED_RECHECK_MS = 5 * 60_000;
 
 export function limitRecoveryCommand(
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
@@ -29,6 +42,8 @@ export function limitRecoveryCommand(
   nowMs: number,
   snooze = false,
   continuationText?: string,
+  /** When another route has quota: null for never, undefined when nothing looked. */
+  alternativeAtMs?: number | null,
 ): OrchestrationV2Command | null {
   if (
     thread.status !== "failed" ||
@@ -59,15 +74,25 @@ export function limitRecoveryCommand(
   if (recovery?.runId === thread.latestRunId && recovery.cancelled) return null;
   const matches =
     recovery?.runId === thread.latestRunId && recovery.resetAt === thread.usageLimitResetAt;
+  const alternativeWakeMs = quotaWakeMs(
+    thread.id,
+    thread.latestRunId,
+    Math.min(
+      resetMs,
+      alternativeAtMs == null ? resetMs : Math.max(alternativeAtMs, nowMs + HOT_FAILOVER_GRACE_MS),
+    ),
+    lineage.attemptCount + 1,
+  );
   if (!matches || (recovery.source === "inherited" && !recovery.autoResume && autoResume)) {
-    const wakeMs = quotaWakeMs(thread.id, thread.latestRunId, resetMs, lineage.attemptCount + 1);
+    const wakeMs = alternativeWakeMs;
     const automatic =
       autoResume &&
       lineage.attemptCount < QUOTA_MAX_ATTEMPTS &&
       wakeMs <= Date.parse(lineage.firstFailedAt) + QUOTA_MAX_HORIZON_MS &&
       nowMs <= Date.parse(lineage.firstFailedAt) + QUOTA_MAX_HORIZON_MS &&
       nowMs - wakeMs <= QUOTA_OFFLINE_GRACE_MS;
-    const shouldSnooze = snooze && resetMs > nowMs;
+    // A snooze lasts until the thread's own reset and would hold back an earlier wake.
+    const shouldSnooze = snooze && resetMs > nowMs && !(automatic && wakeMs < resetMs);
     if (!automatic && (!shouldSnooze || matches)) return null;
     return {
       type: "thread.metadata.update",
@@ -83,10 +108,32 @@ export function limitRecoveryCommand(
       },
     };
   }
+  const due = quotaScheduleDue(recovery, autoResume, lineage, nowMs);
+  // Before the thread's own reset, a wake is only as good as the route it was armed for.
   if (
-    !quotaScheduleDue(recovery, autoResume, lineage, nowMs) ||
-    (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
-  )
+    alternativeAtMs !== undefined &&
+    nowMs < resetMs &&
+    recovery.source === "inherited" &&
+    recovery.autoResume &&
+    (due
+      ? alternativeAtMs === null || alternativeAtMs > nowMs
+      : alternativeWakeMs < Date.parse(recovery.wakeAt ?? recovery.resetAt))
+  ) {
+    return {
+      type: "thread.metadata.update",
+      commandId: CommandId.make(`limit-rearm:${identity}:${alternativeWakeMs}`),
+      threadId: thread.id,
+      limitRecovery: {
+        runId: thread.latestRunId,
+        resetAt: thread.usageLimitResetAt,
+        wakeAt: DateTime.formatIso(DateTime.makeUnsafe(alternativeWakeMs)),
+        source: "inherited",
+        autoResume: true,
+        snooze: false,
+      },
+    };
+  }
+  if (!due || (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs))
     return null;
   const deliveryIdentity = `${identity}:${recovery.requestId ?? "legacy"}`;
   return {
@@ -117,6 +164,8 @@ const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>
   (event.type === "turn-item.updated" && event.payload.type === "error");
 
 const makeSweep = Effect.gen(function* () {
+  const quotaRoutingOption = yield* Effect.serviceOption(QuotaRoutingService.QuotaRoutingService);
+  const resolveWorkspaceRoutingContext = yield* makeWorkspaceRoutingContext;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -128,12 +177,45 @@ const makeSweep = Effect.gen(function* () {
     ),
   );
   yield* forkParked(Stream.runForEach(settings.streamChanges, () => due.invalidate));
+  const alternativeRouteAtMs = Effect.fn("UsageLimitRecoveryWorker.alternativeRouteAtMs")(
+    function* (
+      candidate: ProjectionStore.ProjectionLimitRecoveryCandidate,
+      modelOrchestration: ServerSettingsContract["modelOrchestration"],
+    ) {
+      if (Option.isNone(quotaRoutingOption)) return undefined;
+      const { thread, runs } = yield* projections.getThreadRecords(candidate.id, ["runs"]);
+      const { model, instanceId } = thread.modelSelection;
+      const role = runs.find((run) => run.id === candidate.latestRunId)?.taskRole ?? "primary";
+      const atMs = yield* quotaRoutingOption.value.nextRouteAtMs({
+        excludeInstanceId: instanceId,
+        model,
+        fallbackModels: QuotaRoutingService.resolveFallbackModelChain(
+          modelOrchestration,
+          role,
+          model,
+        ).map((entry) => entry.model),
+        projectId: thread.projectId,
+        runtimeMode: thread.runtimeMode,
+        allowBalanceRelay: modelOrchestration.enabled,
+        ...(yield* resolveWorkspaceRoutingContext(thread.id, thread)),
+      });
+      return atMs;
+    },
+    Effect.catchCause((cause) =>
+      Effect.logWarning("orchestration-v2.limit-recovery.alternative-route-failed", { cause }).pipe(
+        Effect.as(undefined),
+      ),
+    ),
+  );
+  let scheduledCheckedAtMs = Number.NEGATIVE_INFINITY;
   return Effect.fn("UsageLimitRecoveryWorker.sweep", { attributes: routineSpan })(function* () {
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
     if (yield* due.isIdle(nowMs)) return;
     const readVersion = yield* due.version;
     const preferences = yield* settings.getSettings;
+    const includeScheduled = nowMs - scheduledCheckedAtMs >= SCHEDULED_RECHECK_MS;
+    if (includeScheduled) scheduledCheckedAtMs = nowMs;
     const candidates = yield* projections.getLimitRecoveryCandidates({
       now,
       autoResume:
@@ -142,20 +224,30 @@ const makeSweep = Effect.gen(function* () {
           (entry) => entry.autoResumeLimitedThreads === "enabled",
         ),
       snooze: preferences.snoozeLimitedThreads,
+      includeScheduled,
     });
     let acted = false;
     for (const thread of candidates) {
-      const command = limitRecoveryCommand(
-        thread,
+      const autoResume =
         thread.projectId === undefined
           ? preferences.autoResumeLimitedThreads
           : resolveProjectAutoResumeLimitedThreads(
               preferences,
               thread.projectId,
               settings.managedPolicy,
-            ),
+            );
+      const command = limitRecoveryCommand(
+        thread,
+        autoResume,
         nowMs,
         preferences.snoozeLimitedThreads,
+        undefined,
+        autoResume &&
+          Date.parse(thread.usageLimitResetAt ?? "") > nowMs &&
+          (thread.limitRecovery?.runId !== thread.latestRunId ||
+            thread.limitRecovery.source === "inherited")
+          ? yield* alternativeRouteAtMs(thread, preferences.modelOrchestration)
+          : undefined,
       );
       if (command === null) continue;
       acted = true;

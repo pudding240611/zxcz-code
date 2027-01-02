@@ -60,10 +60,12 @@ export function quotaThreadBlocked(
   delivery?: OrchestrationV2Run,
 ) {
   const { thread } = projection;
+  // A delivery may have moved the thread to another account or model with quota.
+  const expected = delivery ?? source;
   return (
     quotaThreadClosed(thread) ||
-    thread.providerInstanceId !== source.providerInstanceId ||
-    !modelSelectionsEqual(thread.modelSelection, source.modelSelection) ||
+    thread.providerInstanceId !== expected.providerInstanceId ||
+    !modelSelectionsEqual(thread.modelSelection, expected.modelSelection) ||
     source.workflowOwner !== undefined ||
     (thread.workflowRun !== undefined &&
       source.workflowOwner === undefined &&

@@ -676,6 +676,234 @@ describe("QuotaFailoverWorker reactive flow", () => {
       }),
   );
 
+  const runCodexFailover = (input: {
+    readonly failedModel: string;
+    readonly usedPercent: Readonly<Record<string, number>>;
+    readonly fallbacks: ReadonlyArray<string>;
+    readonly orchestrationEnabled?: boolean;
+    readonly busyTurns?: number;
+    readonly failedModelListed?: boolean;
+    readonly rejectDispatch?: boolean;
+  }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(now));
+      const events = yield* Queue.unbounded<unknown>();
+      const dispatched =
+        yield* Queue.unbounded<Parameters<Orchestrator.OrchestratorV2["Service"]["dispatch"]>[0]>();
+      const codexDriver = ProviderDriverKind.make("codex");
+      const resetsAt = DateTime.formatIso(DateTime.add(now, { hours: 5 }));
+      const instanceFor = (model: string) =>
+        ProviderInstanceId.make(`codex_${model.replace(/[^a-z0-9]/g, "_")}`);
+      const provider = (instanceId: ProviderInstanceId, model: string): ServerProvider => ({
+        instanceId,
+        driver: codexDriver,
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated", email: `${instanceId}@example.com` },
+        checkedAt: DateTime.formatIso(now),
+        models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: DateTime.formatIso(now),
+          windows: [
+            {
+              id: "primary",
+              kind: "session",
+              label: "5h",
+              usedPercent: input.usedPercent[model] ?? 100,
+              resetsAt,
+            },
+          ],
+        },
+      });
+      const failedInstance = ProviderInstanceId.make("codex");
+      const providers = [
+        {
+          ...provider(failedInstance, input.failedModel),
+          usageLimits: {
+            checkedAt: DateTime.formatIso(now),
+            windows: [
+              { id: "primary", kind: "session" as const, label: "5h", usedPercent: 100, resetsAt },
+            ],
+          },
+        },
+        ...input.fallbacks.map((model) => provider(instanceFor(model), model)),
+      ];
+      const [top, ...rest] = input.fallbacks;
+      const failedRun = makeRun({
+        providerInstanceId: failedInstance,
+        modelSelection: { instanceId: failedInstance, model: input.failedModel },
+      });
+      const baseDeps = Layer.mergeAll(
+        Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed(providers) }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed(providers.map(({ instanceId }) => instanceId)),
+        }),
+        ServerSettings.layerTest({
+          modelOrchestration: {
+            enabled: input.orchestrationEnabled ?? true,
+            autoAdaptEffort: true,
+            primaryOrchestrator: { instanceId: instanceFor(top!), model: top! },
+            // The failed model ranks last, so every other entry sits above it.
+            primaryOrchestratorFallbacks: [
+              ...rest.map((model) => ({ instanceId: instanceFor(model), model })),
+              ...(input.failedModelListed === false
+                ? []
+                : [{ instanceId: failedInstance, model: input.failedModel }]),
+            ],
+            roleBindings: {},
+          },
+          providerInstances: Object.fromEntries(
+            providers.map(({ instanceId }) => [instanceId, { driver: codexDriver, enabled: true }]),
+          ),
+        }),
+      );
+      const layer = QuotaFailoverWorker.layer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+              dispatch: (command) =>
+                Queue.offer(dispatched, command).pipe(
+                  Effect.andThen(
+                    input.rejectDispatch === true
+                      ? Effect.fail(
+                          new Orchestrator.OrchestratorDispatchError({
+                            commandId: command.commandId,
+                            commandType: command.type,
+                            cause: "rejected",
+                          }),
+                        )
+                      : Effect.succeed({} as never),
+                  ),
+                ),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThreadRecords: () =>
+                Effect.succeed({
+                  thread: makeThread({
+                    providerInstanceId: failedInstance,
+                    modelSelection: failedRun.modelSelection,
+                  }),
+                  runs: [failedRun],
+                  runtimeRequests: [],
+                  providerThreads: [],
+                  turnItems: [
+                    {
+                      type: "error",
+                      status: "failed",
+                      runId: rootRunId,
+                      nodeId: failedRun.rootNodeId,
+                      ordinal: 1,
+                      updatedAt: now,
+                      id: "item:err-codex",
+                      failure: usageLimitFailure,
+                    },
+                  ],
+                } as never),
+            }),
+            QuotaRoutingService.layer.pipe(Layer.provide(baseDeps)),
+            baseDeps,
+          ),
+        ),
+      );
+      return yield* Effect.gen(function* () {
+        const quotaRouting = yield* QuotaRoutingService.QuotaRoutingService;
+        for (let turn = 0; turn < (input.busyTurns ?? 0); turn += 1) {
+          yield* quotaRouting.registerActiveTurn({
+            instanceId: instanceFor(top!),
+            runId: RunId.make(`busy:${turn}`),
+          });
+        }
+        yield* Queue.offer(events, { type: "run.updated", threadId, payload: failedRun });
+        yield* TestClock.adjust("10 seconds");
+        if (input.rejectDispatch === true) {
+          const freeSlot = yield* quotaRouting.selectForModel({
+            model: top!,
+            projectId,
+            maxConcurrentTurnsPerAccount: 1,
+          });
+          assert.isTrue(Option.isSome(freeSlot));
+        }
+        return (yield* Queue.clear(dispatched)).flatMap((command) =>
+          command.type === "message.dispatch" ? [command.modelSelection?.model] : [],
+        );
+      }).pipe(Effect.provide(layer));
+    });
+
+  it.effect(
+    "moves up to a better model that has quota instead of waiting for the limited one",
+    () =>
+      Effect.gen(function* () {
+        assert.deepEqual(
+          yield* runCodexFailover({
+            failedModel: "gpt-6.1-terra",
+            fallbacks: ["gpt-6.2-sol"],
+            usedPercent: { "gpt-6.2-sol": 20 },
+          }),
+          ["gpt-6.2-sol"],
+        );
+      }),
+  );
+
+  it.effect("keeps the chosen model while model orchestration is off", () =>
+    Effect.gen(function* () {
+      assert.deepEqual(
+        yield* runCodexFailover({
+          failedModel: "gpt-6.1-terra",
+          fallbacks: ["gpt-6.2-sol"],
+          usedPercent: { "gpt-6.2-sol": 20 },
+          orchestrationEnabled: false,
+        }),
+        [],
+      );
+    }),
+  );
+
+  it.effect("adds one turn to a busy account with quota when no idle route is left", () =>
+    Effect.gen(function* () {
+      const input = {
+        failedModel: "gpt-6.1-terra",
+        fallbacks: ["gpt-6.2-sol"],
+        usedPercent: { "gpt-6.2-sol": 20 },
+      };
+      assert.deepEqual(yield* runCodexFailover({ ...input, busyTurns: 2 }), ["gpt-6.2-sol"]);
+      assert.deepEqual(yield* runCodexFailover({ ...input, busyTurns: 3 }), []);
+    }),
+  );
+
+  it.effect("keeps a model that is not in the fallback list", () =>
+    Effect.gen(function* () {
+      assert.deepEqual(
+        yield* runCodexFailover({
+          failedModel: "gpt-6.1-terra",
+          fallbacks: ["gpt-6.2-sol"],
+          usedPercent: { "gpt-6.2-sol": 20 },
+          failedModelListed: false,
+        }),
+        [],
+      );
+    }),
+  );
+
+  it.effect("frees the reserved slot when a switch is rejected", () =>
+    Effect.gen(function* () {
+      assert.deepEqual(
+        yield* runCodexFailover({
+          failedModel: "gpt-6.1-terra",
+          fallbacks: ["gpt-6.2-sol"],
+          usedPercent: { "gpt-6.2-sol": 20 },
+          rejectDispatch: true,
+        }),
+        ["gpt-6.2-sol"],
+      );
+    }),
+  );
+
   it.effect("retries next candidate when orchestrator.dispatch rejects a candidate", () =>
     Effect.gen(function* () {
       const events = yield* Queue.unbounded<unknown>();
