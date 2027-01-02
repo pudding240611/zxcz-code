@@ -953,6 +953,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     private var transientLiveHeights: [String: CGFloat] = [:]
     private var isInTransientLiveResize = false
     private var lastLiveReflowWidth: CGFloat = 0
+    private var pendingWidthResizeAnchor: ScrollAnchor?
     private var programmaticScrollDepth = 0
     private var activeAnimatedScrolls = 0
     private var scrollGeneration: UInt64 = 0
@@ -1029,8 +1030,16 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 guard let self else { performResize(); return }
                 let wasPinned = self.tailFollow.isPinnedToBottom
                 let prevContentH = self.scrollView?.contentView.bounds.height ?? 0
+                let prevContentW = self.scrollView?.contentSize.width ?? 0
+                let preResizeAnchor = (!wasPinned && self.pendingWidthResizeAnchor == nil && !self.entries.isEmpty)
+                    ? self.captureVisibleScrollAnchor()
+                    : nil
                 self.withProgrammaticScroll {
                     performResize()
+                    let nextContentW = self.scrollView?.contentSize.width ?? 0
+                    if let preResizeAnchor, prevContentW > 1, nextContentW > 1, abs(nextContentW - prevContentW) > 0.5 {
+                        self.pendingWidthResizeAnchor = preResizeAnchor
+                    }
                     let nextContentH = self.scrollView?.contentView.bounds.height ?? 0
                     if prevContentH > 1, nextContentH > 1, abs(nextContentH - prevContentH) > 0.5, !self.entries.isEmpty {
                         if wasPinned {
@@ -1488,6 +1497,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 sessionFallbackSegments.removeAll(keepingCapacity: true)
                 pendingRefinementItemIds.removeAll()
                 transientLiveHeights.removeAll(keepingCapacity: true)
+                pendingWidthResizeAnchor = nil
                 lastExactHeightByItemId.removeAll(keepingCapacity: true)
                 prepState.lock.lock()
                 prepState.generation &+= 1
@@ -1705,7 +1715,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         guard !liveRows.isEmpty else { return }
         let wasPinned = tailFollow.isPinnedToBottom
         let prevDocH = tableView.frame.height
-        let anchor = wasPinned ? nil : captureVisibleScrollAnchor()
+        let anchor = wasPinned ? nil : (pendingWidthResizeAnchor ?? captureVisibleScrollAnchor())
         transientLiveHeights.removeAll(keepingCapacity: true)
         for row in liveRows where row < entries.count {
             let entry = entries[row]
@@ -1737,20 +1747,24 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     func handleWidthChange(_ tableWidth: CGFloat) {
         let hadLiveResize = isInTransientLiveResize
+        let bucket = Int(TranscriptLayoutMetrics.contentWidth(forTableWidth: tableWidth).rounded())
+        guard bucket != lastContentWidth || hadLiveResize else {
+            pendingWidthResizeAnchor = nil
+            return
+        }
+        let wasPinned = tailFollow.isPinnedToBottom
+        let anchor = wasPinned ? nil : (pendingWidthResizeAnchor ?? captureVisibleScrollAnchor())
+        pendingWidthResizeAnchor = nil
+        let prevDocH = tableView?.frame.height ?? 0
+
         isInTransientLiveResize = false
         transientLiveHeights.removeAll(keepingCapacity: false)
-
-        let bucket = Int(TranscriptLayoutMetrics.contentWidth(forTableWidth: tableWidth).rounded())
         lastLiveReflowWidth = CGFloat(bucket)
-        guard bucket != lastContentWidth || hadLiveResize else { return }
         lastContentWidth = bucket
         widthChangeCount += 1
         pendingRefinementItemIds.removeAll()
         lastExactHeightByItemId.removeAll(keepingCapacity: true)
         guard let tableView, !entries.isEmpty else { return }
-        let wasPinned = tailFollow.isPinnedToBottom
-        let prevDocH = tableView.frame.height
-        let anchor = wasPinned ? nil : captureVisibleScrollAnchor()
         let width = CGFloat(bucket)
         let liveRows = availableAndPreparedRowIndexes(in: tableView)
         for row in liveRows where row < entries.count {
@@ -1880,6 +1894,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         var movedDown = false
         if !isProgrammaticScroll {
             if abs(curMinY - previousBoundsMinY) > 0.5 {
+                pendingWidthResizeAnchor = nil
                 movedUp = curMinY < previousBoundsMinY
                 movedDown = curMinY > previousBoundsMinY
                 lastScrollMovedUp = movedUp && distanceFromBottom > 1.5
@@ -2270,11 +2285,14 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     private func restoreVisibleScrollAnchor(_ anchor: ScrollAnchor?) {
         guard let anchor, anchor.row >= 0, anchor.row < entries.count, let tableView, let scrollView else { return }
-        tableView.tile()
-        let newRowMinY = tableView.rect(ofRow: anchor.row).minY
-        let targetY = min(bottomOriginY(), max(-scrollView.contentInsets.top, newRowMinY - anchor.offsetFromClipTop))
-        scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
-        scrollView.reflectScrolledClipView(scrollView.contentView)
+        for _ in 0..<2 {
+            tableView.tile()
+            let newRowMinY = tableView.rect(ofRow: anchor.row).minY
+            let targetY = min(bottomOriginY(), max(-scrollView.contentInsets.top, newRowMinY - anchor.offsetFromClipTop))
+            if abs(scrollView.contentView.bounds.minY - targetY) <= 0.25 { break }
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
         previousBoundsMinY = scrollView.contentView.bounds.minY
     }
 
