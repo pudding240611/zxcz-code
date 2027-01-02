@@ -712,23 +712,23 @@ const discoverPluginSkillRoots = Effect.fn("discoverPluginSkillRoots")(function*
   return roots;
 });
 
-const resolveClaudeConfigDirPath = Effect.fn("resolveClaudeConfigDirPath")(function* (
+export const resolveClaudeHomePath = Effect.fn("resolveClaudeHomePath")(function* (
   config: Pick<ClaudeSettings, "homePath">,
-  environment: NodeJS.ProcessEnv,
-  cwd?: string,
+  environment?: NodeJS.ProcessEnv,
 ): Effect.fn.Return<string, never, Path.Path> {
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
+  const serverCwd = yield* HostProcess.WorkingDirectory;
   const homePath = config.homePath.trim();
   if (homePath.length > 0) {
-    return path.resolve(expandHomePath(homePath, home));
+    return path.resolve(serverCwd, expandHomePath(homePath, home));
   }
-  // Match the spawned CLI: preserve a literal ~ and resolve relative config against workspace cwd.
-  const environmentConfigDir = environment.CLAUDE_CONFIG_DIR?.trim() ?? "";
-  if (environmentConfigDir.length > 0) {
-    return cwd ? path.resolve(cwd, environmentConfigDir) : path.resolve(environmentConfigDir);
+  // Inherited env vars are not shell-expanded, so a literal `~` stays literal.
+  const inherited = environment?.CLAUDE_CONFIG_DIR?.trim() ?? "";
+  if (inherited.length > 0) {
+    return path.resolve(serverCwd, inherited);
   }
-  return path.join(home, ".claude");
+  return path.resolve(path.join(home, ".claude"));
 });
 
 const SettingsEnv = Schema.Struct({
@@ -746,13 +746,12 @@ const decodeSettingsEnv = Schema.decodeUnknownEffect(
 /** The `env` values zxcz Code reads from Claude's user and managed settings; later files win. */
 export const readClaudeSettingsEnv = Effect.fn("readClaudeSettingsEnv")(function* (
   config: Pick<ClaudeSettings, "homePath">,
-  cwd: string | undefined,
   environment: NodeJS.ProcessEnv,
 ): Effect.fn.Return<typeof SettingsEnv.Type, never, FileSystem.FileSystem | Path.Path> {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
-  const configDirPath = yield* resolveClaudeConfigDirPath(config, environment, cwd);
+  const configDirPath = yield* resolveClaudeHomePath(config, environment);
   const settingsEnv: typeof SettingsEnv.Type = {};
   for (const settingsPath of claudeSettingsPaths(
     path,
@@ -778,12 +777,11 @@ const decodeSettingsRecord = Schema.decodeUnknownEffect(
 /** Claude's user settings file as written; undefined when it is missing or not a JSON object. */
 export const readClaudeUserSettings = Effect.fn("readClaudeUserSettings")(function* (
   config: Pick<ClaudeSettings, "homePath">,
-  cwd: string | undefined,
   environment: NodeJS.ProcessEnv,
 ): Effect.fn.Return<Record<string, unknown> | undefined, never, FileSystem.FileSystem | Path.Path> {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const configDirPath = yield* resolveClaudeConfigDirPath(config, environment, cwd);
+  const configDirPath = yield* resolveClaudeHomePath(config, environment);
   return yield* fileSystem.readFileString(path.join(configDirPath, "settings.json")).pipe(
     Effect.flatMap(decodeSettingsRecord),
     Effect.orElseSucceed(() => undefined),
@@ -854,7 +852,7 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const env = environment ?? process.env;
-  const configDirPath = yield* resolveClaudeConfigDirPath(config, env, cwd);
+  const configDirPath = yield* resolveClaudeHomePath(config, env);
   const { skillOverrides, enabledPlugins, managedPluginNames, syncedPluginsHidden } =
     yield* readSkillSettings(configDirPath, cwd, env);
   const managedDirectory = claudeManagedDirectory(path, yield* HostProcess.Platform, env);
@@ -869,7 +867,7 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
     : undefined;
   // Claude applies its settings `env` over the inherited environment.
   const inlinePluginDirectories =
-    (yield* readClaudeSettingsEnv(config, cwd, env)).CLAUDE_CODE_PLUGIN_DIRS ??
+    (yield* readClaudeSettingsEnv(config, env)).CLAUDE_CODE_PLUGIN_DIRS ??
     env.CLAUDE_CODE_PLUGIN_DIRS;
   const inlinePlugins = yield* discoverInlinePluginSkillRoots(
     claudeLaunchArgPluginDirectories(config.launchArgs),

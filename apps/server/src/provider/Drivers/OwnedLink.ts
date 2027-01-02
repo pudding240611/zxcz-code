@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 
 const OWNED_LINK_MANIFEST_FILENAME = ".zxcz-owned-links.json";
@@ -23,26 +24,6 @@ const CREDENTIAL_OR_SESSION_PATTERNS: ReadonlyArray<RegExp> = [
   /^statsig$/i,
 ];
 
-const SENSITIVE_SETTINGS_TOP_LEVEL_KEYS = new Set([
-  "apiKeyHelper",
-  "awsAuthRefresh",
-  "awsCredentialExport",
-  "otelHeadersHelper",
-]);
-
-const SENSITIVE_SETTINGS_ENV_KEY_PATTERNS: ReadonlyArray<RegExp> = [
-  /^ANTHROPIC_/i,
-  /^CLAUDE_CODE_OAUTH/i,
-  /^CLAUDE_CODE_API/i,
-  /^AWS_/i,
-  /^VERTEX_/i,
-  /_TOKEN$/i,
-  /_KEY$/i,
-  /_SECRET$/i,
-  /_BASE_URL$/i,
-  /_ENDPOINT$/i,
-];
-
 export function isClaudeCredentialOrSessionEntry(entryName: string): boolean {
   const normalized = entryName.trim();
   if (normalized.length === 0 || normalized === OWNED_LINK_MANIFEST_FILENAME) {
@@ -54,12 +35,15 @@ export function isClaudeCredentialOrSessionEntry(entryName: string): boolean {
 interface ManagedFileRecord {
   readonly sha256: string;
   readonly sourcePath: string;
+  readonly previousSha256?: string;
 }
+
+type LinkRecord = string | { readonly target: string; readonly previousTarget: string };
 
 interface OwnedLinkManifest {
   readonly version: 1;
   readonly sourceDir: string;
-  readonly links: Readonly<Record<string, string>>;
+  readonly links: Readonly<Record<string, LinkRecord>>;
   readonly managedFiles: Readonly<Record<string, ManagedFileRecord>>;
 }
 
@@ -78,8 +62,11 @@ interface CleanupOwnedLinksResult {
 
 const targetLocks = new Map<string, Promise<unknown>>();
 
-async function withTargetLock<T>(targetDir: string, fn: () => Promise<T>): Promise<T> {
-  const key = NodePath.resolve(targetDir);
+async function withTargetLock<T>(
+  targetDir: string,
+  fn: (physicalDir: string) => Promise<T>,
+): Promise<T> {
+  const key = await NodeFSP.realpath(targetDir);
   const previous = targetLocks.get(key) ?? Promise.resolve();
   let release!: () => void;
   const current = new Promise<void>((resolve) => {
@@ -89,7 +76,7 @@ async function withTargetLock<T>(targetDir: string, fn: () => Promise<T>): Promi
   targetLocks.set(key, tail);
   await previous;
   try {
-    return await fn();
+    return await fn(key);
   } finally {
     release();
     if (targetLocks.get(key) === tail) {
@@ -98,8 +85,8 @@ async function withTargetLock<T>(targetDir: string, fn: () => Promise<T>): Promi
   }
 }
 
-function sha256Hex(content: string): string {
-  return NodeCrypto.createHash("sha256").update(content, "utf8").digest("hex");
+function sha256Hex(content: string | Buffer): string {
+  return NodeCrypto.createHash("sha256").update(content).digest("hex");
 }
 
 function isAllowedManifestRelPath(relPath: string): boolean {
@@ -115,22 +102,14 @@ function isAllowedManifestRelPath(relPath: string): boolean {
   const skillName = relPath.slice("skills/".length);
   if (
     skillName.length === 0 ||
+    skillName.includes("\0") ||
     skillName.includes("/") ||
     skillName.includes("\\") ||
-    skillName === "." ||
-    skillName === ".." ||
     skillName.startsWith(".")
   ) {
     return false;
   }
   return !isClaudeCredentialOrSessionEntry(skillName);
-}
-
-function isInsideDirectory(parentDir: string, candidate: string): boolean {
-  const rel = NodePath.relative(parentDir, candidate);
-  return (
-    rel !== "" && rel !== ".." && !rel.startsWith(`..${NodePath.sep}`) && !NodePath.isAbsolute(rel)
-  );
 }
 
 async function lstatOrUndefined(filePath: string) {
@@ -152,484 +131,401 @@ async function realpathOrUndefined(filePath: string): Promise<string | undefined
   }
 }
 
-async function readManifest(
-  targetDir: string,
-): Promise<
-  | { readonly status: "missing" | "corrupt" }
-  | { readonly status: "ok"; readonly manifest: OwnedLinkManifest }
-> {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isAbsolutePath(value: unknown): value is string {
+  return typeof value === "string" && NodePath.isAbsolute(value) && !value.includes("\0");
+}
+
+function isHash(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+async function readManifest(targetDir: string): Promise<OwnedLinkManifest | "corrupt" | undefined> {
   const manifestPath = NodePath.join(targetDir, OWNED_LINK_MANIFEST_FILENAME);
   const stats = await lstatOrUndefined(manifestPath);
-  if (stats === undefined) {
-    return { status: "missing" };
-  }
-  if (!stats.isFile() || stats.isSymbolicLink()) {
-    return { status: "corrupt" };
-  }
+  if (stats === undefined) return undefined;
+  if (!stats.isFile()) return "corrupt";
+
   try {
-    const raw = await NodeFSP.readFile(manifestPath, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
+    const value: unknown = JSON.parse(await NodeFSP.readFile(manifestPath, "utf8"));
     if (
-      typeof parsed !== "object" ||
-      parsed === null ||
-      (parsed as { version?: unknown }).version !== 1 ||
-      typeof (parsed as { sourceDir?: unknown }).sourceDir !== "string" ||
-      typeof (parsed as { links?: unknown }).links !== "object" ||
-      (parsed as { links?: unknown }).links === null
+      !isRecord(value) ||
+      value.version !== 1 ||
+      !isAbsolutePath(value.sourceDir) ||
+      !isRecord(value.links) ||
+      !isRecord(value.managedFiles)
     ) {
-      return { status: "corrupt" };
+      return "corrupt";
     }
-    const links: Record<string, string> = {};
-    for (const [key, value] of Object.entries(
-      (parsed as { links: Record<string, unknown> }).links,
-    )) {
-      if (typeof value === "string" && isAllowedManifestRelPath(key)) {
-        links[key] = value;
+
+    const links: Record<string, LinkRecord> = {};
+    for (const [key, entry] of Object.entries(value.links)) {
+      if (key === "settings.json" || !isAllowedManifestRelPath(key)) return "corrupt";
+      if (isAbsolutePath(entry)) {
+        links[key] = entry;
+      } else if (
+        isRecord(entry) &&
+        isAbsolutePath(entry.target) &&
+        isAbsolutePath(entry.previousTarget)
+      ) {
+        links[key] = { target: entry.target, previousTarget: entry.previousTarget };
+      } else {
+        return "corrupt";
       }
     }
+
     const managedFiles: Record<string, ManagedFileRecord> = {};
-    const rawManaged = (parsed as { managedFiles?: unknown }).managedFiles;
-    if (typeof rawManaged === "object" && rawManaged !== null) {
-      for (const [key, value] of Object.entries(rawManaged as Record<string, unknown>)) {
-        if (
-          isAllowedManifestRelPath(key) &&
-          typeof value === "object" &&
-          value !== null &&
-          typeof (value as { sha256?: unknown }).sha256 === "string" &&
-          typeof (value as { sourcePath?: unknown }).sourcePath === "string"
-        ) {
-          managedFiles[key] = {
-            sha256: (value as { sha256: string }).sha256,
-            sourcePath: (value as { sourcePath: string }).sourcePath,
-          };
-        }
+    for (const [key, entry] of Object.entries(value.managedFiles)) {
+      if (
+        key !== "settings.json" ||
+        !isRecord(entry) ||
+        !isAbsolutePath(entry.sourcePath) ||
+        !isHash(entry.sha256) ||
+        (entry.previousSha256 !== undefined && !isHash(entry.previousSha256))
+      ) {
+        return "corrupt";
       }
+      managedFiles[key] = {
+        sourcePath: entry.sourcePath,
+        sha256: entry.sha256,
+        ...(entry.previousSha256 === undefined ? {} : { previousSha256: entry.previousSha256 }),
+      };
     }
-    return {
-      status: "ok",
-      manifest: {
-        version: 1,
-        sourceDir: (parsed as { sourceDir: string }).sourceDir,
-        links,
-        managedFiles,
-      },
-    };
+    return { version: 1, sourceDir: value.sourceDir, links, managedFiles };
   } catch {
-    return { status: "corrupt" };
+    return "corrupt";
   }
 }
 
-async function writeManifestAtomic(targetDir: string, manifest: OwnedLinkManifest): Promise<void> {
-  const manifestPath = NodePath.join(targetDir, OWNED_LINK_MANIFEST_FILENAME);
-  const linkKeys = Object.keys(manifest.links);
-  const managedKeys = Object.keys(manifest.managedFiles);
-  if (linkKeys.length === 0 && managedKeys.length === 0) {
-    const stats = await lstatOrUndefined(manifestPath);
-    if (stats?.isFile() && !stats.isSymbolicLink()) {
-      await NodeFSP.unlink(manifestPath);
+async function replaceAtomically(
+  filePath: string,
+  write: (tempPath: string) => Promise<void>,
+  canReplace?: () => Promise<boolean>,
+): Promise<boolean> {
+  const tempPath = NodePath.join(
+    NodePath.dirname(filePath),
+    `.zxcz-owned-${process.pid}.${NodeCrypto.randomBytes(12).toString("hex")}.tmp`,
+  );
+  let removeTemp = true;
+  try {
+    try {
+      await write(tempPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") removeTemp = false;
+      throw error;
     }
+    if (canReplace !== undefined && !(await canReplace())) return false;
+    await NodeFSP.rename(tempPath, filePath);
+    removeTemp = false;
+    return true;
+  } finally {
+    if (removeTemp) await NodeFSP.rm(tempPath, { force: true });
+  }
+}
+
+function writePrivateFile(filePath: string, content: string, canReplace?: () => Promise<boolean>) {
+  return replaceAtomically(
+    filePath,
+    (tempPath) =>
+      NodeFSP.writeFile(tempPath, content, { encoding: "utf8", flag: "wx", mode: 0o600 }),
+    canReplace,
+  );
+}
+
+async function writeManifest(targetDir: string, manifest: OwnedLinkManifest): Promise<void> {
+  const manifestPath = NodePath.join(targetDir, OWNED_LINK_MANIFEST_FILENAME);
+  if (Object.keys(manifest.links).length === 0 && Object.keys(manifest.managedFiles).length === 0) {
+    if ((await lstatOrUndefined(manifestPath))?.isFile()) await NodeFSP.unlink(manifestPath);
     return;
   }
-  const sortedLinks: Record<string, string> = {};
-  for (const key of linkKeys.sort()) {
-    sortedLinks[key] = manifest.links[key]!;
-  }
-  const sortedManaged: Record<string, ManagedFileRecord> = {};
-  for (const key of managedKeys.sort()) {
-    sortedManaged[key] = manifest.managedFiles[key]!;
-  }
-  const payload: OwnedLinkManifest = {
-    version: 1,
-    sourceDir: manifest.sourceDir,
-    links: sortedLinks,
-    managedFiles: sortedManaged,
-  };
-  await NodeFSP.mkdir(targetDir, { recursive: true });
-  const tempPath = NodePath.join(
-    targetDir,
-    `${OWNED_LINK_MANIFEST_FILENAME}.${process.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`,
+  await writePrivateFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+}
+
+async function readLinkTarget(linkPath: string): Promise<string | undefined> {
+  if (!(await lstatOrUndefined(linkPath))?.isSymbolicLink()) return undefined;
+  return NodePath.resolve(NodePath.dirname(linkPath), await NodeFSP.readlink(linkPath));
+}
+
+function ownsLink(record: LinkRecord | undefined, target: string | undefined): boolean {
+  return (
+    target !== undefined &&
+    record !== undefined &&
+    (typeof record === "string"
+      ? target === record
+      : target === record.target || target === record.previousTarget)
   );
-  await NodeFSP.writeFile(tempPath, `${JSON.stringify(payload, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  await NodeFSP.rename(tempPath, manifestPath);
 }
 
-async function readResolvedSymlinkTarget(linkPath: string): Promise<string | undefined> {
-  const stats = await lstatOrUndefined(linkPath);
-  if (!stats?.isSymbolicLink()) {
-    return undefined;
-  }
-  const rawTarget = await NodeFSP.readlink(linkPath);
-  return NodePath.resolve(NodePath.dirname(linkPath), rawTarget);
+async function readFileHash(filePath: string): Promise<string | undefined> {
+  if (!(await lstatOrUndefined(filePath))?.isFile()) return undefined;
+  return sha256Hex(await NodeFSP.readFile(filePath));
 }
 
-async function verifyAndUnlinkOwned(linkPath: string, expectedTarget: string): Promise<boolean> {
-  const actualTarget = await readResolvedSymlinkTarget(linkPath);
-  if (actualTarget === undefined) {
-    return false;
-  }
-  if (actualTarget !== NodePath.resolve(expectedTarget)) {
-    return false;
-  }
+function ownsFile(record: ManagedFileRecord | undefined, hash: string | undefined): boolean {
+  return hash !== undefined && (hash === record?.sha256 || hash === record?.previousSha256);
+}
+
+async function hasSafeParent(targetDir: string, linkPath: string): Promise<boolean> {
+  const parent = NodePath.dirname(linkPath);
+  if (parent === targetDir) return true;
+  const stats = await lstatOrUndefined(parent);
+  return stats === undefined || stats.isDirectory();
+}
+
+async function removeOwnedLink(targetDir: string, linkPath: string, record: LinkRecord) {
+  if (!(await hasSafeParent(targetDir, linkPath))) return "unsafe-parent";
+  const owned = ownsLink(record, await readLinkTarget(linkPath));
+  if (!(await hasSafeParent(targetDir, linkPath))) return "unsafe-parent";
+  if (!owned) return "unowned";
   await NodeFSP.unlink(linkPath);
-  return true;
+  return "removed";
 }
 
-async function verifyAndRemoveManagedFile(
-  filePath: string,
-  expectedSha256: string,
-): Promise<boolean> {
-  const stats = await lstatOrUndefined(filePath);
-  if (!stats?.isFile() || stats.isSymbolicLink()) {
-    return false;
-  }
-  const content = await NodeFSP.readFile(filePath, "utf8");
-  if (sha256Hex(content) !== expectedSha256) {
-    return false;
-  }
-  await NodeFSP.unlink(filePath);
-  return true;
-}
-
-function sanitizeClaudeSettingsObject(input: Record<string, unknown>): Record<string, unknown> {
-  const sanitized: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(input)) {
-    if (SENSITIVE_SETTINGS_TOP_LEVEL_KEYS.has(key)) {
-      continue;
-    }
-    if (key === "env" && typeof value === "object" && value !== null && !Array.isArray(value)) {
-      const sanitizedEnv: Record<string, unknown> = {};
-      for (const [envKey, envValue] of Object.entries(value as Record<string, unknown>)) {
-        if (SENSITIVE_SETTINGS_ENV_KEY_PATTERNS.some((pattern) => pattern.test(envKey))) {
-          continue;
-        }
-        sanitizedEnv[envKey] = envValue;
-      }
-      if (Object.keys(sanitizedEnv).length > 0) {
-        sanitized.env = sanitizedEnv;
-      }
-      continue;
-    }
-    sanitized[key] = value;
-  }
-  return sanitized;
-}
-
-async function readSanitizedSourceSettings(
-  sourceRealDir: string,
-): Promise<
-  { readonly sourcePath: string; readonly content: string; readonly sha256: string } | undefined
-> {
-  const candidate = NodePath.join(sourceRealDir, "settings.json");
-  const realCandidate = await realpathOrUndefined(candidate);
-  if (realCandidate === undefined || !isInsideDirectory(sourceRealDir, realCandidate)) {
-    return undefined;
-  }
-  if (isClaudeCredentialOrSessionEntry(NodePath.basename(realCandidate))) {
-    return undefined;
-  }
+async function readSanitizedSourceSettings(sourceDir: string) {
+  const sourcePath = NodePath.join(sourceDir, "settings.json");
+  if (!(await lstatOrUndefined(sourcePath))?.isFile()) return undefined;
   try {
-    const raw = await NodeFSP.readFile(realCandidate, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return undefined;
+    const parsed: unknown = JSON.parse(await NodeFSP.readFile(sourcePath, "utf8"));
+    if (!isRecord(parsed)) return undefined;
+
+    // Only copy scalar preferences. Settings such as env, hooks and permissions can carry credentials.
+    const preferences: Record<string, string | boolean> = {};
+    if (typeof parsed.theme === "string") preferences.theme = parsed.theme;
+    if (typeof parsed.language === "string") preferences.language = parsed.language;
+    for (const key of ["alwaysThinkingEnabled", "showTurnDuration", "spinnerTipsEnabled"]) {
+      if (typeof parsed[key] === "boolean") preferences[key] = parsed[key];
     }
-    const sanitized = sanitizeClaudeSettingsObject(parsed as Record<string, unknown>);
-    const content = `${JSON.stringify(sanitized, null, 2)}\n`;
-    return {
-      sourcePath: candidate,
-      content,
-      sha256: sha256Hex(content),
-    };
+    const content = `${JSON.stringify(preferences, null, 2)}\n`;
+    return { sourcePath, content, sha256: sha256Hex(content) };
   } catch {
     return undefined;
   }
 }
 
-async function isSafeSourceTarget(sourceRealDir: string, candidate: string): Promise<boolean> {
-  const realCandidate = await realpathOrUndefined(candidate);
-  if (realCandidate === undefined) {
-    return false;
-  }
-  if (!isInsideDirectory(sourceRealDir, realCandidate)) {
-    return false;
-  }
-  return !isClaudeCredentialOrSessionEntry(NodePath.basename(realCandidate));
-}
-
-async function collectDesiredClaudeLinks(
-  sourceDir: string,
-  sourceRealDir: string,
-): Promise<Map<string, string>> {
-  const desired = new Map<string, string>();
-  const resolvedSourceDir = NodePath.resolve(sourceDir);
-
-  for (const entry of CLAUDE_SHARED_SYMLINK_ENTRIES) {
-    if (isClaudeCredentialOrSessionEntry(entry)) continue;
-    const candidate = NodePath.join(resolvedSourceDir, entry);
-    if (await isSafeSourceTarget(sourceRealDir, candidate)) {
-      desired.set(entry, candidate);
+async function isShareableTree(candidate: string): Promise<boolean> {
+  const stats = await lstatOrUndefined(candidate);
+  if (stats?.isFile()) return true;
+  if (!stats?.isDirectory()) return false;
+  for (const name of await NodeFSP.readdir(candidate)) {
+    if (
+      isClaudeCredentialOrSessionEntry(name) ||
+      !(await isShareableTree(NodePath.join(candidate, name)))
+    ) {
+      return false;
     }
   }
+  return true;
+}
 
-  const skillsSourceDir = NodePath.join(resolvedSourceDir, "skills");
-  const skillsStats = await lstatOrUndefined(skillsSourceDir);
-  if (skillsStats?.isDirectory() && !skillsStats.isSymbolicLink()) {
-    const entries = await NodeFSP.readdir(skillsSourceDir);
-    for (const skillName of entries.sort()) {
-      const relPath = `skills/${skillName}`;
-      if (!isAllowedManifestRelPath(relPath)) {
-        continue;
-      }
-      const candidate = NodePath.join(skillsSourceDir, skillName);
-      if (await isSafeSourceTarget(sourceRealDir, candidate)) {
+async function isShareableEntry(candidate: string): Promise<boolean> {
+  const physicalPath = await realpathOrUndefined(candidate);
+  return (
+    physicalPath !== undefined &&
+    NodePath.relative(candidate, physicalPath) === "" &&
+    (await isShareableTree(candidate))
+  );
+}
+
+async function collectDesiredClaudeLinks(sourceDir: string): Promise<Map<string, string>> {
+  const desired = new Map<string, string>();
+  for (const entry of CLAUDE_SHARED_SYMLINK_ENTRIES) {
+    const candidate = NodePath.join(sourceDir, entry);
+    if (await isShareableEntry(candidate)) desired.set(entry, candidate);
+  }
+  const skillsDir = NodePath.join(sourceDir, "skills");
+  if ((await lstatOrUndefined(skillsDir))?.isDirectory()) {
+    for (const name of await NodeFSP.readdir(skillsDir)) {
+      const relPath = `skills/${name}`;
+      const candidate = NodePath.join(skillsDir, name);
+      if (isAllowedManifestRelPath(relPath) && (await isShareableEntry(candidate))) {
         desired.set(relPath, candidate);
       }
     }
   }
-
   return desired;
 }
 
-/** Syncs non-credential symlinks and a sha256-tracked sanitized settings.json copy into `targetDir`. */
 export async function syncClaudeSharedConfigAsync(input: {
   readonly sourceDir: string;
   readonly targetDir: string;
 }): Promise<SyncOwnedLinksResult> {
-  return withTargetLock(input.targetDir, async () => {
-    const resolvedSourceDir = NodePath.resolve(input.sourceDir);
-    const resolvedTargetDir = NodePath.resolve(input.targetDir);
+  const result = {
+    created: [] as Array<string>,
+    updated: [] as Array<string>,
+    removed: [] as Array<string>,
+    skippedConflicts: [] as Array<string>,
+    unchanged: [] as Array<string>,
+  };
+  const sourceDir = await realpathOrUndefined(input.sourceDir);
+  if (sourceDir === undefined) return result;
+  await NodeFSP.mkdir(input.targetDir, { recursive: true });
+  return withTargetLock(input.targetDir, async (targetDir) => {
+    if (sourceDir === targetDir) return result;
+    const previous = await readManifest(targetDir);
+    if (previous === "corrupt") return result;
 
-    const sourceRealDir = await realpathOrUndefined(resolvedSourceDir);
-    if (sourceRealDir === undefined) {
-      return { created: [], updated: [], removed: [], skippedConflicts: [], unchanged: [] };
-    }
-    const targetRealDir = await realpathOrUndefined(resolvedTargetDir);
-    if (
-      resolvedSourceDir === resolvedTargetDir ||
-      (targetRealDir !== undefined && sourceRealDir === targetRealDir)
-    ) {
-      return { created: [], updated: [], removed: [], skippedConflicts: [], unchanged: [] };
-    }
+    const links = { ...previous?.links };
+    const managedFiles = { ...previous?.managedFiles };
+    const manifest: OwnedLinkManifest = { version: 1, sourceDir, links, managedFiles };
+    const desiredLinks = await collectDesiredClaudeLinks(sourceDir);
+    const desiredSettings = await readSanitizedSourceSettings(sourceDir);
 
-    const manifestRead = await readManifest(resolvedTargetDir);
-    if (manifestRead.status === "corrupt") {
-      // Conservative degradation: never blind-delete when manifest is corrupt.
-      return { created: [], updated: [], removed: [], skippedConflicts: [], unchanged: [] };
-    }
-    const existingManifest = manifestRead.status === "ok" ? manifestRead.manifest : undefined;
-    const previousLinks = existingManifest?.links ?? {};
-    const previousManagedFiles = existingManifest?.managedFiles ?? {};
-    const desiredLinks = await collectDesiredClaudeLinks(resolvedSourceDir, sourceRealDir);
-    const desiredSettings = await readSanitizedSourceSettings(sourceRealDir);
-
-    const created: Array<string> = [];
-    const updated: Array<string> = [];
-    const removed: Array<string> = [];
-    const skippedConflicts: Array<string> = [];
-    const unchanged: Array<string> = [];
-    const nextLinks: Record<string, string> = {};
-    const nextManagedFiles: Record<string, ManagedFileRecord> = {};
-
-    // 1. Remove stale owned symlinks that are no longer desired.
-    for (const [relPath, recordedTarget] of Object.entries(previousLinks)) {
+    for (const [relPath, record] of Object.entries(links)) {
       if (desiredLinks.has(relPath)) continue;
-      const linkPath = NodePath.join(resolvedTargetDir, relPath);
-      if (await verifyAndUnlinkOwned(linkPath, recordedTarget)) {
-        removed.push(relPath);
-      }
-    }
-
-    // 2. Plan symlink operations & write-ahead manifest before creating new links.
-    const pendingCreates: Array<{ relPath: string; linkPath: string; expectedTarget: string }> = [];
-    const pendingUpdates: Array<{ relPath: string; linkPath: string; expectedTarget: string }> = [];
-
-    for (const [relPath, expectedTarget] of desiredLinks) {
-      const linkPath = NodePath.join(resolvedTargetDir, relPath);
-      const parentDir = NodePath.dirname(linkPath);
-      const recordedTarget = previousLinks[relPath];
-
-      if (parentDir !== resolvedTargetDir) {
-        const parentStats = await lstatOrUndefined(parentDir);
-        if (
-          parentStats !== undefined &&
-          (!parentStats.isDirectory() || parentStats.isSymbolicLink())
-        ) {
-          skippedConflicts.push(relPath);
-          continue;
-        }
-      }
-
-      const existingStats = await lstatOrUndefined(linkPath);
-      if (existingStats === undefined) {
-        nextLinks[relPath] = expectedTarget;
-        pendingCreates.push({ relPath, linkPath, expectedTarget });
+      const removal = await removeOwnedLink(targetDir, NodePath.join(targetDir, relPath), record);
+      if (removal === "unsafe-parent") {
+        result.skippedConflicts.push(relPath);
         continue;
       }
+      if (removal === "removed") result.removed.push(relPath);
+      delete links[relPath];
+    }
 
-      if (recordedTarget !== undefined) {
-        const actualTarget = await readResolvedSymlinkTarget(linkPath);
-        if (actualTarget === NodePath.resolve(expectedTarget)) {
-          nextLinks[relPath] = expectedTarget;
-          unchanged.push(relPath);
-          continue;
-        }
-        if (actualTarget === NodePath.resolve(recordedTarget)) {
-          nextLinks[relPath] = expectedTarget;
-          pendingUpdates.push({ relPath, linkPath, expectedTarget });
+    const pendingLinks: Array<{ relPath: string; target: string; current?: string }> = [];
+    // Keep both identities until a replacement succeeds so interrupted writes remain recoverable.
+    for (const [relPath, target] of desiredLinks) {
+      const linkPath = NodePath.join(targetDir, relPath);
+      if (!(await hasSafeParent(targetDir, linkPath))) {
+        result.skippedConflicts.push(relPath);
+        continue;
+      }
+      const current = await readLinkTarget(linkPath);
+      const owned = ownsLink(links[relPath], current);
+      if (owned && current === target) {
+        links[relPath] = target;
+        result.unchanged.push(relPath);
+      } else if (owned && current !== undefined) {
+        links[relPath] = { target, previousTarget: current };
+        pendingLinks.push({ relPath, target, current });
+      } else if ((await lstatOrUndefined(linkPath)) === undefined) {
+        links[relPath] = target;
+        pendingLinks.push({ relPath, target });
+      } else {
+        delete links[relPath];
+        result.skippedConflicts.push(relPath);
+      }
+    }
+
+    if (pendingLinks.length > 0) await writeManifest(targetDir, manifest);
+    for (const { relPath, target, current } of pendingLinks) {
+      const linkPath = NodePath.join(targetDir, relPath);
+      if (await hasSafeParent(targetDir, linkPath)) {
+        if (current === undefined) {
+          await NodeFSP.mkdir(NodePath.dirname(linkPath), { recursive: true });
+          if (await hasSafeParent(targetDir, linkPath)) {
+            await NodeFSP.symlink(target, linkPath);
+            result.created.push(relPath);
+            continue;
+          }
+        } else if (
+          await replaceAtomically(
+            linkPath,
+            (tempPath) => NodeFSP.symlink(target, tempPath),
+            async () =>
+              (await hasSafeParent(targetDir, linkPath)) &&
+              (await readLinkTarget(linkPath)) === current,
+          )
+        ) {
+          links[relPath] = target;
+          result.updated.push(relPath);
           continue;
         }
       }
-
-      skippedConflicts.push(relPath);
+      const previousLink = previous?.links[relPath];
+      if (previousLink === undefined) delete links[relPath];
+      else links[relPath] = previousLink;
+      result.skippedConflicts.push(relPath);
     }
 
-    // 3. Plan managed sanitized settings.json operation.
-    const settingsPath = NodePath.join(resolvedTargetDir, "settings.json");
-    const previousSettingsRecord = previousManagedFiles["settings.json"];
-    let settingsAction: "none" | "create" | "update" | "remove" = "none";
-
+    const settingsPath = NodePath.join(targetDir, "settings.json");
+    const previousSettings = managedFiles["settings.json"];
+    const settingsStats = await lstatOrUndefined(settingsPath);
+    const currentHash = await readFileHash(settingsPath);
+    const ownedSettings = ownsFile(previousSettings, currentHash);
     if (desiredSettings === undefined) {
-      if (previousSettingsRecord !== undefined) {
-        settingsAction = "remove";
+      if (ownedSettings) {
+        await NodeFSP.unlink(settingsPath);
+        result.removed.push("settings.json");
+      }
+      delete managedFiles["settings.json"];
+    } else if (ownedSettings || settingsStats === undefined) {
+      const { content, ...record } = desiredSettings;
+      const privateMode =
+        Effect.runSync(HostProcess.isWindows) || ((settingsStats?.mode ?? 0) & 0o7777) === 0o600;
+      if (currentHash === record.sha256 && privateMode) {
+        managedFiles["settings.json"] = record;
+        result.unchanged.push("settings.json");
+      } else {
+        managedFiles["settings.json"] = {
+          ...record,
+          ...(currentHash === undefined ? {} : { previousSha256: currentHash }),
+        };
+        await writeManifest(targetDir, manifest);
+        const replaced = await writePrivateFile(settingsPath, content, async () =>
+          currentHash === undefined
+            ? (await lstatOrUndefined(settingsPath)) === undefined
+            : (await readFileHash(settingsPath)) === currentHash,
+        );
+        if (replaced) {
+          managedFiles["settings.json"] = record;
+          (settingsStats === undefined ? result.created : result.updated).push("settings.json");
+        } else {
+          delete managedFiles["settings.json"];
+          result.skippedConflicts.push("settings.json");
+        }
       }
     } else {
-      const existingStats = await lstatOrUndefined(settingsPath);
-      if (existingStats === undefined) {
-        nextManagedFiles["settings.json"] = {
-          sha256: desiredSettings.sha256,
-          sourcePath: desiredSettings.sourcePath,
-        };
-        settingsAction = "create";
-      } else if (
-        previousSettingsRecord !== undefined &&
-        existingStats.isFile() &&
-        !existingStats.isSymbolicLink()
-      ) {
-        const currentContent = await NodeFSP.readFile(settingsPath, "utf8");
-        const currentHash = sha256Hex(currentContent);
-        if (currentHash === desiredSettings.sha256) {
-          nextManagedFiles["settings.json"] = {
-            sha256: desiredSettings.sha256,
-            sourcePath: desiredSettings.sourcePath,
-          };
-          unchanged.push("settings.json");
-        } else if (currentHash === previousSettingsRecord.sha256) {
-          nextManagedFiles["settings.json"] = {
-            sha256: desiredSettings.sha256,
-            sourcePath: desiredSettings.sourcePath,
-          };
-          settingsAction = "update";
-        } else {
-          skippedConflicts.push("settings.json");
-        }
-      } else {
-        skippedConflicts.push("settings.json");
-      }
+      delete managedFiles["settings.json"];
+      result.skippedConflicts.push("settings.json");
     }
 
-    // Write-ahead manifest before mutating symlinks/files.
     if (
-      existingManifest !== undefined ||
-      Object.keys(nextLinks).length > 0 ||
-      Object.keys(nextManagedFiles).length > 0
+      previous !== undefined ||
+      Object.keys(links).length > 0 ||
+      Object.keys(managedFiles).length > 0
     ) {
-      await writeManifestAtomic(resolvedTargetDir, {
-        version: 1,
-        sourceDir: resolvedSourceDir,
-        links: nextLinks,
-        managedFiles: nextManagedFiles,
-      });
+      await writeManifest(targetDir, manifest);
     }
-
-    // Execute planned symlink mutations.
-    for (const op of pendingCreates) {
-      const parentDir = NodePath.dirname(op.linkPath);
-      await NodeFSP.mkdir(parentDir, { recursive: true });
-      await NodeFSP.symlink(op.expectedTarget, op.linkPath);
-      created.push(op.relPath);
-    }
-    for (const op of pendingUpdates) {
-      await NodeFSP.unlink(op.linkPath);
-      await NodeFSP.symlink(op.expectedTarget, op.linkPath);
-      updated.push(op.relPath);
-    }
-
-    // Execute planned managed settings.json mutation.
-    if (settingsAction === "create" && desiredSettings !== undefined) {
-      await NodeFSP.mkdir(resolvedTargetDir, { recursive: true });
-      await NodeFSP.writeFile(settingsPath, desiredSettings.content, {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-      created.push("settings.json");
-    } else if (settingsAction === "update" && desiredSettings !== undefined) {
-      await NodeFSP.writeFile(settingsPath, desiredSettings.content, {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-      updated.push("settings.json");
-    } else if (settingsAction === "remove" && previousSettingsRecord !== undefined) {
-      if (await verifyAndRemoveManagedFile(settingsPath, previousSettingsRecord.sha256)) {
-        removed.push("settings.json");
-      }
-    }
-
-    return {
-      created,
-      updated,
-      removed,
-      skippedConflicts,
-      unchanged,
-    };
+    return result;
   });
 }
 
-/**
- * Safely removes all verified owned symlinks and unmodified managed files in `targetDir`,
- * leaving user-owned files, directories, and third-party symlinks untouched.
- */
 export async function cleanupClaudeSharedConfigAsync(
   targetDir: string,
+  expectedPhysicalDir?: string,
 ): Promise<CleanupOwnedLinksResult> {
-  return withTargetLock(targetDir, async () => {
-    const resolvedTargetDir = NodePath.resolve(targetDir);
-    const manifestRead = await readManifest(resolvedTargetDir);
-    if (manifestRead.status !== "ok") {
-      return { removed: [], preserved: [] };
+  const result = { removed: [] as Array<string>, preserved: [] as Array<string> };
+  if ((await realpathOrUndefined(targetDir)) === undefined) return result;
+  return withTargetLock(targetDir, async (physicalDir) => {
+    if (expectedPhysicalDir !== undefined && physicalDir !== expectedPhysicalDir) return result;
+    const manifest = await readManifest(physicalDir);
+    if (manifest === undefined || manifest === "corrupt") return result;
+
+    const links = { ...manifest.links };
+    for (const [relPath, record] of Object.entries(links)) {
+      const removal = await removeOwnedLink(
+        physicalDir,
+        NodePath.join(physicalDir, relPath),
+        record,
+      );
+      (removal === "removed" ? result.removed : result.preserved).push(relPath);
+      if (removal !== "unsafe-parent") delete links[relPath];
     }
-    const existingManifest = manifestRead.manifest;
 
-    const removed: Array<string> = [];
-    const preserved: Array<string> = [];
-
-    for (const [relPath, recordedTarget] of Object.entries(existingManifest.links)) {
-      const linkPath = NodePath.join(resolvedTargetDir, relPath);
-      if (await verifyAndUnlinkOwned(linkPath, recordedTarget)) {
-        removed.push(relPath);
+    for (const [relPath, record] of Object.entries(manifest.managedFiles)) {
+      const filePath = NodePath.join(physicalDir, relPath);
+      if (ownsFile(record, await readFileHash(filePath))) {
+        await NodeFSP.unlink(filePath);
+        result.removed.push(relPath);
       } else {
-        preserved.push(relPath);
+        result.preserved.push(relPath);
       }
     }
-
-    for (const [relPath, record] of Object.entries(existingManifest.managedFiles)) {
-      const filePath = NodePath.join(resolvedTargetDir, relPath);
-      if (await verifyAndRemoveManagedFile(filePath, record.sha256)) {
-        removed.push(relPath);
-      } else {
-        preserved.push(relPath);
-      }
-    }
-
-    const manifestPath = NodePath.join(resolvedTargetDir, OWNED_LINK_MANIFEST_FILENAME);
-    const manifestStats = await lstatOrUndefined(manifestPath);
-    if (manifestStats?.isFile() && !manifestStats.isSymbolicLink()) {
-      await NodeFSP.unlink(manifestPath);
-    }
-
-    return { removed, preserved };
+    await writeManifest(physicalDir, { ...manifest, links, managedFiles: {} });
+    return result;
   });
 }
 
@@ -640,7 +536,7 @@ export const syncClaudeSharedConfig = Effect.fn("OwnedLink.syncClaudeSharedConfi
 );
 
 export const cleanupClaudeSharedConfig = Effect.fn("OwnedLink.cleanupClaudeSharedConfig")(
-  function* (targetDir: string) {
-    return yield* Effect.promise(() => cleanupClaudeSharedConfigAsync(targetDir));
+  function* (physicalDir: string) {
+    return yield* Effect.promise(() => cleanupClaudeSharedConfigAsync(physicalDir, physicalDir));
   },
 );

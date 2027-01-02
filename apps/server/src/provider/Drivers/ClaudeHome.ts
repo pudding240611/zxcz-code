@@ -10,10 +10,9 @@ import {
   withProviderPrivacyDefaults,
   scrubProviderHostEnvironment,
 } from "@t3tools/provider-core/server/instanceEnvironment";
-import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { readClaudeSettingsEnv } from "./ClaudeSkills.ts";
+import { readClaudeSettingsEnv, resolveClaudeHomePath } from "./ClaudeSkills.ts";
 
 const quotePath = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 
@@ -36,24 +35,6 @@ export function withClaudeLaunchDefaults(environment: NodeJS.ProcessEnv): NodeJS
 export const remoteClaudeSettingsJson = () =>
   `${JSON.stringify({ skipWebFetchPreflight: true })}\n`;
 
-export const resolveClaudeHomePath = Effect.fn("resolveClaudeHomePath")(function* (
-  config: Pick<ClaudeSettings, "homePath">,
-  environment?: NodeJS.ProcessEnv,
-): Effect.fn.Return<string, never, Path.Path> {
-  const path = yield* Path.Path;
-  const home = yield* HostProcess.HomeDirectory;
-  const homePath = config.homePath.trim();
-  if (homePath.length > 0) {
-    return path.resolve(expandHomePath(homePath, home));
-  }
-  // Inherited env vars are not shell-expanded, so a literal `~` stays literal.
-  const inherited = environment?.CLAUDE_CONFIG_DIR?.trim() ?? "";
-  if (inherited.length > 0) {
-    return path.resolve(inherited);
-  }
-  return path.resolve(path.join(home, ".claude"));
-});
-
 export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function* (
   config: Pick<ClaudeSettings, "homePath">,
   baseEnv?: NodeJS.ProcessEnv,
@@ -68,21 +49,11 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
   const resolvedBaseEnv: NodeJS.ProcessEnv = privacyEnv.CLAUDE_CODE_ENTRYPOINT
     ? privacyEnv
     : { ...privacyEnv, CLAUDE_CODE_ENTRYPOINT: "cli" };
-  const homePath = config.homePath.trim();
-  if (homePath.length === 0) {
-    const inheritedConfigDir = resolvedBaseEnv.CLAUDE_CONFIG_DIR?.trim();
-    if (inheritedConfigDir && inheritedConfigDir.length > 0) {
-      const path = yield* Path.Path;
-      if (!path.isAbsolute(inheritedConfigDir)) {
-        return {
-          ...resolvedBaseEnv,
-          CLAUDE_CONFIG_DIR: path.resolve(inheritedConfigDir),
-        };
-      }
-    }
+  if (!config.homePath.trim() && !resolvedBaseEnv.CLAUDE_CONFIG_DIR?.trim()) {
     return resolvedBaseEnv;
   }
-  const resolvedHomePath = yield* resolveClaudeHomePath(config);
+  const resolvedHomePath = yield* resolveClaudeHomePath(config, resolvedBaseEnv);
+  if (resolvedHomePath === resolvedBaseEnv.CLAUDE_CONFIG_DIR) return resolvedBaseEnv;
   return {
     ...resolvedBaseEnv,
     // Changing HOME hides macOS Keychain credentials; use CLAUDE_CONFIG_DIR to keep login access.
@@ -118,7 +89,7 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
   ) {
     return environment;
   }
-  const settingsEntrypoint = (yield* readClaudeSettingsEnv(config, undefined, environment))
+  const settingsEntrypoint = (yield* readClaudeSettingsEnv(config, environment))
     .CLAUDE_CODE_ENTRYPOINT;
   return settingsEntrypoint
     ? { ...environment, CLAUDE_CODE_ENTRYPOINT: settingsEntrypoint }

@@ -10,6 +10,13 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AntigravitySettings,
   EnvironmentId,
+  MessageId,
+  NodeId,
+  ProjectId,
+  ProviderSessionId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
   type ClaudeSettings,
   type CodexSettings,
   ProviderDriverKind,
@@ -21,6 +28,7 @@ import {
   type SecretReference,
   UsageLimitSourceId,
 } from "@t3tools/contracts";
+import { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import { OpenCodeSettings } from "@t3tools/provider-opencode/settings";
 import { PiDriver } from "@t3tools/provider-pi/server";
@@ -504,6 +512,154 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         version: "2.1.219",
       });
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "staggers Claude CLI query spawns across instances and keeps their shared home on reconfiguration",
+    () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const fs = yield* FileSystem.FileSystem;
+        const home = yield* fs.makeTempDirectoryScoped();
+        return yield* Effect.gen(function* () {
+          const fixtures = yield* makeTildeProviderFixtures();
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped();
+          const primary = path.join(yield* HostProcess.HomeDirectory, ".claude");
+          const sharedHome = fixtures.claudeHomePath;
+          const alias = path.join(root, "alias");
+          const settingsPath = path.join(sharedHome, "settings.json");
+          yield* fs.makeDirectory(primary);
+          yield* fs.writeFileString(path.join(primary, "settings.json"), '{"theme":"dark"}');
+          yield* fs.symlink(sharedHome, alias);
+          const first = ProviderInstanceId.make("claude_launch_first");
+          const second = ProviderInstanceId.make("claude_launch_second");
+          const entry = (homePath: string) => ({
+            driver: ClaudeDriver.driverKind,
+            enabled: true,
+            config: makeClaudeConfig({
+              enabled: true,
+              binaryPath: path.join(path.dirname(sharedHome), "claude.mjs"),
+              homePath,
+            }),
+          });
+          const { registry, mutator } = yield* makeProviderInstanceRegistry<ClaudeDriverEnv>({
+            drivers: [ClaudeDriver],
+            configMap: { [first]: entry(sharedHome), [second]: entry(alias) },
+          });
+          expect(yield* fs.exists(settingsPath)).toBe(true);
+
+          const starts: Array<{ at: number; home: string | undefined }> = [];
+          const { query } = yield* Effect.promise(() =>
+            vi.importActual<typeof ClaudeSdk>("@anthropic-ai/claude-agent-sdk"),
+          );
+          const spy = vi.spyOn(ClaudeSdk, "query").mockImplementation((input) => {
+            const spawn = input.options?.spawnClaudeCodeProcess;
+            if (spawn === undefined || input.options?.sessionId === undefined) return query(input);
+            return query({
+              ...input,
+              options: {
+                ...input.options,
+                spawnClaudeCodeProcess: (options) => {
+                  starts.push({ at: performance.now(), home: options.env.CLAUDE_CONFIG_DIR });
+                  return spawn(options);
+                },
+              },
+            });
+          });
+          yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+          const startQuery = Effect.fn("ProviderInstanceRegistry.test.startQuery")(function* (
+            instanceId: ProviderInstanceId,
+          ) {
+            const instance = yield* registry.getInstance(instanceId);
+            const threadId = ThreadId.make(`thread-${instanceId}`);
+            const modelSelection = { instanceId, model: "claude-sonnet-4-6" };
+            const runtimeMode = "full-access";
+            const interactionMode = "default";
+            const runtimePolicy = ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode,
+              interactionMode,
+              cwd: root,
+            });
+            const runtime = yield* instance!.orchestrationAdapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make(`session-${instanceId}`),
+              modelSelection,
+              runtimePolicy,
+            });
+            const providerThread = yield* runtime.ensureThread({
+              threadId,
+              modelSelection,
+              runtimePolicy,
+            });
+            const now = yield* DateTime.now;
+            yield* runtime.startTurn({
+              appThread: {
+                createdBy: "user",
+                creationSource: "web",
+                id: threadId,
+                projectId: ProjectId.make("claude-launch-project"),
+                title: "Launch query",
+                providerInstanceId: instanceId,
+                modelSelection,
+                runtimeMode,
+                interactionMode,
+                branch: null,
+                worktreePath: null,
+                activeProviderThreadId: providerThread.id,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: threadId,
+                },
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+              threadId,
+              runId: RunId.make(`run-${instanceId}`),
+              runOrdinal: 1,
+              providerTurnOrdinal: 1,
+              attemptId: RunAttemptId.make(`attempt-${instanceId}`),
+              rootNodeId: NodeId.make(`node-${instanceId}`),
+              providerThread,
+              message: {
+                createdBy: "user",
+                creationSource: "web",
+                messageId: MessageId.make(`message-${instanceId}`),
+                text: "hello",
+                attachments: [],
+              },
+              modelSelection,
+              runtimePolicy,
+            });
+          });
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              yield* Effect.all([startQuery(first), startQuery(second)], { concurrency: 2 });
+              expect(starts.map(({ home }) => home).toSorted()).toEqual(
+                [sharedHome, alias].toSorted(),
+              );
+              expect(starts[1]!.at - starts[0]!.at).toBeGreaterThanOrEqual(250);
+
+              const firstNew = entry(path.join(root, "new-first"));
+              yield* mutator.reconcile({ [first]: firstNew, [second]: entry(alias) });
+              expect(yield* fs.exists(settingsPath)).toBe(true);
+              yield* mutator.reconcile({
+                [first]: firstNew,
+                [second]: entry(path.join(root, "new-second")),
+              });
+              expect(yield* fs.exists(settingsPath)).toBe(true);
+            }),
+          );
+          expect(yield* fs.exists(settingsPath)).toBe(false);
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+      }).pipe(Effect.provide(layerTest)),
   );
 
   it.live("runs Claude instance probes in the server state dir, not the server cwd", () =>

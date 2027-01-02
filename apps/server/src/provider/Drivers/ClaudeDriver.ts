@@ -11,6 +11,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
@@ -67,17 +68,45 @@ import {
   makeClaudeContinuationGroupKey,
   makeClaudeEnvironment,
   mergeClaudeProcessEnvironment,
-  resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
 import { sharedClaudeLaunchGate } from "./ClaudeLaunchGate.ts";
 import { cleanupClaudeSharedConfig, syncClaudeSharedConfig } from "./OwnedLink.ts";
-import { customClaudeApiEndpointHost } from "./ClaudeSkills.ts";
+import { customClaudeApiEndpointHost, resolveClaudeHomePath } from "./ClaudeSkills.ts";
 import { makeClaudeCliAuth } from "../ClaudeCliAuth.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
 const syncedConfigDirByInstanceId = new Map<string, string>();
+const activeConfigDirectories = new Map<string, number>();
+const configDirectoryGate = Semaphore.makeUnsafe(1);
+
+const pendingConfigCleanup = new Set<string>();
+
+function retainConfigDirectory(directory: string) {
+  activeConfigDirectories.set(directory, (activeConfigDirectories.get(directory) ?? 0) + 1);
+}
+
+const cleanupUnusedConfig = Effect.fn("ClaudeDriver.cleanupUnusedConfig")(function* (
+  directory: string,
+) {
+  if (!activeConfigDirectories.has(directory) && pendingConfigCleanup.delete(directory)) {
+    yield* cleanupClaudeSharedConfig(directory).pipe(Effect.ignoreCause({ log: true }));
+  }
+});
+
+const releaseConfigDirectory = (directory: string) =>
+  configDirectoryGate.withPermit(
+    Effect.gen(function* () {
+      const count = activeConfigDirectories.get(directory);
+      if (count === 1) {
+        activeConfigDirectories.delete(directory);
+        yield* cleanupUnusedConfig(directory);
+      } else if (count !== undefined) {
+        activeConfigDirectories.set(directory, count - 1);
+      }
+    }),
+  );
 
 const DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
 const CAPABILITIES_PROBE_TTL = Duration.minutes(5);
@@ -134,7 +163,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const modelCatalog = catalogService
       .current(DRIVER_KIND)
       .pipe(Effect.map(resolveClaudeModelCatalog));
-    const processEnv = yield* mergeClaudeProcessEnvironment(config, environment, process.env);
+    const hostEnvironment = yield* HostProcess.Environment;
+    const processEnv = yield* mergeClaudeProcessEnvironment(config, environment, hostEnvironment);
     const fallbackContinuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -199,21 +229,40 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     // The SDK's user source is the host's home, not a custom one; same rule as the adapter.
     const customHome =
       effectiveConfig.homePath.trim().length > 0 ||
-      processEnv.CLAUDE_CONFIG_DIR !== (yield* HostProcess.Environment).CLAUDE_CONFIG_DIR;
-    const defaultHostClaudeDir = path.resolve(path.join(homeDirectory, ".claude"));
-    const resolvedConfigDir = path.resolve(configDir);
-    const previousSyncedDir = syncedConfigDirByInstanceId.get(instanceId);
-    if (previousSyncedDir !== undefined && previousSyncedDir !== resolvedConfigDir) {
-      yield* cleanupClaudeSharedConfig(previousSyncedDir).pipe(Effect.ignoreCause({ log: true }));
-      syncedConfigDirByInstanceId.delete(instanceId);
-    }
-    if (customHome && resolvedConfigDir !== defaultHostClaudeDir) {
-      yield* syncClaudeSharedConfig({
-        sourceDir: defaultHostClaudeDir,
-        targetDir: resolvedConfigDir,
-      }).pipe(Effect.ignoreCause({ log: true }));
-      syncedConfigDirByInstanceId.set(instanceId, resolvedConfigDir);
-    }
+      configDir !== (yield* resolveClaudeHomePath({ homePath: "" }, hostEnvironment));
+    const defaultHostClaudeDir = path.join(homeDirectory, ".claude");
+    const physicalConfigDir = yield* Effect.acquireRelease(
+      configDirectoryGate.withPermit(
+        Effect.gen(function* () {
+          if (customHome) {
+            yield* syncClaudeSharedConfig({
+              sourceDir: defaultHostClaudeDir,
+              targetDir: configDir,
+            }).pipe(Effect.ignoreCause({ log: true }));
+          }
+          const physicalDir = yield* fileSystem
+            .realPath(configDir)
+            .pipe(Effect.orElseSucceed(() => configDir));
+          const physicalDefaultDir = yield* fileSystem
+            .realPath(defaultHostClaudeDir)
+            .pipe(Effect.orElseSucceed(() => defaultHostClaudeDir));
+          const previous = syncedConfigDirByInstanceId.get(instanceId);
+          if (previous !== undefined && previous !== physicalDir) {
+            pendingConfigCleanup.add(previous);
+            yield* cleanupUnusedConfig(previous);
+          }
+          if (customHome && physicalDir !== physicalDefaultDir) {
+            syncedConfigDirByInstanceId.set(instanceId, physicalDir);
+            pendingConfigCleanup.delete(physicalDir);
+          } else {
+            syncedConfigDirByInstanceId.delete(instanceId);
+          }
+          retainConfigDirectory(physicalDir);
+          return physicalDir;
+        }),
+      ),
+      releaseConfigDirectory,
+    );
     const launchGate = sharedClaudeLaunchGate;
     // Only a successful probe records routes, so a failed one never sends turns back to slugs
     // the backend rejects.
@@ -231,7 +280,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     // Retain reports until the registry subscribes; end its listener on teardown.
     const workspaceRescans = yield* Queue.unbounded<string, Cause.Done>();
     yield* Effect.addFinalizer(() => Queue.end(workspaceRescans));
-    const rawOrchestrationAdapter = yield* createClaudeAdapterV2(
+    const adapter = yield* createClaudeAdapterV2(
       {
         instanceId,
         displayName,
@@ -241,6 +290,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         config,
       },
       {
+        launchGate,
         scopedLimitNames,
         onUsageLimits: (update) => snapshot.applyUsageLimits(update),
         onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
@@ -258,11 +308,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           }),
       ),
     );
-    const orchestrationAdapter = {
-      ...rawOrchestrationAdapter,
-      openSession: (input: Parameters<typeof rawOrchestrationAdapter.openSession>[0]) =>
-        launchGate.withGate(rawOrchestrationAdapter.openSession(input)),
-    };
     const textGeneration = yield* makeClaudeTextGeneration(
       effectiveConfig,
       processEnv,
@@ -653,7 +698,17 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
         ),
-      orchestrationAdapter,
+      orchestrationAdapter: {
+        ...adapter,
+        // A CLI session can outlive the registry entry that opened it during reconfiguration.
+        openSession: (input) =>
+          Effect.acquireRelease(
+            configDirectoryGate.withPermit(
+              Effect.sync(() => retainConfigDirectory(physicalConfigDir)),
+            ),
+            () => releaseConfigDirectory(physicalConfigDir),
+          ).pipe(Effect.andThen(adapter.openSession(input))),
+      },
       textGeneration,
       consumeResetCredit,
     } satisfies ProviderInstance;

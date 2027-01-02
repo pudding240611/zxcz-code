@@ -527,7 +527,7 @@ const probeClaudeCapabilities = (
     const effectiveEnvironment = includeUsage
       ? {
           ...claudeEnvironment,
-          ...(yield* readClaudeSettingsEnv(claudeSettings, cwd, claudeEnvironment)),
+          ...(yield* readClaudeSettingsEnv(claudeSettings, claudeEnvironment)),
         }
       : claudeEnvironment;
     const nativeEndpoint =
@@ -871,7 +871,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
 
   // First-party account fields cannot verify custom endpoint credentials.
   const baseUrl =
-    (yield* readClaudeSettingsEnv(claudeSettings, cwd, resolvedEnvironment)).ANTHROPIC_BASE_URL ??
+    (yield* readClaudeSettingsEnv(claudeSettings, resolvedEnvironment)).ANTHROPIC_BASE_URL ??
     resolvedEnvironment.ANTHROPIC_BASE_URL;
   const customApiEndpoint = customClaudeApiEndpointHost(baseUrl) !== undefined;
   const endpoint = customApiEndpoint ? canonicalQuotaEndpoint(baseUrl?.trim() ?? "") : undefined;

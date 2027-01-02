@@ -6,6 +6,7 @@ import * as Path from "effect/Path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { discoverClaudeSkills as discoverSkills } from "./ClaudeSkills.ts";
+import { makeClaudeEnvironment } from "./ClaudeHome.ts";
 import { planClaudeSkillDispatch } from "./ClaudeSkillDispatch.ts";
 
 // Windows makes the managed directory fixture-controlled without reading host policy or skills.
@@ -1102,30 +1103,35 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
     }),
   );
 
-  it.effect("resolves a relative CLAUDE_CONFIG_DIR against the workspace cwd", () =>
+  it.effect("discovers skills in the same relative config directory passed to Claude", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-skills-" });
-      const workspace = path.join(tempDir, "workspace");
-      yield* fs.makeDirectory(workspace, { recursive: true });
-
-      // The CLI resolves relative CLAUDE_CONFIG_DIR against workspace cwd.
+      const serverCwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-skills-" });
+      const workspace = path.join(serverCwd, "workspace");
+      const config = { homePath: "" };
+      const environment = { CLAUDE_CONFIG_DIR: "relative-config" };
+      yield* writeSkill(
+        path.join(serverCwd, "relative-config", "skills"),
+        "server-skill",
+        "# Skill",
+      );
       yield* writeSkill(
         path.join(workspace, "relative-config", "skills"),
-        "relative-skill",
-        ["---", "name: relative-skill", "---"].join("\n"),
+        "workspace-skill",
+        "# Skill",
       );
 
-      const skills = yield* discoverClaudeSkills({ homePath: "" }, workspace, {
-        CLAUDE_CONFIG_DIR: "relative-config",
-      });
+      const [skills, spawnEnv] = yield* Effect.all([
+        discoverClaudeSkills(config, workspace, environment),
+        makeClaudeEnvironment(config, environment),
+      ]).pipe(Effect.provideService(HostProcess.WorkingDirectory, serverCwd));
 
+      assert.equal(spawnEnv.CLAUDE_CONFIG_DIR, path.join(serverCwd, "relative-config"));
       assert.deepEqual(
-        skills.map((skill) => skill.name),
-        ["relative-skill"],
+        skills.map((skill) => [skill.name, skill.scope]),
+        [["server-skill", "user"]],
       );
-      assert.equal(skills[0]?.scope, "user");
     }),
   );
 

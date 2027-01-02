@@ -12,9 +12,9 @@ import {
   makeClaudeContinuationGroupKey,
   makeClaudeEnvironment,
   mergeClaudeProcessEnvironment,
-  resolveClaudeHomePath,
   remoteClaudeSettingsJson,
 } from "./ClaudeHome.ts";
+import { resolveClaudeHomePath } from "./ClaudeSkills.ts";
 
 it("disables WebFetch preflight in isolated Claude settings", () => {
   expect(JSON.parse(remoteClaudeSettingsJson())).toEqual({ skipWebFetchPreflight: true });

@@ -16,7 +16,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
-import { resolveClaudeHomePath } from "./ClaudeHome.ts";
+import { resolveClaudeHomePath } from "./ClaudeSkills.ts";
 
 const NATIVE_RELEASES = "https://downloads.claude.ai/claude-code-releases";
 const UpdateChannelSettings = fromLenientJson(
