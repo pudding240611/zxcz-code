@@ -399,16 +399,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               processEnv,
               stateDir,
               catalog,
+              // Reset credits stay unread: only the CLI itself may use its saved OAuth token.
               scopedLimitNames,
-              (version) =>
-                Effect.gen(function* () {
-                  if (!(yield* quotaAllowed)) return undefined;
-                  return yield* ClaudeResetCredits.readClaudeResetCredits(configDir, version).pipe(
-                    Effect.provideService(HttpClient.HttpClient, httpClient),
-                    Effect.provideService(FileSystem.FileSystem, fileSystem),
-                    Effect.provideService(Path.Path, path),
-                  );
-                }),
             ),
           ),
           Effect.tap((provider) =>
@@ -431,7 +423,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       if (!effectiveConfig.enabled || !(yield* quotaAllowed)) return undefined;
       const current = yield* readCurrentSnapshot;
       if (current?.auth.endpoint !== undefined) return undefined;
-      const version = current?.version ?? undefined;
       const checkedAt = DateTime.formatIso(yield* DateTime.now);
       const probed = yield* probeClaudeCapabilities(
         effectiveConfig,
@@ -496,16 +487,11 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         response: capabilities.usage,
         checkedAt: capabilities.usageCheckedAt ?? checkedAt,
       });
-      const resetCredits =
-        usesSavedOAuth && !usageLimits.unavailable && version && (yield* quotaAllowed)
-          ? yield* ClaudeResetCredits.readClaudeResetCredits(configDir, version)
-          : undefined;
       return {
-        usageLimits: resetCredits ? { ...usageLimits, resetCredits } : usageLimits,
+        usageLimits,
         ...(auth ? { auth } : {}),
       };
     }).pipe(
-      Effect.provideService(HttpClient.HttpClient, httpClient),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );
