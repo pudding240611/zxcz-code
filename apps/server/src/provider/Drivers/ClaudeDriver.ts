@@ -31,8 +31,7 @@ import {
 import { ProviderDriverError } from "../Errors.ts";
 import { claudeUsageReader } from "./claudeUsage.ts";
 import { makeClaudeScopedLimitNames, recordClaudeUsageResponse } from "../claudeUsageLimits.ts";
-import * as ClaudeResetCredits from "../claudeResetCredits.ts";
-import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
+import { claudeAccountConfigPath, readClaudeOrganizationId } from "../claudeAccount.ts";
 import { isProviderAuthExpiredError } from "../providerAuthExpiry.ts";
 import {
   checkClaudeProviderStatus,
@@ -121,7 +120,6 @@ export type ClaudeDriverEnv =
   | ClaudeAdapterV2DriverEnv
   | ProviderHost.ProviderHost
   | ChildProcessSpawner.ChildProcessSpawner
-  | ResetCreditCoordinator.ResetCreditCoordinator
   | SecureRandom.SecureRandom
   | FileSystem.FileSystem
   | HttpClient.HttpClient
@@ -158,7 +156,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const { stateDir } = yield* ServerConfig.ServerConfig;
     const httpClient = yield* HttpClient.HttpClient;
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
-    const resetCreditCoordinator = yield* ResetCreditCoordinator.ResetCreditCoordinator;
     const catalogService = yield* ModelCatalog.ModelCatalog;
     const modelCatalog = catalogService
       .current(DRIVER_KIND)
@@ -187,7 +184,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     );
     const continuationGroupKey = yield* makeClaudeContinuationGroupKey(effectiveConfig, processEnv);
     const configDir = yield* resolveClaudeHomePath(effectiveConfig, processEnv);
-    const accountConfigPath = yield* ClaudeResetCredits.claudeAccountConfigPath(
+    const accountConfigPath = yield* claudeAccountConfigPath(
       effectiveConfig.homePath.trim() || processEnv.CLAUDE_CONFIG_DIR?.trim()
         ? configDir
         : undefined,
@@ -321,7 +318,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const lastGoodCapabilities = yield* Ref.make<ClaudeCapabilitiesProbe | undefined>(undefined);
     const readQuotaOrganization = Effect.gen(function* () {
       if (!(yield* quotaAllowed)) return undefined;
-      return yield* ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath);
+      return yield* readClaudeOrganizationId(accountConfigPath);
     });
     const capabilitiesProbeCache = yield* Cache.makeWith(
       () =>
@@ -399,7 +396,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               processEnv,
               stateDir,
               catalog,
-              // Reset credits stay unread: only the CLI itself may use its saved OAuth token.
               scopedLimitNames,
             ),
           ),
@@ -542,76 +538,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     );
     readCurrentSnapshot = snapshot.getSnapshot;
 
-    // Same rules as Codex: serialised on the config directory that holds the
-    // login, one request id kept until Claude answers (a cooldown or rate
-    // limit is an answer), then a re-probe.
-    const consumeResetCredit: NonNullable<ProviderInstance["consumeResetCredit"]> = Effect.fn(
-      "ClaudeDriver.consumeResetCredit",
-    )(
-      function* (creditId) {
-        if (!(yield* quotaAllowed)) return "noCredit" as const;
-        return yield* resetCreditCoordinator.redeem(
-          configDir,
-          (requestId) =>
-            Effect.gen(function* () {
-              if (!(yield* quotaAllowed)) return "noCredit" as const;
-              const current = yield* snapshot.getSnapshot;
-              const credits = current.usageLimits?.resetCredits;
-              const grantId =
-                creditId === undefined
-                  ? credits?.nextCreditId
-                  : credits?.options?.some((option) => option.creditId === creditId)
-                    ? creditId
-                    : undefined;
-              if (!grantId || !current.version) return "noCredit" as const;
-              return yield* ClaudeResetCredits.consumeClaudeResetCredit({
-                configDir,
-                accountConfigPath,
-                version: current.version,
-                grantId,
-                requestId,
-              });
-            }),
-          ClaudeResetCredits.isSettledClaudeResetCreditFailure,
-        );
-      },
-      Effect.provideService(HttpClient.HttpClient, httpClient),
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(Path.Path, path),
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail:
-              cause._tag === "ClaudeResetCreditError"
-                ? cause.message
-                : "Claude could not redeem the reset.",
-            cause,
-          }),
-      ),
-      Effect.tap((outcome) =>
-        ResetCreditCoordinator.refreshAfterRedemption({
-          outcome,
-          getSnapshot: snapshot.getSnapshot,
-          refresh: Cache.invalidateAll(capabilitiesProbeCache).pipe(
-            Effect.andThen(snapshot.refresh),
-          ),
-        }).pipe(
-          Effect.filterOrFail(
-            (confirmed) => confirmed,
-            () =>
-              new ProviderDriverError({
-                driver: DRIVER_KIND,
-                instanceId,
-                detail:
-                  "The reset was applied, but Claude could not confirm the new limits. Refresh to check.",
-              }),
-          ),
-        ),
-      ),
-    );
-
     const cliAuthEnv = yield* makeClaudeEnvironment(effectiveConfig, processEnv);
     const refreshAfterAuthChange = Ref.set(lastGoodCapabilities, undefined).pipe(
       Effect.andThen(Cache.invalidateAll(capabilitiesProbeCache)),
@@ -696,7 +622,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           ).pipe(Effect.andThen(adapter.openSession(input))),
       },
       textGeneration,
-      consumeResetCredit,
+      // No consumeResetCredit: only the CLI itself may use its saved OAuth token.
     } satisfies ProviderInstance;
   }),
 };

@@ -78,7 +78,7 @@ export function ProviderUsageSettings({
   const modes = providerQuotaModes(instance.driver);
   const history = providerSupportsUsageHistory(instance.driver);
   const isCoreRoutableDriver = CORE_ROUTABLE_DRIVERS.has(instance.driver);
-  const supportsAutoRedeem = instance.driver === "codex" || instance.driver === "claudeAgent";
+  const supportsAutoRedeem = instance.driver === "codex";
   const mode = resolveProviderQuotaMode(instance.driver, instance.quotaMode, endpoint);
   const effectiveBillingKind = resolveProviderBillingKind(instance, instance.driver);
   const antigravity = instance.driver === "antigravity";

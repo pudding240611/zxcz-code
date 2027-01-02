@@ -68,7 +68,9 @@ export function resolveProviderQuotaSummary(input: {
   const billingLabel = providerBillingKindLabel(billingKind, resolve);
   const routingPriority = instanceSettings?.routingPriority ?? null;
   const autoRedeemEnabled =
-    billingKind === "subscription" && instanceSettings?.autoRedeemResetCredits === true;
+    provider.driver === "codex" &&
+    billingKind === "subscription" &&
+    instanceSettings?.autoRedeemResetCredits === true;
 
   const sources = serverConfig.usageLimitSources ?? [];
   let balanceText: string | null = null;
